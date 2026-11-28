@@ -1,52 +1,72 @@
 # purr
 
-A little kit for agents with claws.
+<p align="center">
+  <a href="README.md">English</a> ·
+  <a href="README_CN.md">简体中文</a>
+</p>
 
-`purr` is a small Rust library for assembling agents from independent building
-blocks. It gives an application the pieces it needs to talk to models, call
-tools, run commands inside explicit boundaries, and offer reusable skills.
+> A little kit for agents with claws.
 
-It is a kit, not an operating system or a hosted platform. Your application owns
-the conversation, chooses the models, registers its own tools, and decides how
-they run. No daemon, session service, or control plane is required.
+`purr` is a Rust library of building blocks for applications that build their own
+agents. It covers four things: calling a model, describing and running a tool,
+confining what a tool may touch, and offering reusable instructions.
 
-## Building blocks
+There is no loop, no daemon, no storage and no session. The application owns the
+conversation and decides when to call a model or run a tool.
 
-- **Messages** — structured conversations with text, media, reasoning, tool
-  calls, and tool results.
-- **Models** — model identity, declared capabilities and limits, native request
-  and response shapes, streaming events, and the accounting attached to an
-  answer.
-- **Tools** — tool definitions and execution, with a registry for the
-  application's own tools and a built-in `exec` tool for running commands.
-- **Sandbox** — explicit boundaries for filesystem access, networking,
-  environment variables, and execution resources.
-- **Skills** — small, discoverable instructions with a name, a one-line
-  description, and a path to the body.
+## The modules
 
-Use one piece or assemble them all. Nothing requires you to adopt the rest.
+| Module      | What it holds                                                                                                    |
+| ----------- | ---------------------------------------------------------------------------------------------------------------- |
+| `error`     | One error shape, with a coordinate in the request.                                                               |
+| `message`   | `Message`, `Content`, `Part`, `ToolCall`, `ToolResult`, `ToolName`, `ToolDefinition`.                            |
+| `inference` | Model identity, capabilities and limits, call shapes, streaming, and the accounting attached to an answer.        |
+| `sandbox`   | The boundary and its four dimensions, what a backend can enforce, and `exec`.                                    |
+| `tool`      | `Tool`, `Registry`, `Binding`, `CapSet`: the half that executes.                                                 |
+| `skill`     | `Skill`, `SkillRootName`, `SkillIndex`: small, discoverable instructions.                                        |
 
-## Principles
+Dependencies point one way:
 
-- **The application owns the conversation.** There is no second, server-side copy
-  to reconcile.
-- **Authority is explicit.** A tool receives the capabilities it declared, not
-  everything the host happened to assemble around it.
-- **Boundaries have one door.** Skill bodies are read through the file tree, so
-  they follow the same file restrictions as everything else.
-- **Small pieces, no platform.** Start with a useful local library. Add a runtime
-  or a service only when a real problem asks for one.
+```text
+error ← message ← inference ← tool
+             ↖        sandbox ←┘
+              ↖       skill  ←┘
+```
 
-## Design
+Nothing except your own code depends on `tool`, so everything below it works
+without it.
 
-The module layout, the two rules that decide where a type lives, and what is
-deliberately absent are in [docs/architecture.md](docs/architecture.md).
+## Not included
+
+No loop, no store, no session service and no provider client. A driver for OpenAI
+or a local model lives in its own crate and depends only on `inference`.
+
+## Where a type goes
+
+**Declarative types in `message`, executable code in `tool`.** `ToolDefinition` and
+`ToolName` sit next to the messages because both are input the model reads. Keeping
+them here also avoids a cycle: `inference` needs `ToolDefinition`, and a tool may
+call a model, so naming it from `tool` would make the two modules depend on each
+other.
+
+**Dependencies point downward.** `inference` does not know who calls it, `sandbox`
+does not know what a tool is, and `skill` does not know where it is mounted.
+
+## Why there is no loop
+
+How many turns to allow, whether tool calls run in parallel, when to stop: these
+are application policy. Building the loop from `ModelRequest`, `GenerateResponse`
+and `ToolResult` takes a few dozen lines. Every application answers those
+questions differently.
+
+## Read more
+
+The full layout and the reasons behind it are in
+[docs/architecture.md](docs/architecture.md).
 
 ## Status
 
-Early development. The API is not stable yet, and the first building blocks are
-still being assembled.
-
-## Links
+Early development. Module names and shapes may still move; moving a type between
+modules is a re-export.
 
 Built by [purrworks](https://github.com/purrworks).

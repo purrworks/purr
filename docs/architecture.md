@@ -1,13 +1,17 @@
 # Architecture
 
-purr is a set of building blocks. It answers four questions — how do I talk to a
-model, how do I describe and run a tool, how do I confine what a tool touches, and
-how do I offer reusable instructions — and it answers no others.
+<p align="center">
+  <a href="architecture.md">English</a> ·
+  <a href="CN/architecture.md">简体中文</a>
+</p>
 
-It is a library, not a runtime: there is no loop, no daemon, no store, and no
-session. Your application owns the conversation, decides when to call a model,
-decides when to run a tool, and decides what to keep. purr gives it the nouns and
-the seams to do that without inventing its own protocol.
+purr is a library of building blocks. It covers four things: calling a model,
+describing and running a tool, confining what a tool may touch, and offering
+reusable instructions.
+
+There is no loop, no daemon, no storage and no session. The application owns the
+conversation and decides when to call a model or run a tool. purr supplies the
+types and the seams, so an application does not have to invent a protocol.
 
 ## Modules
 
@@ -32,92 +36,79 @@ error ← message ← inference ← tool
               ↖       skill  ←┘
 ```
 
-Nothing depends on `tool` except the application's own code. That is deliberate:
-`tool` is the half that executes, and everything under it must be usable without
-it — a program that only embeds text should not link a registry.
+Nothing except application code depends on `tool`, so everything below it stays
+usable without it. A program that only embeds text does not need a registry.
 
-## Two rules that decide where a type goes
+## Where a type goes
 
-### Declarative in `message`, executable in `tool`
+### Declarative types in `message`, executable code in `tool`
 
-`ToolDefinition` and `ToolName` live in `message`, next to the messages. A
-definition is not a message, but it is part of the same thing: the input a model
-reads. Keeping it there is also what lets `inference` name a tool schema without
-depending on `tool` — which would make the two modules mutually dependent, since a
-tool may itself call a model.
+`ToolDefinition` and `ToolName` live in `message`. A definition is not a message,
+but both are input the model reads. Keeping them here also avoids a cycle:
+`inference` needs `ToolDefinition`, and a tool may call a model, so naming it from
+`tool` would make the two modules depend on each other.
 
-The rule generalises:
+### Dependencies point downward
 
-- **Data the model reads or produces** → `message`
-- **Code that does something with it** → `tool`
+`inference` names model calls and does not know who makes them. `sandbox` names
+boundaries and does not know what a tool is. `skill` names instructions and does
+not know where they are mounted.
 
-### A seam has one direction
+A lower module that calls a higher one makes the higher one impossible to replace.
 
-`inference` names model calls. It does not know who calls them, why, or how often.
-`sandbox` names boundaries. It does not know what a tool is. `skill` names
-discoverable instructions. It does not know where they are mounted.
+## Not included
 
-The moment a lower module asks a higher one a question, the higher one can no
-longer be replaced. That is the whole reason the tree above is shaped this way.
+**Loop.** How many turns to allow, whether tool calls run in parallel, when to
+stop: these are application policy. Building the loop from `ModelRequest`,
+`GenerateResponse` and `ToolResult` takes a few dozen lines.
 
-## What is deliberately absent
+**Storage.** purr keeps nothing. Where the conversation lives is the caller's
+decision.
 
-**No loop.** A loop is a policy: how many turns, whether to run tool calls in
-parallel, when to stop, what to do with a failure. Every application answers those
-differently, and a library that guesses forces the guess on everyone. The
-application writes its own loop from `ModelRequest`, `GenerateResponse`, and
-`ToolResult` — four steps, forty lines.
+**Sessions and permissions.** There is no tenant, principal, envelope or budget.
+An application that needs them builds them.
 
-**No store.** purr keeps nothing. The conversation is the caller's, and where it
-lives — memory, a file, a database, nowhere — is the caller's decision.
+**Provider clients.** Drivers change faster than this crate should. `inference`
+defines the trait; a driver such as `purr-openai` lives in its own crate and
+depends on this one.
 
-**No session, no identity, no permissions ledger.** There is no tenant, no
-principal, no envelope and no budget in purr. An application that needs those
-builds them; an application that does not should not pay for them.
-
-**No provider clients.** OpenAI, Gemini, a local runner — those change faster than
-this crate should. `inference` defines the trait and the types; a driver lives in
-its own crate (`purr-openai`) and depends only on this one.
-
-**No `utils`.** A module named after "everything else" has no rule for what belongs
-in it, so nothing can be refused from it. Small helpers live with the type they
-help.
+**A `utils` module.** No such module exists. There is no rule for what would
+belong in it, so nothing could be kept out. Small helpers stay with the type they
+serve.
 
 ## Errors
 
-One `Error` type, three fields:
+One `Error` type with three fields:
 
-- `kind` — what a program branches on, closed so a dashboard can group by it
-- `field` — a dotted path into the request, so a caller can find the spot
-- `message` — for a human
+- `kind`: what a program branches on, as a closed set so a dashboard can group by it
+- `field`: a dotted path into the request, so a caller can find the spot
+- `message`: for a human
 
-A failure that a model must read is not an error: it is a `ToolResult` with
-`is_error` set, because the text is the recovery information and a model reads
-content, not status codes.
+A failure the model must read is a `ToolResult` with `is_error` set. The text is
+the recovery information, and the model reads content rather than status codes.
 
 ## Sandbox
 
-A boundary is described by four orthogonal dimensions — files, network,
-environment, resources — rather than one ladder, because "writes under `/srv`, no
-network, and only these four variables" is the shape real deployments ask for and
-a ladder cannot express it.
+A boundary has four independent dimensions: files, network, environment and
+resources. A single ordered ladder cannot express the common case: writes under
+`/srv`, no network, and four specific variables.
 
-A backend serves one confinement at a time, and says what it can actually enforce.
-A boundary a backend cannot keep is an error where the instance is built, never a
-silent downgrade: a policy nobody wrote is worse than a policy that was refused.
+A backend serves one confinement at a time and reports what it can enforce. If it
+cannot enforce a boundary, building the instance fails. It never downgrades
+silently, because a policy that is quietly ignored looks exactly like one that is
+enforced.
 
 ## Tools
 
-A tool declares the capabilities it needs and receives exactly those. A tool that
-did not declare a capability reads it as absent — which is how "a tool cannot be
-given authority it did not ask for" is enforced without copying or nil-ing fields.
+A tool declares the capabilities it needs and receives exactly those. An
+undeclared capability reads as absent, so a tool cannot be handed authority it did
+not ask for.
 
-Executing is the application's job. `Registry` is provided because everyone writes
-the same lookup, not because purr insists on running anything.
+Running tools is the application's job. `Registry` exists to remove a repeated
+lookup, not to make purr run anything.
 
 ## Stability
 
 Early. Module names and shapes may still move, and moving a type between modules
-is cheap in a single crate: it is a re-export, not a migration. What is unlikely to
-move is the shape of the seams — a model call, a tool call, a confinement — because
-those were chosen to match the problem rather than the fashion.
+is a re-export. The seams are the parts least likely to change: a model call, a
+tool call, a confinement.
