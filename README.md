@@ -37,6 +37,11 @@ Use one piece or assemble them all. Nothing requires you to adopt the rest.
 - **Small pieces, no platform.** Start with a useful local library. Add a runtime
   or a service only when a real problem asks for one.
 
+## Design
+
+The module layout, the two rules that decide where a type lives, and what is
+deliberately absent are in [docs/architecture.md](docs/architecture.md).
+
 ## Status
 
 Early development. The API is not stable yet, and the first building blocks are
