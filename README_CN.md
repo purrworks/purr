@@ -1,0 +1,64 @@
+# purr
+
+<p align="center">
+  <a href="README.md">English</a> ·
+  <a href="README_CN.md">简体中文</a>
+</p>
+
+> 给有爪子的 agent 的一套小工具。
+
+`purr` 是一个 Rust 库，为"自己组装 agent"的应用提供基础件。它覆盖四件事：调用模型、
+描述并执行工具、限制工具能接触什么、提供可复用的说明。
+
+它没有循环、没有守护进程、没有存储、也没有会话。对话归应用所有，什么时候调模型、
+什么时候跑工具，由应用决定。
+
+## 模块
+
+| 模块        | 里面是什么                                                                          |
+| ----------- | ----------------------------------------------------------------------------------- |
+| `error`     | 一种错误形状，带一个指向请求具体位置的坐标。                                        |
+| `message`   | `Message`、`Content`、`Part`、`ToolCall`、`ToolResult`、`ToolName`、`ToolDefinition`。 |
+| `inference` | 模型身份、能力与上限、调用形状、流式事件，以及随答案返回的账目。                     |
+| `sandbox`   | 边界及其四个维度、后端能enforce什么，以及 `exec`。                                   |
+| `tool`      | `Tool`、`Registry`、`Binding`、`CapSet`：真正执行的那一半。                          |
+| `skill`     | `Skill`、`SkillRootName`、`SkillIndex`：小而可发现的说明。                           |
+
+依赖只有一个方向：
+
+```text
+error ← message ← inference ← tool
+             ↖        sandbox ←┘
+              ↖       skill  ←┘
+```
+
+除了你自己的代码，没有东西依赖 `tool`，所以它下面的每一层都能脱离它使用。
+
+## 不包含什么
+
+没有循环、没有存储、没有会话服务、没有供应商客户端。OpenAI 或本地模型的驱动放在独立
+crate 里，只依赖 `inference`。
+
+## 类型放哪
+
+**声明式类型放 `message`，可执行代码放 `tool`。** `ToolDefinition` 和 `ToolName` 和消息放在
+一起，因为两者都是模型读的输入。放在这里还避免了一个循环依赖：`inference` 需要
+`ToolDefinition`，而工具可能会调模型，如果从 `tool` 里指名它，两个模块就会互相依赖。
+
+**依赖只向下。** `inference` 不知道谁在调它，`sandbox` 不知道工具是什么，`skill` 不知道
+自己从哪里挂载。
+
+## 为什么没有循环
+
+允许几轮、工具调用是否并行、什么时候停，这些都是应用的策略。用 `ModelRequest`、
+`GenerateResponse`、`ToolResult` 拼出循环只需要几十行，而每个应用对这些问题的答案都不同。
+
+## 延伸阅读
+
+完整布局与这样划分的理由见 [docs/CN/architecture.md](docs/CN/architecture.md)。
+
+## 状态
+
+早期开发。模块名与形状仍可能变动；在单个 crate 里移动类型只是重新导出。
+
+由 [purrworks](https://github.com/purrworks) 构建。
