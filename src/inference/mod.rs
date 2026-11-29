@@ -1,0 +1,28 @@
+//! What a call names, what a model declares, and what it cost.
+//!
+//! Three questions with one answer between them. A call names a model ([`id`]); the model declares what
+//! it can do ([`model`]); a driver's own options ride beside the request, typed at both ends and erased
+//! only in between ([`options`]). When the answer comes back it carries both halves of what a caller
+//! needs to record: which model answered, and what it used.
+//!
+//! Accounting lives here rather than in a module of its own because nothing else has a price. A tool
+//! spends wall-clock time inside a sandbox boundary and reports no meter; a conversation's spend is
+//! the sum of its model calls.
+
+mod details;
+pub mod id;
+pub mod model;
+mod money;
+pub mod options;
+mod outcome;
+#[cfg(test)]
+mod tests;
+mod usage;
+
+pub use details::{CacheTtl, Details, Modality};
+pub use id::{ModelId, ModelRef};
+pub use model::{Capabilities, FinishReason, Lifecycle, Limits, Mode, ModelDescriptor, Output};
+pub use money::{Billing, Money};
+pub use options::{Field, Options, ProviderOptions, Warning, accept};
+pub use outcome::{Outcome, Receipt};
+pub use usage::{InputTokenUsage, OutputTokenUsage, ReasoningAccounting, Usage, WorkKind};
