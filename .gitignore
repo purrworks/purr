@@ -19,6 +19,7 @@
 !/.github/**
 !/Cargo.toml
 !/Cargo.lock
+!/deny.toml
 !/rust-toolchain.toml
 !/rustfmt.toml
 !/README.md
