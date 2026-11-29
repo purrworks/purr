@@ -23,6 +23,7 @@
 !/rustfmt.toml
 !/README.md
 !/README_CN.md
+!/AGENTS.md
 !/LICENSE
 
 # Documents. `docs/**.md` matches one level only: `**` before a non-slash is a plain `*`, and a `*`

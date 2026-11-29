@@ -1,0 +1,15 @@
+# What a formatter must not touch.
+
+# Build output, installed tooling, and the toolchain's own cache.
+target/
+node_modules/
+.cargo/
+
+# Dependency lockfiles are machine-written with their own stable format. Reformatting them produces a
+# diff on every upgrade, in a file nobody reads by hand.
+Cargo.lock
+package-lock.json
+
+# Working notes. `docs/plans/` is not published and is rewritten constantly, so a formatter pass over
+# it would produce diffs in a document no gate is checking.
+docs/plans/

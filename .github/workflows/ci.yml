@@ -1,12 +1,11 @@
-# The gate, in one job.
+# The gate, in one place.
 #
-# The toolchain comes from `rust-toolchain.toml` rather than from this file: rustup reads that file
-# and installs what it names, so the pinned version lives in one place that a commit can review.
-# Writing the version here as well would create a second pin, and two pins drift.
+# Every step below is a `make` rule, so the command a reviewer runs and the command that rejects a
+# pull request are the same one. A workflow that reimplements the rule in YAML is a second ruler, and
+# two rulers drift.
 #
-# `-D warnings` on clippy is deliberate. The crate turns `unwrap_used` into a deny and `expect_used`
-# into a warning; without this flag the second one would pass silently in CI, and the rule would only
-# be enforced on the machine of whoever remembered to read the output.
+# The toolchain is not named here: `rust-toolchain.toml` pins it, and rustup reads that file. Naming
+# a version here as well would create a second pin.
 name: CI
 
 on:
@@ -14,33 +13,49 @@ on:
     branches: [main]
   pull_request:
 
+# A superseded run on the same ref is cancelled: the answer nobody is waiting for is not worth a
+# runner, and a matrix multiplies the cost.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-  # A clippy version that answers differently between the runner and a laptop is the same failure
-  # `rust-toolchain.toml` exists to prevent, so the lockfile is the only allowed source of truth.
-  CARGO_NET_RETRY: 3
-
 jobs:
-  check:
-    name: Check
+  gate:
+    name: Gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Show the toolchain rustup selected
-        # Not a step that can fail on its own; it makes the log say which rustfmt and clippy ran,
-        # which is the first question when a formatting diff appears out of nowhere.
+        # Makes the log say which rustfmt and clippy ran, which is the first question when a
+        # formatting diff appears out of nowhere.
         run: rustup show active-toolchain
 
-      - name: Format
-        run: cargo fmt --all --check
+      - name: Install cargo-deny
+        # Installed here rather than by `make setup`, which would compile it from source.
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
 
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Install prettier
+        run: make setup
 
-      - name: Test
-        run: cargo test
+      - name: make ci
+        # `fmt-check`, `lint`, `test`, `doc`, then `deny`.
+        run: make ci
+
+  test-macos:
+    name: Test (macOS)
+    # The sandbox seam is platform-specific, and this repository is developed on macOS. Testing only
+    # on Linux would leave half of it unexercised.
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: make test
+        run: make test
