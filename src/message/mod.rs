@@ -11,7 +11,6 @@
 mod arguments;
 mod content;
 mod conversation;
-mod definition;
 mod part;
 mod record;
 #[cfg(test)]
@@ -21,7 +20,6 @@ mod tool;
 pub use arguments::{Arguments, ToolCall, ToolResult};
 pub use content::Content;
 pub use conversation::{validate_callable, validate_well_formed};
-pub use definition::ToolDefinition;
 pub use part::{MediaSource, Part, PartKind};
 pub use record::{Message, Metadata, Role};
-pub use tool::ToolName;
+pub use tool::{ToolDefinition, ToolName};
