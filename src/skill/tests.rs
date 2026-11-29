@@ -51,10 +51,15 @@ fn a_description_is_required_and_bounded() {
 }
 
 #[test]
-fn a_directory_must_be_absolute() {
+fn a_directory_must_be_rooted() {
+    // Rooted, not "absolute": `/srv/review` names no drive and is still not read against a working
+    // directory, while `review` is. `is_absolute()` would have refused the first on Windows, which
+    // is how this test found the difference.
     let name = SkillName::new("review").unwrap();
-    let error = Skill::new(name, "one line", "review", SkillMeta::default()).unwrap_err();
+    let error = Skill::new(name.clone(), "one line", "review", SkillMeta::default()).unwrap_err();
     assert_eq!(error.field.as_deref(), Some("directory"));
+
+    assert!(Skill::new(name, "one line", "/srv/review", SkillMeta::default()).is_ok());
 }
 
 #[test]

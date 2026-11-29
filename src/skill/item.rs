@@ -24,10 +24,15 @@ pub struct Skill {
     /// The length is capped where the specification caps it, because a prompt renders this line for
     /// every skill it offers.
     pub description: String,
-    /// The skill's directory, as an absolute path in the platform's own notation.
+    /// The skill's directory, in the platform's own notation.
+    ///
+    /// It must be **rooted** — `/srv/skills/review` on Unix, `C:\skills\review` on Windows — because a
+    /// path that does not name a root is read against a working directory the reader does not have.
+    /// Rooted is `has_root()`, not `is_absolute()`: the latter insists on a drive prefix and would
+    /// reject `/srv/skills/review` on Windows, which names a place just as well as it does elsewhere.
     ///
     /// `purr` never resolves it and never opens it: [`Skill::entry`] and [`Skill::resource`] join
-    /// strings, and whether a file may be read is decided by the file tree.
+    /// strings, and whether a file may be read is decided by whoever provides file access.
     pub directory: String,
     /// The optional fields the specification allows.
     pub meta: SkillMeta,
@@ -74,8 +79,8 @@ impl Skill {
             .at("description"));
         }
         let directory = directory.into();
-        if !Path::new(&directory).is_absolute() {
-            return Err(Error::invalid("a skill directory must be absolute").at("directory"));
+        if !Path::new(&directory).has_root() {
+            return Err(Error::invalid("a skill directory must be rooted").at("directory"));
         }
         Ok(Self {
             name,
@@ -102,7 +107,9 @@ impl Skill {
     /// The argument is absolute, or walks out of the directory.
     pub fn resource(&self, relative: &str) -> Result<String> {
         let relative = Path::new(relative);
-        if relative.is_absolute()
+        // `has_root` rather than `is_absolute`: on Windows a leading `\` or `/` is rooted without a
+        // drive, and that is exactly a path that would escape the directory.
+        if relative.has_root()
             || relative
                 .components()
                 .any(|component| matches!(component, Component::ParentDir))
