@@ -23,6 +23,8 @@ permissions:
   contents: read
 
 jobs:
+  # Formatting, lints, documentation and dependency policy run once, on Linux: they read the same
+  # bytes on every platform, and running them three times would only make the queue longer.
   gate:
     name: Gate
     runs-on: ubuntu-latest
@@ -44,15 +46,19 @@ jobs:
       - name: Install prettier
         run: make setup
 
-      - name: make ci
-        # `fmt-check`, `lint`, `test`, `doc`, then `deny`.
-        run: make ci
+      - name: make fmt-check lint doc deny
+        run: make fmt-check lint doc deny
 
-  test-macos:
-    name: Test (macOS)
-    # The sandbox seam is platform-specific, and this repository is developed on macOS. Testing only
-    # on Linux would leave half of it unexercised.
-    runs-on: macos-latest
+  # The tests run everywhere the crate claims to work. `sandbox` is platform-specific, and a
+  # repository developed on macOS that only tests on Linux has one platform unexercised.
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # One failing platform should not hide the other's result.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
