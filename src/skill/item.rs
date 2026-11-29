@@ -1,0 +1,125 @@
+use std::collections::BTreeMap;
+use std::path::{Component, Path};
+
+use serde::{Deserialize, Serialize};
+
+use super::SkillName;
+use crate::error::{Error, Result};
+
+/// The longest description the specification allows.
+const MAX_DESCRIPTION: usize = 1024;
+
+/// One skill a caller offers.
+///
+/// The shape follows the published Agent Skills layout rather than inventing one: a skill is a
+/// **directory** whose entry point is always `SKILL.md`, and whose body may point at scripts and
+/// references beside it. The body itself is not here. Reading it is the file tree's job, inside the
+/// same boundary as everything else, so this type only says where to look.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skill {
+    /// The name the skill is known by.
+    pub name: SkillName,
+    /// One or two sentences: what it does, and when to reach for it.
+    ///
+    /// The length is capped where the specification caps it, because a prompt renders this line for
+    /// every skill it offers.
+    pub description: String,
+    /// The skill's directory, as an absolute path in the platform's own notation.
+    ///
+    /// `purr` never resolves it and never opens it: [`Skill::entry`] and [`Skill::resource`] join
+    /// strings, and whether a file may be read is decided by the file tree.
+    pub directory: String,
+    /// The optional fields the specification allows.
+    pub meta: SkillMeta,
+}
+
+/// What the specification allows beyond a name and a description.
+///
+/// Kept as written rather than interpreted. `purr` has no opinion about a licence or a version; it
+/// carries them so a caller does not have to open the file again.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SkillMeta {
+    /// A licence name, or a file bundled with the skill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    /// What the skill needs from its environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatibility: Option<String>,
+    /// Everything else the author wrote, one value per key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
+}
+
+impl Skill {
+    /// Build one, checking what the specification says is required.
+    ///
+    /// # Errors
+    ///
+    /// The description is empty or longer than the specification allows, or the directory is not
+    /// absolute.
+    pub fn new(
+        name: SkillName,
+        description: impl Into<String>,
+        directory: impl Into<String>,
+        meta: SkillMeta,
+    ) -> Result<Self> {
+        let description = description.into();
+        if description.is_empty() {
+            return Err(Error::invalid("a skill needs a description").at("description"));
+        }
+        if description.len() > MAX_DESCRIPTION {
+            return Err(Error::invalid(format!(
+                "a skill description is at most {MAX_DESCRIPTION} bytes"
+            ))
+            .at("description"));
+        }
+        let directory = directory.into();
+        if !Path::new(&directory).is_absolute() {
+            return Err(Error::invalid("a skill directory must be absolute").at("directory"));
+        }
+        Ok(Self {
+            name,
+            description,
+            directory,
+            meta,
+        })
+    }
+
+    /// The entry point: the `SKILL.md` inside the directory.
+    #[must_use]
+    pub fn entry(&self) -> String {
+        join(&self.directory, "SKILL.md")
+    }
+
+    /// A resource inside the directory, such as `scripts/validate.py`.
+    ///
+    /// The relative argument is checked here because the check needs no filesystem: an absolute path
+    /// or a `..` component is a path that leaves the directory, whatever the machine looks like. The
+    /// second check is the file tree's, and it is the one that counts.
+    ///
+    /// # Errors
+    ///
+    /// The argument is absolute, or walks out of the directory.
+    pub fn resource(&self, relative: &str) -> Result<String> {
+        let relative = Path::new(relative);
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(
+                Error::invalid("a skill resource is a path inside the skill directory")
+                    .at("relative"),
+            );
+        }
+        Ok(join(&self.directory, relative))
+    }
+}
+
+/// Append a relative path to a directory in the platform's own notation.
+fn join(directory: &str, relative: impl AsRef<Path>) -> String {
+    Path::new(directory)
+        .join(relative)
+        .to_string_lossy()
+        .into_owned()
+}
