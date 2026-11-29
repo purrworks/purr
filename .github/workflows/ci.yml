@@ -52,13 +52,21 @@ jobs:
   # The tests run everywhere the crate claims to work. `sandbox` is platform-specific, and a
   # repository developed on macOS that only tests on Linux has one platform unexercised.
   test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # The label is the platform a reader cares about; `runs-on` is the image GitHub calls it by.
+    # `ubuntu-latest` is Linux, and naming the job after the image would ask a reader to know that.
+    name: Test (${{ matrix.platform }})
+    runs-on: ${{ matrix.image }}
     strategy:
-      # One failing platform should not hide the other's result.
+      # One failing platform should not hide the others' results.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - platform: Linux
+            image: ubuntu-latest
+          - platform: macOS
+            image: macos-latest
+          - platform: Windows
+            image: windows-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
