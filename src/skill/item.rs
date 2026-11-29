@@ -13,7 +13,7 @@ const MAX_DESCRIPTION: usize = 1024;
 ///
 /// The shape follows the published Agent Skills layout rather than inventing one: a skill is a
 /// **directory** whose entry point is always `SKILL.md`, and whose body may point at scripts and
-/// references beside it. The body itself is not here. Reading it is the file tree's job, inside the
+/// references beside it. The body itself is not here. Reading it is the caller's job, inside the
 /// same boundary as everything else, so this type only says where to look.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Skill {

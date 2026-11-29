@@ -30,8 +30,8 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
              SessionSpec · Resources · Files · NetPolicy · EnvPolicy
              SessionManager · Session
              Backend · Sandbox
-tool         Tool · ToolMeta · Registry · Binding · FileTree
-             Capability · CapSet · CapView · Allow · Kind
+tool         Tool · ToolMeta · Registry · Binding · Capability
+             Capability · CapSet · CapView · Allow
 skill        Skill · SkillName · SkillMeta · SkillIndex
 ```
 
@@ -87,8 +87,10 @@ defines it. `purr` carries the catalogue entry — `name`, `description`, `direc
 `entry()`, and `resource(relative)` for anything bundled beside the body.
 
 It does not parse `SKILL.md` and does not read it. Parsing frontmatter would make this crate depend on
-YAML to re-read a file the scanner already read; reading bytes is the file tree's job, inside the same
-boundary as everything else. The first level of disclosure is the whole of what a catalogue carries.
+YAML to re-read a file the scanner already read; reading bytes is the caller's job. A skill names the
+two paths a body and its resources live at, and whatever reads them — a file capability the
+application provides, a sandbox's file boundary, an object store — reads them under its own rules.
+This crate contributes the paths and the entry that resolves a resource, not the access.
 
 ## Dependencies
 
@@ -138,9 +140,9 @@ otherwise repeat.
 A `Session` owns one process: its output cursor, its exit, and the handle that ends
 it. The `SessionManager` is the caller's own handle: the caller opens it, holds it,
 and closes it when the boundary is done. There is no tool-facing view of a manager
-yet — no narrowed handle that offers only "start" — because that narrowing is part
-of the capability design, which is still open, so a tool cannot reach a process at
-all for now.
+yet — no narrowed handle that offers only "start" — because a narrowed handle is a
+capability, and purr does not ship one until the handle it hands out is one that
+stays closed. So a tool cannot reach a process at all for now.
 
 A backend serves one confinement at a time and reports what it can enforce.
 `Sandbox::open` checks the confinement against that report before it opens
@@ -152,22 +154,37 @@ that asked and passed.
 
 ## Tools
 
-A tool declares the capabilities it needs and receives exactly those. The
-mechanism is the type rather than a check: the binding handed to a tool is narrowed
-to the kinds that tool declared, so an undeclared capability is absent from its
-view — `None`, or an error that names the gap — instead of a value that happened to
-be assembled nearby.
+A capability is a name and a value. The name is what a tool declares; the value is
+the object behind it. purr ships **none**: which capabilities exist is the
+application's decision, because a capability is a handle into the application's own
+world, and a crate that listed them would be inventing an inventory it cannot see.
+An application adds one by implementing `Capability` for the trait it defines, and
+that is the whole of it.
 
-Three kinds exist: a file tree, a skill index, and a model. A process capability is
-deliberately absent for now, because the shape of a capability is being redesigned:
-it returns on a clean footing rather than as a slot with nothing behind it, so a
-tool running a command is deferred rather than ruled out. A tool that declared a
-capability the caller did not provide is refused by name before it runs, rather
-than being handed an empty slot and answering as though the capability were merely
-empty.
+A tool declares the names it needs and receives exactly those. The mechanism is the
+type rather than a check: the binding handed to a tool is narrowed to the names
+that tool declared, so an undeclared capability is absent from its view — an error
+that names the gap — instead of a value that happened to be assembled nearby.
 
-Running tools is the application's job. `Registry` exists to remove a repeated
-lookup, not to make purr run anything.
+The set owns and the binding borrows. `CapSet` holds one `Arc` per name, and the
+binding handed to a tool holds references into that map, so a capability cannot be
+kept past the call that granted it; a tool that needs one across calls clones the
+`Arc` where that decision is visible. This is what stops a capability from
+becoming a handle nobody can close: the thing that closes it is the caller
+dropping the set, and there is nothing to leak in between.
+
+A tool that declared a capability the caller did not provide is refused by name
+before it runs, rather than being handed an empty binding and answering as though
+the capability were merely empty. A process capability is still missing, because
+the sandbox has no tool-facing handle yet, so a tool running a command is deferred
+rather than ruled out — and an application that decides otherwise writes that
+capability itself, which is now a thing it can do.
+
+Running tools is the application's job, and `Registry` is what it runs them with: `call` for one
+call, `call_batch` for the calls a model returned together. The batch is sequential and answers in
+the order it was given, because a model's tool messages correspond to its calls; a call that cannot
+run becomes a result with `is_error` set rather than an error for the batch, because failing the
+whole batch would hide the calls that worked.
 
 ## Stability
 

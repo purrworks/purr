@@ -14,9 +14,9 @@ in `docs/plans/01-foundation.md`, which is not published.
 
 1. **A persona is data.** A system message plus a list of skills. No code is
    generated for it.
-2. **Tools are the application's.** One tool reads a file through `FileTree`, one
-   calls a model through `Kind::Models`. Neither is registered anywhere inside
-   `purr`.
+2. **Tools are the application's.** One tool reads a file through its own file capability, one
+   calls a model through the `models` capability. Neither is registered anywhere
+   inside `purr`.
 3. **The loop is four steps.** Build a `ModelRequest`, call `Generator::generate`,
    turn each `ToolCall` into a `ToolResult`, append both and repeat. Written once,
    in this example.

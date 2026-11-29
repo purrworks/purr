@@ -3,35 +3,16 @@
 //! A parameter rather than a field on the tool, and nothing here is read from ambient state: a tool
 //! that held its capabilities could not be shared between two callers, and one that read them from the
 //! environment could be handed authority its caller never granted.
+//!
+//! The binding **borrows** its capabilities rather than owning them. A tool that needs one across
+//! calls clones the `Arc` explicitly, which makes the lifetime visible at the line where it happens;
+//! a tool cannot keep the binding itself, so authority ends with the call that granted it.
 
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
 
-use super::capability::CapView;
-
-/// The file boundary: the roots a tool may read and write through.
-///
-/// A capability, not a path check. A tool that used `std::fs` instead would bypass the boundary
-/// entirely, which is why the handle is the only way in.
-pub trait FileTree: Send + Sync {
-    /// Read one file, as bytes.
-    ///
-    /// # Errors
-    ///
-    /// The path is outside the boundary, or could not be read.
-    fn read(&self, path: &str) -> Result<Vec<u8>>;
-
-    /// Write one file.
-    ///
-    /// # Errors
-    ///
-    /// The path is outside the boundary, or could not be written.
-    fn write(&self, path: &str, bytes: &[u8]) -> Result<()>;
-
-    /// The readable roots, and the writable ones.
-    fn roots(&self) -> (Vec<String>, Vec<String>);
-}
+use super::capability::{CapView, Capability};
 
 /// What one call may reach.
 ///
@@ -67,26 +48,18 @@ impl<'a> Binding<'a> {
         self.caps.unwrap_or_else(CapView::empty)
     }
 
-    /// The file boundary, when the tool declared it.
-    #[must_use]
-    pub fn file_tree(&self) -> Option<&'a Arc<dyn FileTree>> {
-        self.caps.and_then(|caps| caps.file_tree())
-    }
-
-    /// The skill catalogue, when the tool declared it.
-    #[must_use]
-    pub fn skills(&self) -> Option<&'a Arc<dyn crate::skill::SkillIndex>> {
-        self.caps.and_then(|caps| caps.skills())
-    }
-
-    /// A model, when the tool declared it.
+    /// The capability this tool declared, when it is both present and permitted.
+    ///
+    /// A tool that needs the value across calls writes `Arc::clone(binding.get::<T>()?)`, because the
+    /// binding borrows: authority that outlives one call is a decision the tool makes in the open,
+    /// not something the binding hands over.
     ///
     /// # Errors
     ///
-    /// The binding carries no capabilities at all.
-    pub fn models(&self) -> Result<&'a Arc<dyn crate::inference::Generator>> {
+    /// The binding carries no capabilities at all, or this one is absent or was not declared.
+    pub fn get<T: Capability + ?Sized>(&self) -> Result<&'a Arc<T>> {
         self.caps
             .ok_or_else(|| Error::internal("a binding without capabilities"))?
-            .models()
+            .get::<T>()
     }
 }

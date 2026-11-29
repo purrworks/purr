@@ -1,80 +1,71 @@
 //! What a tool may touch, and how it is handed the thing it asked for.
 //!
-//! A tool declares the kinds it needs as a `&'static [Kind]`, and receives exactly those. The
-//! mechanism is the type, not a check: a capability the tool did not declare is not in its view, so
-//! reading it is `None` or an error rather than a value that happened to be assembled nearby.
+//! A capability is **a name and a value**. The name is what a tool declares in
+//! [`Tool::needs`](super::Tool::needs); the value is the object behind it. The name is a `const` on
+//! a trait, so a capability purr does not ship is added by implementing [`Capability`] where the
+//! object is defined, and this crate is not changed. Nothing here is an enum, which is what keeps
+//! that true.
+//!
+//! The set owns; the view borrows. [`CapSet`] holds one `Arc` per name, and a [`CapView`] hands out
+//! references into that map, so nothing a tool receives can outlive the caller that assembled it.
+//! That is the point of the borrow: an `Arc` placed in a tool's hand is a handle whose close nobody
+//! can see, and a reference cannot be kept.
+//!
+//! One contract is not enforceable by the compiler: two capability types must not declare the same
+//! [`Capability::NAME`]. If they did, [`CapSet::provide`] would replace the first and `get::<T>()` for
+//! it would find a value of the other type and report it absent, while [`CapSet::has`] said it was
+//! there. Names are written as literals in the crate that defines the capability, so the collision is
+//! visible in a review.
 
+use std::any::Any;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::binding::FileTree;
 use crate::error::{Error, ErrorKind, Result};
-use crate::inference::Generator;
-use crate::skill::SkillIndex;
 
-/// One capability a host fills for a tool.
+/// One thing a tool may be handed.
 ///
-/// An enum rather than a string-keyed bag: the identity of a capability is a variant, so a tool asks
-/// for the thing it needs and a host cannot hand it a misspelt one.
-#[derive(Clone)]
-pub enum Capability {
-    /// The file boundary.
-    FileTree(Arc<dyn FileTree>),
-    /// The skill catalogue.
-    Skills(Arc<dyn SkillIndex>),
-    /// A model a tool may call.
-    Models(Arc<dyn Generator>),
+/// A trait rather than an enum, and with no implementation in this crate: *which* capabilities exist
+/// is the application's decision, because a capability is a handle into the application's own world.
+/// purr supplies the mechanism — a typed slot a tool can read — and no opinion about what goes in it.
+///
+/// Implementing it is one line:
+///
+/// ```ignore
+/// impl Capability for dyn Postgres { const NAME: &'static str = "postgres"; }
+/// ```
+pub trait Capability: Send + Sync + 'static {
+    /// A stable name, used where a tool declares what it needs and in the error that names a gap.
+    ///
+    /// It is unique in the process: two types declaring one name would make a request match a value
+    /// of the other type, which reads as an absent capability.
+    const NAME: &'static str;
 }
 
-/// Which capability, without its value.
+/// A value behind the erasure, with the one thing a caller needs from it: a downcast.
 ///
-/// A `Copy` discriminant, so a tool's declaration is a `&'static [Kind]`: no allocation, and no name
-/// that no variant matches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Kind {
-    /// [`Capability::FileTree`].
-    FileTree,
-    /// [`Capability::Skills`].
-    Skills,
-    /// [`Capability::Models`].
-    Models,
+/// `Arc<dyn Any>` would do until the day the value is unsized: a capability is usually a trait object,
+/// and `dyn Any` cannot be downcast to one. A holder generic over the value is a sized type, so
+/// `downcast_ref::<Slot<dyn Postgres>>()` works and yields the `Arc` the provider put in.
+trait Erased: Send + Sync {
+    fn as_any(&self) -> &dyn Any;
 }
 
-impl Capability {
-    /// Which capability this is.
-    #[must_use]
-    pub fn kind(&self) -> Kind {
-        match self {
-            Self::FileTree(_) => Kind::FileTree,
-            Self::Skills(_) => Kind::Skills,
-            Self::Models(_) => Kind::Models,
-        }
+struct Slot<T: Capability + ?Sized>(Arc<T>);
+
+impl<T: Capability + ?Sized> Erased for Slot<T> {
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 }
 
-impl std::fmt::Debug for Capability {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "Capability::{:?}", self.kind())
-    }
-}
-
-impl Kind {
-    /// Its name, for an error a human reads.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::FileTree => "file tree",
-            Self::Skills => "skills",
-            Self::Models => "models",
-        }
-    }
-}
-
-/// The capabilities one caller assembled.
+/// The capabilities one caller assembled, one value per name.
 ///
-/// A builder: the caller fills it, hands out a [`CapView`], and stops touching it.
+/// A builder: the caller fills it, hands out a [`CapView`], and stops touching it. The set is what
+/// owns the values, which is why it is the only thing that can drop them.
 #[derive(Clone, Default)]
 pub struct CapSet {
-    slots: Vec<Capability>,
+    slots: BTreeMap<&'static str, Arc<dyn Erased>>,
 }
 
 impl CapSet {
@@ -84,30 +75,42 @@ impl CapSet {
         Self::default()
     }
 
-    /// Fill one capability, replacing any capability of the same kind.
-    pub fn provide(&mut self, capability: Capability) -> &mut Self {
-        self.slots.retain(|slot| slot.kind() != capability.kind());
-        self.slots.push(capability);
+    /// Fill one capability, replacing whatever was under the same name.
+    ///
+    /// Keyed by [`Capability::NAME`], which is a literal in the crate that defines the capability, so
+    /// there is no syntax to get wrong: a name is either the one purr publishes or the one the
+    /// application wrote down.
+    pub fn provide<T: Capability + ?Sized>(&mut self, value: Arc<T>) -> &mut Self {
+        self.slots.insert(T::NAME, Arc::new(Slot(value)));
         self
     }
 
-    /// Whether the set carries a kind.
+    /// The capability of one type, when this set carries it.
     #[must_use]
-    pub fn has(&self, kind: Kind) -> bool {
-        self.slots.iter().any(|slot| slot.kind() == kind)
+    pub fn get<T: Capability + ?Sized>(&self) -> Option<&Arc<T>> {
+        self.slots
+            .get(T::NAME)
+            .and_then(|slot| slot.as_any().downcast_ref::<Slot<T>>())
+            .map(|slot| &slot.0)
     }
 
-    /// The kinds a tool declared that this set cannot satisfy, sorted so a failed assembly reports the
-    /// same list every run.
-    ///
-    /// This is the construction-time check: a caller validates a tool's needs against the set it built,
-    /// so a program that cannot serve a tool says so once, at assembly, rather than once per call.
+    /// Whether anything is carried under this name.
     #[must_use]
-    pub fn missing(&self, needs: &[Kind]) -> Vec<Kind> {
-        let mut missing: Vec<Kind> = needs
+    pub fn has(&self, name: &str) -> bool {
+        self.slots.contains_key(name)
+    }
+
+    /// The declared names this set cannot satisfy, sorted so a report is stable.
+    ///
+    /// This is the construction-time check: a caller validates a tool's needs against the set it
+    /// built, so a program that cannot serve a tool says so once, at assembly, rather than once per
+    /// call.
+    #[must_use]
+    pub fn missing(&self, needs: &[&'static str]) -> Vec<&'static str> {
+        let mut missing: Vec<&'static str> = needs
             .iter()
             .copied()
-            .filter(|kind| !self.has(*kind))
+            .filter(|name| !self.has(name))
             .collect();
         missing.sort_unstable();
         missing.dedup();
@@ -116,7 +119,7 @@ impl CapSet {
 
     /// A view that hands out everything the set holds.
     ///
-    /// Not a licence: a tool still reads only the kinds it declared, because [`CapView::narrowed`] is
+    /// Not a licence: a tool still reads only the names it declared, because [`CapView::narrowed`] is
     /// how a caller hands one out.
     #[must_use]
     pub fn view(&self) -> CapView<'_> {
@@ -127,104 +130,97 @@ impl CapSet {
     }
 }
 
-/// Which kinds a view may hand out.
+impl std::fmt::Debug for CapSet {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The values are `dyn Any`: printing them would need a bound this type deliberately does not
+        // have, and printing the names is what a reader of a deployment actually needs.
+        formatter
+            .debug_struct("CapSet")
+            .field("names", &self.slots.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// Which names a view may hand out.
 #[derive(Debug, Clone, Default)]
-pub struct Allow(Vec<Kind>);
+pub struct Allow(Vec<&'static str>);
 
 impl Allow {
     /// Allow exactly these.
     #[must_use]
-    pub fn of(needs: &[Kind]) -> Self {
+    pub fn of(needs: &[&'static str]) -> Self {
         Self(needs.to_vec())
     }
 
-    /// Whether a kind is allowed.
+    /// Whether a name is allowed.
     #[must_use]
-    pub fn permits(&self, kind: Kind) -> bool {
-        self.0.contains(&kind)
+    pub fn permits(&self, name: &str) -> bool {
+        self.0.contains(&name)
     }
 }
 
 /// A borrowed, narrowed read view over a [`CapSet`].
 ///
-/// Named accessors rather than a generic `get`: the compiler knows which capability each one hands
-/// back, so reading the wrong type is not a `None` at runtime.
+/// `get::<T>()` rather than one accessor per capability: the type asked for decides which slot is
+/// read, so this one shape serves the three capabilities purr ships and the ones it has never heard
+/// of.
 #[derive(Clone, Copy)]
 pub struct CapView<'a> {
-    slots: &'a [Capability],
+    slots: &'a BTreeMap<&'static str, Arc<dyn Erased>>,
     allow: Option<&'a Allow>,
 }
 
-static NO_SLOTS: &[Capability] = &[];
+static NO_SLOTS: BTreeMap<&'static str, Arc<dyn Erased>> = BTreeMap::new();
 
 impl<'a> CapView<'a> {
     /// A view that carries nothing.
     #[must_use]
     pub fn empty() -> Self {
         Self {
-            slots: NO_SLOTS,
+            slots: &NO_SLOTS,
             allow: None,
         }
     }
 
-    fn find(&self, kind: Kind) -> Option<&'a Capability> {
-        if let Some(allow) = self.allow
-            && !allow.permits(kind)
-        {
-            return None;
-        }
-        self.slots.iter().find(|slot| slot.kind() == kind)
-    }
-
-    /// The file boundary, when the tool declared it.
-    #[must_use]
-    pub fn file_tree(&self) -> Option<&'a Arc<dyn FileTree>> {
-        match self.find(Kind::FileTree) {
-            Some(Capability::FileTree(tree)) => Some(tree),
-            _ => None,
+    fn permits(&self, name: &str) -> bool {
+        match self.allow {
+            None => true,
+            Some(allow) => allow.permits(name),
         }
     }
 
-    /// The skill catalogue, when the tool declared it.
-    #[must_use]
-    pub fn skills(&self) -> Option<&'a Arc<dyn SkillIndex>> {
-        match self.find(Kind::Skills) {
-            Some(Capability::Skills(index)) => Some(index),
-            _ => None,
-        }
-    }
-
-    /// A model, when the tool declared it.
+    /// Whether this view can hand out a name.
     ///
-    /// `Err` rather than `None` because a tool that declared this and did not get it is a deployment
-    /// gap, not a caller mistake, and a silent `None` would turn it into a mysterious empty answer.
-    pub fn models(&self) -> Result<&'a Arc<dyn Generator>> {
-        match self.find(Kind::Models) {
-            Some(Capability::Models(models)) => Ok(models),
-            _ => Err(self.absent(Kind::Models)),
-        }
+    /// Asked before narrowing, so an error can name the capabilities this caller does not carry
+    /// rather than the ones the tool asked for.
+    #[must_use]
+    pub fn has(&self, name: &str) -> bool {
+        self.permits(name) && self.slots.contains_key(name)
     }
 
-    fn absent(&self, kind: Kind) -> Error {
+    /// The capability, when it is both present and permitted.
+    ///
+    /// # Errors
+    ///
+    /// The caller does not carry this capability, or did not permit it for this call.
+    pub fn get<T: Capability + ?Sized>(&self) -> Result<&'a Arc<T>> {
+        if self.permits(T::NAME)
+            && let Some(slot) = self.slots.get(T::NAME)
+            && let Some(slot) = slot.as_any().downcast_ref::<Slot<T>>()
+        {
+            return Ok(&slot.0);
+        }
+        Err(self.absent(T::NAME))
+    }
+
+    fn absent(&self, name: &str) -> Error {
         Error::new(
             ErrorKind::Unsupported,
-            format!(
-                "this deployment does not provide the {} capability",
-                kind.as_str()
-            ),
+            format!("this call does not carry the {name} capability"),
         )
     }
 
-    /// Whether this view can hand out a kind.
-    ///
-    /// Asked before narrowing, so an error can name the capabilities this caller does not carry rather
-    /// than the ones the tool asked for.
-    #[must_use]
-    pub fn permits(&self, kind: Kind) -> bool {
-        self.find(kind).is_some()
-    }
-
-    /// A view narrowed to exactly these kinds.
+    /// A view narrowed to exactly these names.
     #[must_use]
     pub fn narrowed(&self, allow: &'a Allow) -> Self {
         Self {
@@ -240,8 +236,9 @@ impl<'a> CapView<'a> {
             None => self.slots.len(),
             Some(allow) => self
                 .slots
-                .iter()
-                .filter(|slot| allow.permits(slot.kind()))
+                .keys()
+                .copied()
+                .filter(|name| allow.permits(name))
                 .count(),
         }
     }
