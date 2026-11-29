@@ -17,6 +17,6 @@ pub mod message;
 
 pub use error::{Error, ErrorKind, Result};
 pub use message::{
-    Arguments, Content, MediaSource, Message, Metadata, Part, PartKind, Role, ToolCall,
+    Content, MediaSource, Message, Metadata, Part, PartKind, Role, ToolArguments, ToolCall,
     ToolDefinition, ToolName, ToolResult,
 };

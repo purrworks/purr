@@ -8,7 +8,7 @@
 //! but both are input a model reads, and keeping them beside the messages is what lets `inference`
 //! name a tool schema without depending on `tool`.
 
-mod arguments;
+mod call;
 mod content;
 mod conversation;
 mod part;
@@ -17,9 +17,9 @@ mod record;
 mod tests;
 mod tool;
 
-pub use arguments::{Arguments, ToolCall, ToolResult};
+pub use call::{ToolCall, ToolResult};
 pub use content::Content;
 pub use conversation::{validate_callable, validate_well_formed};
 pub use part::{MediaSource, Part, PartKind};
 pub use record::{Message, Metadata, Role};
-pub use tool::{ToolDefinition, ToolName};
+pub use tool::{ToolArguments, ToolDefinition, ToolName};

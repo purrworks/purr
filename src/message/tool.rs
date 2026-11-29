@@ -1,3 +1,9 @@
+//! The tool nouns: what a tool is called, what it claims to accept, and the arguments one call
+//! carries.
+//!
+//! All three are declarative, which is why they live in `message` rather than in `tool`: they are
+//! input a model reads.
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -81,3 +87,54 @@ impl std::fmt::Display for ToolName {
         formatter.write_str(&self.0)
     }
 }
+
+/// The argument object of one call.
+///
+/// The bytes are private and every constructor copies them. A call that has
+/// entered the log is immutable — it is content-addressed — and a caller still
+/// holding the source `Vec<u8>` would otherwise be able to change a
+/// conversation that has already been recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolArguments(Box<str>);
+impl Default for ToolArguments {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+impl ToolArguments {
+    /// Wrap an encoded argument object. The bytes are copied.
+    #[must_use]
+    pub fn new(raw: impl Into<Box<str>>) -> Self {
+        Self(raw.into())
+    }
+    /// An empty object.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self("{}".into())
+    }
+    /// The encoded object.
+    #[must_use]
+    pub fn raw(&self) -> &str {
+        &self.0
+    }
+    /// Decode into a caller's type.
+    pub fn decode<T: for<'de> Deserialize<'de>>(&self) -> Result<T> {
+        serde_json::from_str(&self.0)
+            .map_err(|error| Error::invalid(format!("tool arguments do not decode: {error}")))
+    }
+}
+impl Serialize for ToolArguments {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> StdResult<S::Ok, S::Error> {
+        let value: serde_json::Value =
+            serde_json::from_str(&self.0).map_err(serde::ser::Error::custom)?;
+        value.serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for ToolArguments {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> StdResult<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let encoded = serde_json::to_string(&value).map_err(serde::de::Error::custom)?;
+        Ok(Self(encoded.into()))
+    }
+}
+type StdResult<T, E> = std::result::Result<T, E>;

@@ -12,7 +12,7 @@ fn arguments_round_trip_as_an_object() {
     let call = ToolCall {
         id: "c1".to_owned(),
         name: ToolName::new("read").unwrap(),
-        arguments: Arguments::new(r#"{"path":"/a"}"#),
+        arguments: ToolArguments::new(r#"{"path":"/a"}"#),
     };
     let json = serde_json::to_string(&call).unwrap();
     assert!(json.contains(r#""arguments":{"path":"/a"}"#), "{json}");
@@ -26,7 +26,7 @@ fn arguments_decode_into_a_type() {
     struct Read {
         path: String,
     }
-    let arguments = Arguments::new(r#"{"path":"/a"}"#);
+    let arguments = ToolArguments::new(r#"{"path":"/a"}"#);
     let read: Read = arguments.decode().unwrap();
     assert_eq!(read.path, "/a");
 }
@@ -100,7 +100,7 @@ fn a_part_must_appear_under_the_role_that_can_say_it() {
             call: crate::ToolCall {
                 id: "c1".to_owned(),
                 name: ToolName::new("read").unwrap(),
-                arguments: crate::Arguments::empty(),
+                arguments: ToolArguments::empty(),
             },
         }]),
         metadata: None,
@@ -156,7 +156,7 @@ fn call(id: &str, name: &str) -> Part {
         call: crate::ToolCall {
             id: id.to_owned(),
             name: ToolName::new(name).unwrap(),
-            arguments: crate::Arguments::empty(),
+            arguments: ToolArguments::empty(),
         },
     }
 }
