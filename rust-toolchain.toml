@@ -1,0 +1,7 @@
+# Pinned, because a gate that changes without a commit is not a gate.
+#
+# A moving stable channel can reformat files nobody touched or fail a build with a lint that did not
+# exist yesterday. Pinning costs a deliberate bump, and that bump is a commit somebody can review.
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]

@@ -1,0 +1,47 @@
+# What this crate is willing to ship.
+#
+# The point of the file is that the answer does not depend on what `cargo update` resolved this
+# morning: a dependency that changes its license is a decision, and a decision needs a diff.
+
+[graph]
+# Check every target the crate builds for, so a dependency introduced only behind a platform
+# stays visible.
+all-features = true
+
+[advisories]
+# A known vulnerability is a failure, not a warning.
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+# Permissive licenses only. Anything copyleft would change what a user of this crate may do with
+# their own code, which is not a decision a transitive dependency gets to make.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+# The list above is policy, not an inventory: a permissive license is allowed whether or not this
+# build happens to pull one in. Without this line every run reports the unused entries, which trains
+# a reader to ignore the output.
+unused-allowed-license = "allow"
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Nothing here yet. Entries name a crate that must not reappear, with the reason, so the file
+# records why rather than only what.
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

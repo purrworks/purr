@@ -1,0 +1,61 @@
+# The gate, in one place.
+#
+# Every step below is a `make` rule, so the command a reviewer runs and the command that rejects a
+# pull request are the same one. A workflow that reimplements the rule in YAML is a second ruler, and
+# two rulers drift.
+#
+# The toolchain is not named here: `rust-toolchain.toml` pins it, and rustup reads that file. Naming
+# a version here as well would create a second pin.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A superseded run on the same ref is cancelled: the answer nobody is waiting for is not worth a
+# runner, and a matrix multiplies the cost.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show the toolchain rustup selected
+        # Makes the log say which rustfmt and clippy ran, which is the first question when a
+        # formatting diff appears out of nowhere.
+        run: rustup show active-toolchain
+
+      - name: Install cargo-deny
+        # Installed here rather than by `make setup`, which would compile it from source.
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Install prettier
+        run: make setup
+
+      - name: make ci
+        # `fmt-check`, `lint`, `test`, `doc`, then `deny`.
+        run: make ci
+
+  test-macos:
+    name: Test (macOS)
+    # The sandbox seam is platform-specific, and this repository is developed on macOS. Testing only
+    # on Linux would leave half of it unexercised.
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: make test
+        run: make test

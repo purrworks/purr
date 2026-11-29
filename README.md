@@ -16,14 +16,14 @@ conversation and decides when to call a model or run a tool.
 
 ## The modules
 
-| Module      | What it holds                                                                                                    |
-| ----------- | ---------------------------------------------------------------------------------------------------------------- |
-| `error`     | One error shape, with a coordinate in the request.                                                               |
-| `message`   | `Message`, `Content`, `Part`, `ToolCall`, `ToolResult`, `ToolName`, `ToolDefinition`.                            |
-| `inference` | Model identity, capabilities and limits, call shapes, streaming, and the accounting attached to an answer.        |
-| `sandbox`   | The boundary and its four dimensions, what a backend can enforce, and `exec`.                                    |
-| `tool`      | `Tool`, `Registry`, `Binding`, `CapSet`: the half that executes.                                                 |
-| `skill`     | `Skill`, `SkillRootName`, `SkillIndex`: small, discoverable instructions.                                        |
+| Module      | What it holds                                                                                              |
+| ----------- | ---------------------------------------------------------------------------------------------------------- |
+| `error`     | One error shape, with a coordinate in the request.                                                         |
+| `message`   | `Message`, `Content`, `Part`, `ToolCall`, `ToolResult`, `ToolName`, `ToolDefinition`.                      |
+| `inference` | Model identity, capabilities and limits, call shapes, streaming, and the accounting attached to an answer. |
+| `sandbox`   | The boundary and its four dimensions, what a backend can enforce, and `exec`.                              |
+| `tool`      | `Tool`, `Registry`, `Binding`, `CapSet`: the half that executes.                                           |
+| `skill`     | `Skill`, `SkillRootName`, `SkillIndex`: small, discoverable instructions.                                  |
 
 Dependencies point one way:
 

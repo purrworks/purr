@@ -1,0 +1,80 @@
+# The gate, in one place.
+#
+# Every rule here is a rule CI runs. `make fmt` writes, `make fmt-check` verifies, and
+# `make ci` is exactly what a pull request has to pass. A developer who runs the same
+# command as the gate cannot be surprised by it.
+#
+# Three rulers, all pinned on purpose:
+#
+#   - rustfmt comes from `rust-toolchain.toml`, so it moves only in a commit that says so.
+#   - prettier is pinned exactly in `package.json`/`package-lock.json`. A floating
+#     formatter reformats files nobody touched, and the commit that goes red is the one
+#     that added something else.
+#   - cargo-deny is not pinned: it reads the resolved lockfile, so the answer it gives
+#     depends on the dependencies, not on its own version. `make setup` installs it.
+
+SHELL := /bin/bash
+
+PRETTIER := node_modules/.bin/prettier
+PRETTIER_GLOBS := "**/*.md" "**/*.json" "**/*.yml" "**/*.yaml"
+PRETTIER_FLAGS := --no-error-on-unmatched-pattern
+
+# Warnings are errors everywhere, including the ones rustc emits and clippy does not.
+export RUSTFLAGS := -D warnings
+export RUSTDOCFLAGS := -D warnings
+
+.DEFAULT_GOAL := help
+
+.PHONY: help fmt fmt-check fmt-rust fmt-docs lint test doc deny ci setup
+
+help:
+	@echo "make fmt        write formatting (Rust, then documents)"
+	@echo "make fmt-check  verify formatting without writing"
+	@echo "make lint       clippy, warnings as errors"
+	@echo "make test       the test suite"
+	@echo "make doc        rustdoc, warnings as errors (broken links fail)"
+	@echo "make deny       licenses, advisories, banned crates"
+	@echo "make ci         everything a pull request must pass"
+	@echo "make setup      install the tools these rules need"
+
+# Everything a pull request must pass.
+ci: fmt-check lint test doc deny
+
+# Format everything: sources, then documents.
+fmt: fmt-rust fmt-docs
+
+# Verify without writing. Rust first, because it is the faster failure to read.
+fmt-check: $(PRETTIER)
+	cargo fmt --all --check
+	@$(PRETTIER) --check $(PRETTIER_FLAGS) $(PRETTIER_GLOBS)
+
+fmt-rust:
+	cargo fmt --all
+
+fmt-docs: $(PRETTIER)
+	@$(PRETTIER) --write $(PRETTIER_FLAGS) $(PRETTIER_GLOBS) --log-level warn
+
+lint:
+	cargo clippy --all-targets --all-features -- -D warnings
+
+test:
+	cargo test --all-features
+
+doc:
+	cargo doc --no-deps --all-features
+
+# Licenses, advisories and duplicate crates. The configuration is `deny.toml`, which
+# states what this crate will ship rather than what it happens to resolve today.
+deny:
+	@command -v cargo-deny >/dev/null || { \
+		echo "cargo-deny is not installed. Run: make setup"; exit 1; }
+	cargo deny check
+
+# The tools the rules above need. `npm ci` installs exactly the lockfile and never edits it,
+# which is what a gate wants; `--locked` keeps cargo-deny's own dependency resolution fixed.
+setup: $(PRETTIER)
+	@command -v cargo-deny >/dev/null || cargo install cargo-deny --locked
+
+$(PRETTIER): package.json package-lock.json
+	@echo "installing prettier from package-lock.json (npm ci)…"
+	@npm ci --silent --no-audit --no-fund
