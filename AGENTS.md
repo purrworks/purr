@@ -69,6 +69,17 @@ are different facts.
 **No silent downgrade.** A boundary a backend cannot enforce is an error where the instance is
 built, never a weaker boundary that runs anyway.
 
+## Dependencies, and why each is here
+
+| Crate         | Why                                                                                                                                                                                   |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `serde`       | Every shape that travels has to be encodable.                                                                                                                                         |
+| `serde_json`  | `ToolArguments` keeps the bytes the model sent; `Metadata::attributes` is one value per key.                                                                                          |
+| `async-trait` | An `async fn` in a trait is not object-safe on the pinned toolchain, and `Provider` has to hold a `dyn Generator`. The alternative is writing `Pin<Box<dyn Future>>` in every driver. |
+| `tokio` (dev) | `#[tokio::test]` runs the async tests.                                                                                                                                                |
+
+A dependency is a decision, so it is a row here and a line in `docs/architecture.md`, both languages.
+
 ## Errors
 
 One `Error` type: `kind` for branching, `field` for locating the problem, `message` for a human, and
@@ -80,8 +91,8 @@ status codes. Adding a `kind` variant is a vocabulary change, so change the voca
 
 ## Ask first
 
-- **A new dependency.** `serde` and `serde_json` are the whole set; `anyhow`, `thiserror` and
-  `async-trait` are deliberately absent.
+- **A new dependency.** The set is in _Dependencies, and why each is here_; anything not listed there
+  is absent on purpose, and adding it means adding a row.
 - **A change to a public type's shape**, an `ErrorKind` variant, or moving a type between modules.
 - **Raising `rust-version`, the edition, or the pinned toolchain.** Use the API that is available
   now instead of the one that would be convenient.

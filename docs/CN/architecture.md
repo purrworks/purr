@@ -19,7 +19,11 @@ message      Message · Content · Part · ToolCall · ToolResult · Arguments
              ToolName · ToolDefinition
 inference    ModelRef · Capabilities · Limits · Mode · Output
              ModelRequest · GenerateResponse · StreamEvent
-             Usage · Outcome · Money · ExtensionSet
+             EmbedRequest · EmbedResponse
+             Question · Verdict · DecisionRequest · DecisionResponse
+             ProviderOptions · Options
+             Usage · Outcome · Money
+             Generator · Embedder · Decider · Stream · Provider
 sandbox      Confine · Enforcement · ExecOptions · SessionExit
              Backend · Sandbox · exec 工具
 tool         Tool · Registry · Binding · CapSet
@@ -63,6 +67,13 @@ error ← message ← inference ← tool
 
 **供应商客户端。** 驱动的变化速度比这个 crate 应该承受的快。`inference` 只定义 trait；
 像 `purr-openai` 这样的驱动放在独立 crate 里，依赖这一个。
+
+## 依赖
+
+`serde` 与 `serde_json`：凡是要传输的形状都得能编码，而 `ToolArguments` 要保留模型发来的字节。
+`async-trait`：在固定的工具链上，trait 里的 `async fn` 不是对象安全的，而 `Provider` 必须持有
+`dyn Generator`；替代方案是在每个驱动里手写 `Pin<Box<dyn Future>>`。`tokio` 只是开发依赖，用于
+`#[tokio::test]`。其余的依赖都不存在，这是刻意的。
 
 **`utils` 模块。** 不存在这个模块。没有判断什么该放进去的标准，也就什么都挡不住。小工具
 跟着它服务的类型走。
