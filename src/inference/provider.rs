@@ -1,0 +1,627 @@
+//! The three model traits, and the struct that carries them.
+//!
+//! One vendor is one [`Provider`]: a required generator and optional embedder and decider. An
+//! operation a vendor does not serve is `None`, not a stub that always answers "unsupported", because
+//! a stub makes every driver carry code for what it cannot do.
+//!
+//! # Two doors
+//!
+//! The traits are the door a driver implements. [`Provider`] is the door an application calls, and it
+//! exists because two checks have to happen somewhere and neither belongs in every driver:
+//!
+//! - a request carrying options the driver does not declare is refused before dispatch;
+//! - an answer whose accounting contradicts itself is refused after it, rather than being recorded
+//!   and added up later.
+//!
+//! A driver that wants to test itself calls its own trait methods directly.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use super::{
+    DecisionRequest, DecisionResponse, EmbedRequest, EmbedResponse, GenerateResponse, ModelRequest,
+    StreamEvent, accept,
+};
+use crate::error::{Error, ErrorKind, Result};
+
+/// One generation call, answered incrementally.
+///
+/// `next` returns `None` at the end, after which `result` yields the same value a non-streaming call
+/// would have returned. That is what lets a caller who does not care about increments treat both
+/// paths alike.
+#[async_trait]
+pub trait Stream: Send {
+    /// The next event, or `None` when the stream is finished.
+    async fn next(&mut self) -> Option<Result<StreamEvent>>;
+
+    /// The assembled answer. Meaningful only after [`Stream::next`] returned `None`.
+    ///
+    /// Consuming, because asking for the answer ends the stream: a caller who abandons it calls
+    /// [`Stream::close`] instead.
+    fn result(self: Box<Self>) -> Result<GenerateResponse>;
+
+    /// Release whatever the stream holds, without waiting for an answer.
+    async fn close(self: Box<Self>);
+}
+
+/// Turning a request into an answer.
+#[async_trait]
+pub trait Generator: Send + Sync {
+    /// The option names this driver understands, as [`super::ProviderOptions::ID`].
+    ///
+    /// Declared rather than discovered: a driver that had to report "I ignored that" would be
+    /// answering after the money was spent.
+    fn accepts(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// One call, answered whole.
+    ///
+    /// # Errors
+    ///
+    /// The provider failed, or could not serve the request.
+    async fn generate(&self, request: ModelRequest) -> Result<GenerateResponse>;
+
+    /// One call, answered incrementally.
+    ///
+    /// # Errors
+    ///
+    /// The provider refused to start, or does not stream.
+    async fn generate_stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>>;
+}
+
+/// Turning documents into vectors.
+///
+/// Not generation with a different output: vectors are not a message, have no role and no finish
+/// reason, and a batch of documents is not a conversation.
+#[async_trait]
+pub trait Embedder: Send + Sync {
+    /// The option names this driver understands.
+    fn accepts(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Embed every document in the request.
+    ///
+    /// # Errors
+    ///
+    /// The provider failed, or answered a different number of documents than it was given.
+    async fn embed(&self, request: EmbedRequest) -> Result<EmbedResponse>;
+}
+
+/// Answering a batch of typed questions.
+///
+/// Not generation with a schema: a decision carries several questions in one call, typed answers with
+/// confidence, and per-question refusals. None of that is a message.
+#[async_trait]
+pub trait Decider: Send + Sync {
+    /// The option names this driver understands.
+    fn accepts(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Answer every question, in order.
+    ///
+    /// # Errors
+    ///
+    /// The provider failed, or answered a different number of questions than it was asked.
+    async fn decide(&self, request: DecisionRequest) -> Result<DecisionResponse>;
+}
+
+/// One vendor: the operations it serves.
+#[derive(Clone)]
+pub struct Provider {
+    generator: Arc<dyn Generator>,
+    embedder: Option<Arc<dyn Embedder>>,
+    decider: Option<Arc<dyn Decider>>,
+}
+
+impl Provider {
+    /// The only constructor.
+    ///
+    /// A struct literal cannot exist, so "a vendor with no generator" is not a value that fails
+    /// validation; it is a value that cannot be written.
+    #[must_use]
+    pub fn new(generator: Arc<dyn Generator>) -> Self {
+        Self {
+            generator,
+            embedder: None,
+            decider: None,
+        }
+    }
+
+    /// Serve embeddings.
+    #[must_use]
+    pub fn with_embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
+        self.embedder = Some(embedder);
+        self
+    }
+
+    /// Serve judgments.
+    #[must_use]
+    pub fn with_decider(mut self, decider: Arc<dyn Decider>) -> Self {
+        self.decider = Some(decider);
+        self
+    }
+
+    /// The generator, unchecked.
+    ///
+    /// For a driver's own tests. An application calls [`Provider::generate`], which refuses options
+    /// the driver does not declare and checks the accounting before returning it.
+    #[must_use]
+    pub fn generator(&self) -> &Arc<dyn Generator> {
+        &self.generator
+    }
+
+    /// One call, answered whole, with the options and the accounting checked.
+    ///
+    /// # Errors
+    ///
+    /// The request carries an option the driver does not declare, the provider failed, or the answer
+    /// contradicts its own totals.
+    pub async fn generate(&self, request: ModelRequest) -> Result<GenerateResponse> {
+        accept(&request.options, self.generator.accepts())?;
+        let response = self.generator.generate(request).await?;
+        response.validate()?;
+        Ok(response)
+    }
+
+    /// One call, answered incrementally, with the assembled answer checked.
+    ///
+    /// # Errors
+    ///
+    /// The request carries an unknown option, or the provider refused to start.
+    pub async fn generate_stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>> {
+        accept(&request.options, self.generator.accepts())?;
+        let stream = self.generator.generate_stream(request).await?;
+        Ok(Box::new(CheckedStream { inner: stream }))
+    }
+
+    /// Embed, with the options and the vector count checked.
+    ///
+    /// # Errors
+    ///
+    /// This vendor serves no embeddings, the request carries an unknown option, the provider failed,
+    /// or it answered a different number of documents than it was given.
+    pub async fn embed(&self, request: EmbedRequest) -> Result<EmbedResponse> {
+        let embedder = self.embedder.as_ref().ok_or_else(|| {
+            Error::new(ErrorKind::Unsupported, "this vendor serves no embeddings")
+        })?;
+        accept(&request.options, embedder.accepts())?;
+        let expected = request.input.len();
+        let response = embedder.embed(request).await?;
+        response.validate(expected)?;
+        Ok(response)
+    }
+
+    /// Decide, with the options and the answer count checked.
+    ///
+    /// # Errors
+    ///
+    /// This vendor serves no judgments, the request carries an unknown option, the provider failed,
+    /// or it answered a different number of questions than it was asked.
+    pub async fn decide(&self, request: DecisionRequest) -> Result<DecisionResponse> {
+        let decider = self
+            .decider
+            .as_ref()
+            .ok_or_else(|| Error::new(ErrorKind::Unsupported, "this vendor serves no judgments"))?;
+        accept(&request.options, decider.accepts())?;
+        let expected = request.questions.len();
+        let response = decider.decide(request).await?;
+        response.validate(expected)?;
+        Ok(response)
+    }
+}
+
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Provider")
+            .field("embedder", &self.embedder.is_some())
+            .field("decider", &self.decider.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A stream whose assembled answer is checked before it is handed over.
+///
+/// The accounting ceiling is only worth having at the door a caller passes through, and a streaming
+/// call has no such door until the stream ends, so the check happens in [`Stream::result`].
+struct CheckedStream {
+    inner: Box<dyn Stream>,
+}
+
+#[async_trait]
+impl Stream for CheckedStream {
+    async fn next(&mut self) -> Option<Result<StreamEvent>> {
+        self.inner.next().await
+    }
+
+    fn result(self: Box<Self>) -> Result<GenerateResponse> {
+        let response = self.inner.result()?;
+        response.validate()?;
+        Ok(response)
+    }
+
+    async fn close(self: Box<Self>) {
+        self.inner.close().await;
+    }
+}
+
+/// A stream that yields one event: what a driver returns for a call with no incremental form.
+///
+/// # Errors
+///
+/// Its `result` fails, because a single event is not an assembled answer.
+pub async fn once(event: StreamEvent) -> Result<Box<dyn Stream>> {
+    Ok(Box::new(Once { event: Some(event) }))
+}
+
+struct Once {
+    event: Option<StreamEvent>,
+}
+
+#[async_trait]
+impl Stream for Once {
+    async fn next(&mut self) -> Option<Result<StreamEvent>> {
+        self.event.take().map(Ok)
+    }
+
+    fn result(self: Box<Self>) -> Result<GenerateResponse> {
+        Err(Error::internal(
+            "a single-event stream has no assembled response",
+        ))
+    }
+
+    async fn close(self: Box<Self>) {}
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::Message;
+    use crate::inference::{
+        FinishReason, ModelRef, Options, Outcome, ProviderOptions, Question, QuestionKind, Usage,
+        Verdict,
+    };
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct Temperature(f32);
+
+    impl ProviderOptions for Temperature {
+        const ID: &'static str = "test/text";
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct Size(u32);
+
+    impl ProviderOptions for Size {
+        const ID: &'static str = "test/image";
+    }
+
+    fn answer() -> GenerateResponse {
+        GenerateResponse {
+            model: ModelRef::new("test/text-model").unwrap(),
+            message: Message::assistant("hello"),
+            finish: FinishReason::Stop,
+            outcome: Outcome {
+                usage: Usage {
+                    input_tokens: 3,
+                    ..Usage::default()
+                },
+                ..Outcome::default()
+            },
+            warnings: Vec::new(),
+        }
+    }
+
+    struct Quiet;
+
+    #[async_trait]
+    impl Generator for Quiet {
+        fn accepts(&self) -> &'static [&'static str] {
+            &["test/text"]
+        }
+
+        async fn generate(&self, _request: ModelRequest) -> Result<GenerateResponse> {
+            Ok(answer())
+        }
+
+        async fn generate_stream(&self, _request: ModelRequest) -> Result<Box<dyn Stream>> {
+            Err(Error::internal("no stream"))
+        }
+    }
+
+    struct Contradictory;
+
+    #[async_trait]
+    impl Generator for Contradictory {
+        async fn generate(&self, _request: ModelRequest) -> Result<GenerateResponse> {
+            let mut response = answer();
+            response.outcome.usage.input_tokens = 1;
+            response.outcome.usage.input.cache_read_tokens = Some(99);
+            Ok(response)
+        }
+
+        async fn generate_stream(&self, _request: ModelRequest) -> Result<Box<dyn Stream>> {
+            Err(Error::internal("no stream"))
+        }
+    }
+
+    struct WideEmbedder;
+
+    #[async_trait]
+    impl Embedder for WideEmbedder {
+        async fn embed(&self, _request: EmbedRequest) -> Result<EmbedResponse> {
+            // Two vectors for one document: the count check exists for exactly this.
+            Ok(EmbedResponse {
+                model: ModelRef::new("test/embed").unwrap(),
+                vectors: vec![vec![0.0], vec![1.0]],
+                outcome: Outcome::default(),
+            })
+        }
+    }
+
+    fn request() -> ModelRequest {
+        ModelRequest {
+            model: Some(ModelRef::new("test/text-model").unwrap()),
+            messages: vec![Message::user("hi")].into(),
+            ..ModelRequest::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_with_an_unknown_option_is_refused_before_dispatch() {
+        let provider = Provider::new(Arc::new(Quiet));
+        let mut request = request();
+        request.options.insert(Size(512));
+
+        let error = provider.generate(request).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("options.test/image"));
+    }
+
+    #[tokio::test]
+    async fn an_option_the_driver_declares_reaches_it() {
+        let provider = Provider::new(Arc::new(Quiet));
+        let mut request = request();
+        request.options.insert(Temperature(0.2));
+        provider.generate(request).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_contradicts_its_own_totals_is_refused() {
+        let provider = Provider::new(Arc::new(Contradictory));
+        let error = provider.generate(request()).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert!(error.message.contains("cache"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_vendor_without_an_embedder_says_so_instead_of_pretending() {
+        let provider = Provider::new(Arc::new(Quiet));
+        let error = provider.embed(EmbedRequest::default()).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+    }
+
+    #[tokio::test]
+    async fn an_embedding_answer_with_the_wrong_number_of_vectors_is_refused() {
+        let provider = Provider::new(Arc::new(Quiet)).with_embedder(Arc::new(WideEmbedder));
+        let error = provider.embed(EmbedRequest::default()).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Internal);
+        assert_eq!(error.field.as_deref(), Some("vectors"));
+    }
+
+    #[test]
+    fn a_provider_cannot_be_built_without_a_generator() {
+        // Not a validation failure: a struct literal does not exist, so the value cannot be written.
+        let provider = Provider::new(Arc::new(Quiet));
+        assert!(provider.embedder.is_none());
+        assert!(provider.decider.is_none());
+    }
+
+    /// A stream that replays fixed events, then yields a fixed answer.
+    struct Scripted {
+        events: Vec<Result<StreamEvent>>,
+        answer: Option<Result<GenerateResponse>>,
+    }
+
+    #[async_trait]
+    impl Stream for Scripted {
+        async fn next(&mut self) -> Option<Result<StreamEvent>> {
+            if self.events.is_empty() {
+                return None;
+            }
+            Some(self.events.remove(0))
+        }
+
+        fn result(self: Box<Self>) -> Result<GenerateResponse> {
+            self.answer
+                .unwrap_or_else(|| Err(Error::internal("no assembled answer")))
+        }
+
+        async fn close(self: Box<Self>) {}
+    }
+
+    /// A driver whose streams replay fixed events.
+    struct Streaming {
+        events: Vec<Result<StreamEvent>>,
+        answer: Option<Result<GenerateResponse>>,
+    }
+
+    #[async_trait]
+    impl Generator for Streaming {
+        async fn generate(&self, _request: ModelRequest) -> Result<GenerateResponse> {
+            Err(Error::internal("use the stream"))
+        }
+
+        async fn generate_stream(&self, _request: ModelRequest) -> Result<Box<dyn Stream>> {
+            Ok(Box::new(Scripted {
+                events: self.events.clone(),
+                answer: self.answer.clone(),
+            }))
+        }
+    }
+
+    fn contradictory() -> GenerateResponse {
+        let mut response = answer();
+        response.outcome.usage.input_tokens = 1;
+        response.outcome.usage.input.cache_read_tokens = Some(99);
+        response
+    }
+
+    #[tokio::test]
+    async fn an_event_reaches_the_caller_and_the_assembled_answer_is_checked() {
+        let provider = Provider::new(Arc::new(Streaming {
+            events: vec![Ok(StreamEvent::Text {
+                index: 0,
+                text: "hel".to_owned(),
+            })],
+            answer: Some(Ok(answer())),
+        }));
+
+        let mut stream = provider.generate_stream(request()).await.unwrap();
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(matches!(first, StreamEvent::Text { .. }));
+        assert!(stream.next().await.is_none());
+        let response = stream.result().unwrap();
+        assert_eq!(response.model.as_str(), "test/text-model");
+    }
+
+    #[tokio::test]
+    async fn a_streamed_answer_that_contradicts_its_totals_is_refused_at_the_end() {
+        // The only place a stream can be checked: until it ends there is no complete answer.
+        let provider = Provider::new(Arc::new(Streaming {
+            events: Vec::new(),
+            answer: Some(Ok(contradictory())),
+        }));
+
+        let stream = provider.generate_stream(request()).await.unwrap();
+        let error = stream.result().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert!(error.message.contains("cache"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_carries_an_unknown_option_is_refused_before_it_starts() {
+        let provider = Provider::new(Arc::new(Streaming {
+            events: Vec::new(),
+            answer: Some(Ok(answer())),
+        }));
+        let mut request = request();
+        request.options.insert(Size(1));
+        assert!(provider.generate_stream(request).await.is_err());
+    }
+
+    struct Judge {
+        verdicts: Vec<Verdict>,
+    }
+
+    #[async_trait]
+    impl Decider for Judge {
+        fn accepts(&self) -> &'static [&'static str] {
+            &["test/text"]
+        }
+
+        async fn decide(&self, _request: DecisionRequest) -> Result<DecisionResponse> {
+            Ok(DecisionResponse {
+                model: ModelRef::new("test/text-model").unwrap(),
+                verdicts: self.verdicts.clone(),
+                outcome: Outcome::default(),
+            })
+        }
+    }
+
+    fn one_question() -> DecisionRequest {
+        DecisionRequest {
+            model: None,
+            input: crate::message::Content::text("is this a question?"),
+            questions: vec![Question {
+                name: "kind".to_owned(),
+                kind: QuestionKind::Choice,
+                text: "which kind is it?".to_owned(),
+                choices: vec!["yes".to_owned(), "no".to_owned()],
+            }],
+            options: Options::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vendor_without_a_decider_says_so_instead_of_pretending() {
+        let provider = Provider::new(Arc::new(Quiet));
+        let error = provider.decide(one_question()).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+    }
+
+    #[tokio::test]
+    async fn a_decision_answer_with_the_wrong_number_of_verdicts_is_refused() {
+        let provider = Provider::new(Arc::new(Quiet)).with_decider(Arc::new(Judge {
+            verdicts: Vec::new(),
+        }));
+        let error = provider.decide(one_question()).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Internal);
+        assert_eq!(error.field.as_deref(), Some("verdicts"));
+    }
+
+    #[tokio::test]
+    async fn a_decision_answer_with_one_verdict_per_question_passes() {
+        let provider = Provider::new(Arc::new(Quiet)).with_decider(Arc::new(Judge {
+            verdicts: vec![Verdict::Choice {
+                choice: "yes".to_owned(),
+            }],
+        }));
+        let response = provider.decide(one_question()).await.unwrap();
+        assert_eq!(response.verdicts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_decision_request_with_an_unknown_option_is_refused_before_dispatch() {
+        let provider = Provider::new(Arc::new(Quiet)).with_decider(Arc::new(Judge {
+            verdicts: vec![Verdict::Refused {
+                reason: "no".to_owned(),
+            }],
+        }));
+        let mut request = one_question();
+        request.options.insert(Size(9));
+        let error = provider.decide(request).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+    }
+
+    #[tokio::test]
+    async fn a_single_event_stream_yields_the_event_and_has_no_assembled_answer() {
+        let mut stream = once(StreamEvent::Text {
+            index: 0,
+            text: "x".to_owned(),
+        })
+        .await
+        .unwrap();
+        assert!(stream.next().await.is_some());
+        assert!(stream.next().await.is_none());
+        assert!(stream.result().is_err());
+    }
+
+    #[tokio::test]
+    async fn the_unchecked_door_really_is_unchecked() {
+        // `Provider::generator` exists for a driver's own tests, so it must not perform the checks
+        // `Provider::generate` does. This test states the trade: bypassing the door bypasses both.
+        let provider = Provider::new(Arc::new(Contradictory));
+        let response = provider.generator().generate(request()).await.unwrap();
+        assert_eq!(
+            response.outcome.usage.input.cache_read_tokens,
+            Some(99),
+            "the raw trait returns what the driver produced, contradictions included"
+        );
+
+        let mut request = request();
+        request.options.insert(Size(512));
+        assert!(
+            provider.generator().generate(request).await.is_ok(),
+            "and it does not check options either"
+        );
+    }
+}

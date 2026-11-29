@@ -9,6 +9,7 @@ repository = "https://github.com/purrworks/purr"
 documentation = "https://docs.rs/purr"
 
 [dependencies]
+async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 
@@ -19,3 +20,6 @@ missing_docs = "deny"
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "warn"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

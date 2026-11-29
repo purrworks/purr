@@ -9,20 +9,30 @@
 //! spends wall-clock time inside a sandbox boundary and reports no meter; a conversation's spend is
 //! the sum of its model calls.
 
+mod decision;
 mod details;
+mod embedding;
+mod generation;
 pub mod id;
 pub mod model;
 mod money;
 pub mod options;
 mod outcome;
+mod provider;
 #[cfg(test)]
 mod tests;
 mod usage;
 
+pub use decision::{
+    DecisionRequest, DecisionResponse, Probability, Question, QuestionKind, Verdict,
+};
 pub use details::{CacheTtl, Details, Modality};
+pub use embedding::{EmbedRequest, EmbedResponse};
+pub use generation::{GenerateResponse, ModelRequest, StreamEvent};
 pub use id::{ModelId, ModelRef};
 pub use model::{Capabilities, FinishReason, Lifecycle, Limits, Mode, ModelDescriptor, Output};
 pub use money::{Billing, Money};
 pub use options::{Field, Options, ProviderOptions, Warning, accept};
 pub use outcome::{Outcome, Receipt};
+pub use provider::{Decider, Embedder, Generator, Provider, Stream, once};
 pub use usage::{InputTokenUsage, OutputTokenUsage, ReasoningAccounting, Usage, WorkKind};

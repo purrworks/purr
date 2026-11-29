@@ -28,7 +28,7 @@ use crate::error::{Error, Result};
 ///
 /// Implemented by the driver's own crate, next to the operation it configures. The id is a literal, so
 /// it cannot be assembled from user input by mistake.
-pub trait ProviderOptions: Send + Sync + 'static {
+pub trait ProviderOptions: Clone + Send + Sync + 'static {
     /// A stable name, `vendor/operation`, such as `openai/text` or `openai/image`.
     ///
     /// It appears in error messages and in the list a driver declares it accepts, which is what turns
@@ -36,12 +36,43 @@ pub trait ProviderOptions: Send + Sync + 'static {
     const ID: &'static str;
 }
 
+/// A value behind the erasure, with the two things a request needs from it: a downcast and a clone.
+///
+/// `Box<dyn Any>` carries neither on its own. Cloning matters because a request is cloned: a fallback
+/// chain sends one conversation to several models, and rebuilding the options for each attempt would
+/// make a retry a different call.
+trait Erased: Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+    fn clone_box(&self) -> Box<dyn Erased>;
+}
+
+impl<T: ProviderOptions> Erased for T {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn clone_box(&self) -> Box<dyn Erased> {
+        Box::new(self.clone())
+    }
+}
+
 /// The typed options of one call, keyed by name.
 ///
 /// One value per name, because two values for one operation have no meaning: a driver asks for the
 /// type it serves, and either finds it or does not.
 #[derive(Default)]
-pub struct Options(BTreeMap<&'static str, Box<dyn Any + Send + Sync>>);
+pub struct Options(BTreeMap<&'static str, Box<dyn Erased>>);
+
+impl Clone for Options {
+    fn clone(&self) -> Self {
+        Self(
+            self.0
+                .iter()
+                .map(|(id, value)| (*id, value.clone_box()))
+                .collect(),
+        )
+    }
+}
 
 impl Options {
     /// Empty.
@@ -62,15 +93,16 @@ impl Options {
     /// The options of one type, when this call carries them.
     #[must_use]
     pub fn get<T: ProviderOptions>(&self) -> Option<&T> {
-        self.0.get(T::ID).and_then(|value| value.downcast_ref())
+        self.0
+            .get(T::ID)
+            .and_then(|value| value.as_any().downcast_ref())
     }
 
     /// Take the options of one type out of the set.
     pub fn take<T: ProviderOptions>(&mut self) -> Option<T> {
         self.0
             .remove(T::ID)
-            .and_then(|value| value.downcast::<T>().ok())
-            .map(|value| *value)
+            .and_then(|value| value.clone_box().as_any().downcast_ref::<T>().cloned())
     }
 
     /// Whether anything is carried under this name.
@@ -176,7 +208,7 @@ mod tests {
 
     use super::*;
 
-    #[derive(Debug, PartialEq)]
+    #[derive(Debug, Clone, PartialEq)]
     struct Text {
         temperature: f32,
     }
@@ -185,7 +217,7 @@ mod tests {
         const ID: &'static str = "test/text";
     }
 
-    #[derive(Debug, PartialEq)]
+    #[derive(Debug, Clone, PartialEq)]
     struct Image {
         size: u32,
     }
@@ -252,6 +284,14 @@ mod tests {
     #[test]
     fn an_empty_set_is_accepted_by_any_driver() {
         accept(&Options::new(), &[]).unwrap();
+    }
+
+    #[test]
+    fn options_survive_a_clone_because_a_request_is_cloned_for_a_retry() {
+        let mut options = Options::new();
+        options.insert(Text { temperature: 0.3 });
+        let copy = options.clone();
+        assert_eq!(copy.get::<Text>(), Some(&Text { temperature: 0.3 }));
     }
 
     #[test]
