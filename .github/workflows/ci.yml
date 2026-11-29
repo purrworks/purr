@@ -58,10 +58,13 @@ jobs:
       # One failing platform should not hide the other's result.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: make test
+        # Git Bash on Windows has `make` on its PATH; the default shell is PowerShell, where it does
+        # not. The step is the same command on all three platforms, which is the point.
+        shell: bash
         run: make test
