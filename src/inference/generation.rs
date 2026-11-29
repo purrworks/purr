@@ -169,7 +169,10 @@ pub enum StreamEvent {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![expect(
+        clippy::unwrap_used,
+        reason = "a test asserts, so a panic is how it reports the failure"
+    )]
 
     use super::*;
 
@@ -188,9 +191,9 @@ mod tests {
     }
 
     #[test]
-    fn a_request_is_not_serialisable_because_its_options_are_typed() {
-        // Stated as a test so the cost is visible: a caller that must persist a request chooses its
-        // own representation, rather than `ModelRequest` being shaped around a bag of JSON.
+    fn a_response_still_has_a_wire_form() {
+        // The other half of the trade: requests cannot be serialised because their options are typed,
+        // responses can, because nothing in them is opaque.
         let json = serde_json::to_string(&GenerateResponse {
             model: ModelRef::new("openai/gpt-5").unwrap(),
             message: Message::assistant("hi"),

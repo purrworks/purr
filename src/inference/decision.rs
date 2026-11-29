@@ -13,7 +13,7 @@ pub enum QuestionKind {
     Predicate,
     /// Pick one of the declared choices.
     Choice,
-    /// A value on a declared scale.
+    /// A value on a scale the caller interprets.
     Score,
 }
 
@@ -121,20 +121,60 @@ pub struct DecisionResponse {
 }
 
 impl DecisionResponse {
-    /// Check the accounting, and that every question got exactly one verdict.
+    /// Check the accounting, and check every verdict against the question it answers.
+    ///
+    /// Counting alone would let a driver answer a choice question with a label it never offered, or
+    /// answer a predicate question with a score. Both are contradictions of the same kind the
+    /// accounting check rejects, and both are cheap to catch here because the questions are in hand.
     ///
     /// # Errors
     ///
-    /// A broken breakdown, or a response that answers a different number of questions than it was
-    /// asked.
-    pub fn validate(&self, expected: usize) -> crate::error::Result<()> {
+    /// A broken breakdown, a different number of verdicts than questions, a verdict of the wrong shape
+    /// for its question, or a choice the question did not offer.
+    pub fn validate(&self, questions: &[Question]) -> crate::error::Result<()> {
         self.outcome.validate()?;
-        if self.verdicts.len() != expected {
-            return Err(crate::error::Error::internal(format!(
-                "{expected} questions were answered {} times",
-                self.verdicts.len()
-            ))
+        if self.verdicts.len() != questions.len() {
+            return Err(crate::error::Error::new(
+                crate::ErrorKind::Unusable,
+                format!(
+                    "{} questions were answered {} times",
+                    questions.len(),
+                    self.verdicts.len()
+                ),
+            )
             .at("verdicts"));
+        }
+
+        for (index, (question, verdict)) in questions.iter().zip(&self.verdicts).enumerate() {
+            let at = format!("verdicts[{index}]");
+            match (question.kind, verdict) {
+                // A refusal answers any question: a model that declines has still answered.
+                (_, Verdict::Refused { .. }) => {}
+                (QuestionKind::Predicate, Verdict::Predicate { .. })
+                | (QuestionKind::Score, Verdict::Score { .. }) => {}
+                (QuestionKind::Choice, Verdict::Choice { choice })
+                    if question.choices.iter().any(|offered| offered == choice) => {}
+                (QuestionKind::Choice, Verdict::Choice { choice }) => {
+                    return Err(crate::error::Error::new(
+                        crate::ErrorKind::Unusable,
+                        format!(
+                            "question {:?} was answered with {choice:?}, which it did not offer",
+                            question.name
+                        ),
+                    )
+                    .at(at));
+                }
+                (kind, _) => {
+                    return Err(crate::error::Error::new(
+                        crate::ErrorKind::Unusable,
+                        format!(
+                            "question {:?} is a {kind:?} and got another shape of verdict",
+                            question.name
+                        ),
+                    )
+                    .at(at));
+                }
+            }
         }
         Ok(())
     }
@@ -142,7 +182,10 @@ impl DecisionResponse {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![expect(
+        clippy::unwrap_used,
+        reason = "a test asserts, so a panic is how it reports the failure"
+    )]
 
     use super::*;
 

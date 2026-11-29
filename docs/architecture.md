@@ -21,7 +21,11 @@ message      Message · Content · Part · ToolCall · ToolResult · Arguments
              ToolName · ToolDefinition
 inference    ModelRef · Capabilities · Limits · Mode · Output
              ModelRequest · GenerateResponse · StreamEvent
-             Usage · Outcome · Money · ExtensionSet
+             EmbedRequest · EmbedResponse
+             Question · Verdict · DecisionRequest · DecisionResponse
+             ProviderOptions · Options
+             Usage · Outcome · Money
+             Generator · Embedder · Decider · Stream · Provider
 sandbox      Confine · Enforcement · ExecOptions · SessionExit
              Backend · Sandbox · the exec tool
 tool         Tool · Registry · Binding · CapSet
@@ -69,8 +73,16 @@ decision.
 An application that needs them builds them.
 
 **Provider clients.** Drivers change faster than this crate should. `inference`
-defines the trait; a driver such as `purr-openai` lives in its own crate and
+defines the traits; a driver such as `purr-openai` lives in its own crate and
 depends on this one.
+
+## Dependencies
+
+`serde` and `serde_json`, because every shape that travels has to be encodable and because
+`ToolArguments` keeps the bytes a model sent. `async-trait`, because an `async fn` in a trait is not
+object-safe on the pinned toolchain and `Provider` has to hold a `dyn Generator`; the alternative is
+writing `Pin<Box<dyn Future>>` in every driver. `tokio` is a development dependency for
+`#[tokio::test]`. Anything else is absent on purpose.
 
 **A `utils` module.** No such module exists. There is no rule for what would
 belong in it, so nothing could be kept out. Small helpers stay with the type they

@@ -11,6 +11,12 @@
 //! inserts a concrete value, whoever serves it asks for that concrete type back. A misspelled name is
 //! not a value that fails at runtime; it is not code that compiles.
 //!
+//! One contract is not enforceable by the compiler: two types in the process must not declare the same
+//! [`ProviderOptions::ID`]. If they did, [`accept`] would pass on the shared name and the driver's
+//! `get::<T>()` would find a value of the other type and return `None` — a setting silently ignored,
+//! which is the state this module exists to prevent. Ids are written as literals in the driver's own
+//! crate, so the collision is visible in a review.
+//!
 //! # What this costs
 //!
 //! A request carrying `Options` cannot derive `Serialize`: a `Box<dyn Any>` has no wire form. That is
@@ -19,6 +25,7 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -27,8 +34,8 @@ use crate::error::{Error, Result};
 /// One driver's options for one of its operations.
 ///
 /// Implemented by the driver's own crate, next to the operation it configures. The id is a literal, so
-/// it cannot be assembled from user input by mistake.
-pub trait ProviderOptions: Clone + Send + Sync + 'static {
+/// it cannot be assembled from user input by mistake, and it is unique in the process.
+pub trait ProviderOptions: Send + Sync + 'static {
     /// A stable name, `vendor/operation`, such as `openai/text` or `openai/image`.
     ///
     /// It appears in error messages and in the list a driver declares it accepts, which is what turns
@@ -36,23 +43,17 @@ pub trait ProviderOptions: Clone + Send + Sync + 'static {
     const ID: &'static str;
 }
 
-/// A value behind the erasure, with the two things a request needs from it: a downcast and a clone.
+/// A value behind the erasure, with the one thing a caller needs from it: a downcast.
 ///
-/// `Box<dyn Any>` carries neither on its own. Cloning matters because a request is cloned: a fallback
-/// chain sends one conversation to several models, and rebuilding the options for each attempt would
-/// make a retry a different call.
+/// `Box<dyn Any>` would do, but the values live in an `Arc` so that cloning a request is a map of
+/// reference-count bumps rather than a deep copy of every driver's settings.
 trait Erased: Send + Sync {
     fn as_any(&self) -> &dyn Any;
-    fn clone_box(&self) -> Box<dyn Erased>;
 }
 
 impl<T: ProviderOptions> Erased for T {
     fn as_any(&self) -> &dyn Any {
         self
-    }
-
-    fn clone_box(&self) -> Box<dyn Erased> {
-        Box::new(self.clone())
     }
 }
 
@@ -60,19 +61,8 @@ impl<T: ProviderOptions> Erased for T {
 ///
 /// One value per name, because two values for one operation have no meaning: a driver asks for the
 /// type it serves, and either finds it or does not.
-#[derive(Default)]
-pub struct Options(BTreeMap<&'static str, Box<dyn Erased>>);
-
-impl Clone for Options {
-    fn clone(&self) -> Self {
-        Self(
-            self.0
-                .iter()
-                .map(|(id, value)| (*id, value.clone_box()))
-                .collect(),
-        )
-    }
-}
+#[derive(Default, Clone)]
+pub struct Options(BTreeMap<&'static str, Arc<dyn Erased>>);
 
 impl Options {
     /// Empty.
@@ -86,7 +76,7 @@ impl Options {
     /// Nothing is validated beyond the type system: `T::ID` is a literal in the driver's crate, so
     /// there is no syntax to get wrong.
     pub fn insert<T: ProviderOptions>(&mut self, value: T) -> &mut Self {
-        self.0.insert(T::ID, Box::new(value));
+        self.0.insert(T::ID, Arc::new(value));
         self
     }
 
@@ -96,13 +86,6 @@ impl Options {
         self.0
             .get(T::ID)
             .and_then(|value| value.as_any().downcast_ref())
-    }
-
-    /// Take the options of one type out of the set.
-    pub fn take<T: ProviderOptions>(&mut self) -> Option<T> {
-        self.0
-            .remove(T::ID)
-            .and_then(|value| value.clone_box().as_any().downcast_ref::<T>().cloned())
     }
 
     /// Whether anything is carried under this name.
@@ -167,7 +150,7 @@ pub fn accept(options: &Options, accepts: &[&str]) -> Result<()> {
 /// One vocabulary for warnings and errors, so "the output was adjusted" and "the tools were dropped"
 /// point at the same coordinates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "field", rename_all = "snake_case")]
+#[serde(tag = "about", rename_all = "snake_case")]
 pub enum Field {
     /// The model reference.
     Model,
@@ -204,11 +187,14 @@ pub struct Warning {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![expect(
+        clippy::unwrap_used,
+        reason = "a test asserts, so a panic is how it reports the failure"
+    )]
 
     use super::*;
 
-    #[derive(Debug, Clone, PartialEq)]
+    #[derive(Debug, PartialEq)]
     struct Text {
         temperature: f32,
     }
@@ -217,7 +203,7 @@ mod tests {
         const ID: &'static str = "test/text";
     }
 
-    #[derive(Debug, Clone, PartialEq)]
+    #[derive(Debug, PartialEq)]
     struct Image {
         size: u32,
     }
@@ -258,15 +244,6 @@ mod tests {
         options.insert(Text { temperature: 0.1 });
         assert_eq!(options.len(), 1);
         assert_eq!(options.get::<Text>().unwrap().temperature, 0.1);
-    }
-
-    #[test]
-    fn taking_the_options_leaves_the_set_empty() {
-        let mut options = Options::new();
-        options.insert(Text { temperature: 0.5 });
-        assert_eq!(options.take::<Text>(), Some(Text { temperature: 0.5 }));
-        assert!(options.is_empty());
-        assert!(options.take::<Text>().is_none());
     }
 
     #[test]

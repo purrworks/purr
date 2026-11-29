@@ -1,4 +1,7 @@
-#![allow(clippy::unwrap_used)]
+#![expect(
+    clippy::unwrap_used,
+    reason = "a test asserts, so a panic is how it reports the failure"
+)]
 
 use super::*;
 

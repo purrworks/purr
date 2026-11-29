@@ -7,7 +7,7 @@
 //! | --- | --- |
 //! | [`error`] | One failure shape, with a coordinate in the request. |
 //! | [`message`] | Messages, their parts, and the tool definitions that ride beside them. |
-//! | [`inference`] | Model identity, capabilities and limits, extensions, and what a call cost. |
+//! | [`inference`] | Model identity, capabilities, the call shapes, the driver traits, and what a call cost. |
 //!
 //! What is absent is as deliberate as what is present. There is no loop, no storage, no session and
 //! no provider client: the application owns the conversation and decides when to call a model or run

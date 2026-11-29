@@ -150,8 +150,8 @@ impl Provider {
     /// For a driver's own tests. An application calls [`Provider::generate`], which refuses options
     /// the driver does not declare and checks the accounting before returning it.
     #[must_use]
-    pub fn generator(&self) -> &Arc<dyn Generator> {
-        &self.generator
+    pub fn generator(&self) -> &dyn Generator {
+        self.generator.as_ref()
     }
 
     /// One call, answered whole, with the options and the accounting checked.
@@ -190,8 +190,22 @@ impl Provider {
         })?;
         accept(&request.options, embedder.accepts())?;
         let expected = request.input.len();
+        let width = request.dimensions;
         let response = embedder.embed(request).await?;
         response.validate(expected)?;
+        if let Some(width) = width {
+            let wrong = response
+                .vectors
+                .iter()
+                .find(|vector| vector.len() != width as usize);
+            if wrong.is_some() {
+                return Err(Error::new(
+                    ErrorKind::Unusable,
+                    format!("a vector is not the {width} dimensions that were requested"),
+                )
+                .at("vectors"));
+            }
+        }
         Ok(response)
     }
 
@@ -207,9 +221,11 @@ impl Provider {
             .as_ref()
             .ok_or_else(|| Error::new(ErrorKind::Unsupported, "this vendor serves no judgments"))?;
         accept(&request.options, decider.accepts())?;
-        let expected = request.questions.len();
+        // The questions are kept so the answers can be checked against them: a driver that answers a
+        // choice question with an undeclared label, or with the wrong shape, has not answered it.
+        let questions = request.questions.clone();
         let response = decider.decide(request).await?;
-        response.validate(expected)?;
+        response.validate(&questions)?;
         Ok(response)
     }
 }
@@ -235,7 +251,17 @@ struct CheckedStream {
 #[async_trait]
 impl Stream for CheckedStream {
     async fn next(&mut self) -> Option<Result<StreamEvent>> {
-        self.inner.next().await
+        match self.inner.next().await {
+            Some(Ok(event)) => {
+                if let StreamEvent::Usage { usage } = &event
+                    && let Err(error) = usage.validate()
+                {
+                    return Some(Err(error));
+                }
+                Some(Ok(event))
+            }
+            other => other,
+        }
     }
 
     fn result(self: Box<Self>) -> Result<GenerateResponse> {
@@ -249,45 +275,20 @@ impl Stream for CheckedStream {
     }
 }
 
-/// A stream that yields one event: what a driver returns for a call with no incremental form.
-///
-/// # Errors
-///
-/// Its `result` fails, because a single event is not an assembled answer.
-pub async fn once(event: StreamEvent) -> Result<Box<dyn Stream>> {
-    Ok(Box::new(Once { event: Some(event) }))
-}
-
-struct Once {
-    event: Option<StreamEvent>,
-}
-
-#[async_trait]
-impl Stream for Once {
-    async fn next(&mut self) -> Option<Result<StreamEvent>> {
-        self.event.take().map(Ok)
-    }
-
-    fn result(self: Box<Self>) -> Result<GenerateResponse> {
-        Err(Error::internal(
-            "a single-event stream has no assembled response",
-        ))
-    }
-
-    async fn close(self: Box<Self>) {}
-}
-
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![expect(
+        clippy::unwrap_used,
+        reason = "a test asserts, so a panic is how it reports the failure"
+    )]
 
     use std::sync::Arc;
 
     use super::*;
     use crate::Message;
     use crate::inference::{
-        FinishReason, ModelRef, Options, Outcome, ProviderOptions, Question, QuestionKind, Usage,
-        Verdict,
+        FinishReason, ModelRef, Options, Outcome, Probability, ProviderOptions, Question,
+        QuestionKind, Usage, Verdict,
     };
 
     #[derive(Debug, Clone, PartialEq)]
@@ -328,7 +329,12 @@ mod tests {
             &["test/text"]
         }
 
-        async fn generate(&self, _request: ModelRequest) -> Result<GenerateResponse> {
+        async fn generate(&self, request: ModelRequest) -> Result<GenerateResponse> {
+            // The test that options reach a driver asserts through this: a driver that silently lost
+            // them would fail here rather than pass a test that only checked for `Ok`.
+            if let Some(temperature) = request.options.get::<Temperature>() {
+                assert_eq!(*temperature, Temperature(0.2));
+            }
             Ok(answer())
         }
 
@@ -564,7 +570,7 @@ mod tests {
             verdicts: Vec::new(),
         }));
         let error = provider.decide(one_question()).await.unwrap_err();
-        assert_eq!(error.kind, ErrorKind::Internal);
+        assert_eq!(error.kind, ErrorKind::Unusable);
         assert_eq!(error.field.as_deref(), Some("verdicts"));
     }
 
@@ -593,19 +599,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_single_event_stream_yields_the_event_and_has_no_assembled_answer() {
-        let mut stream = once(StreamEvent::Text {
-            index: 0,
-            text: "x".to_owned(),
-        })
-        .await
-        .unwrap();
-        assert!(stream.next().await.is_some());
-        assert!(stream.next().await.is_none());
-        assert!(stream.result().is_err());
-    }
-
-    #[tokio::test]
     async fn the_unchecked_door_really_is_unchecked() {
         // `Provider::generator` exists for a driver's own tests, so it must not perform the checks
         // `Provider::generate` does. This test states the trade: bypassing the door bypasses both.
@@ -623,5 +616,87 @@ mod tests {
             provider.generator().generate(request).await.is_ok(),
             "and it does not check options either"
         );
+    }
+
+    #[tokio::test]
+    async fn a_verdict_of_the_wrong_shape_is_refused() {
+        let provider = Provider::new(Arc::new(Quiet)).with_decider(Arc::new(Judge {
+            // The question asks for a choice; a score is an answer to something else.
+            verdicts: vec![Verdict::Score {
+                value: Probability::from_parts(500_000).unwrap(),
+            }],
+        }));
+        let error = provider.decide(one_question()).await.unwrap_err();
+        assert_eq!(error.kind, crate::ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some("verdicts[0]"));
+    }
+
+    #[tokio::test]
+    async fn a_choice_the_question_never_offered_is_refused() {
+        let provider = Provider::new(Arc::new(Quiet)).with_decider(Arc::new(Judge {
+            verdicts: vec![Verdict::Choice {
+                choice: "maybe".to_owned(),
+            }],
+        }));
+        let error = provider.decide(one_question()).await.unwrap_err();
+        assert_eq!(error.kind, crate::ErrorKind::Unusable);
+        assert!(error.message.contains("maybe"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_answers_any_kind_of_question() {
+        let provider = Provider::new(Arc::new(Quiet)).with_decider(Arc::new(Judge {
+            verdicts: vec![Verdict::Refused {
+                reason: "not enough evidence".to_owned(),
+            }],
+        }));
+        provider.decide(one_question()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_vector_that_ignores_the_requested_width_is_refused() {
+        struct Narrow;
+
+        #[async_trait]
+        impl Embedder for Narrow {
+            async fn embed(&self, _request: EmbedRequest) -> Result<EmbedResponse> {
+                Ok(EmbedResponse {
+                    model: ModelRef::new("test/embed").unwrap(),
+                    vectors: vec![vec![0.0; 4]],
+                    outcome: Outcome::default(),
+                })
+            }
+        }
+
+        let provider = Provider::new(Arc::new(Quiet)).with_embedder(Arc::new(Narrow));
+        let request = EmbedRequest {
+            input: vec![crate::message::Content::text("a document")],
+            dimensions: Some(8),
+            ..EmbedRequest::default()
+        };
+        let error = provider.embed(request).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable);
+        assert_eq!(error.field.as_deref(), Some("vectors"));
+    }
+
+    #[tokio::test]
+    async fn an_interim_usage_that_contradicts_itself_stops_the_stream() {
+        let provider = Provider::new(Arc::new(Streaming {
+            events: vec![Ok(StreamEvent::Usage {
+                usage: Usage {
+                    input_tokens: 1,
+                    input: crate::inference::InputTokenUsage {
+                        cache_read_tokens: Some(50),
+                        ..Default::default()
+                    },
+                    ..Usage::default()
+                },
+            })],
+            answer: Some(Ok(answer())),
+        }));
+
+        let mut stream = provider.generate_stream(request()).await.unwrap();
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
     }
 }
