@@ -78,11 +78,13 @@ serve.
 
 ## Errors
 
-One `Error` type with three fields:
+One `Error` type with four fields:
 
 - `kind`: what a program branches on, as a closed set so a dashboard can group by it
 - `field`: a dotted path into the request, so a caller can find the spot
 - `message`: for a human
+- `retry_after_millis`: how long to wait before a retry, when the failure names a
+  delay. A caller reads a field instead of parsing a number out of `message`.
 
 A failure the model must read is a `ToolResult` with `is_error` set. The text is
 the recovery information, and the model reads content rather than status codes.
