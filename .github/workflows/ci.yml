@@ -23,6 +23,8 @@ permissions:
   contents: read
 
 jobs:
+  # Formatting, lints, documentation and dependency policy run once, on Linux: they read the same
+  # bytes on every platform, and running them three times would only make the queue longer.
   gate:
     name: Gate
     runs-on: ubuntu-latest
@@ -44,18 +46,33 @@ jobs:
       - name: Install prettier
         run: make setup
 
-      - name: make ci
-        # `fmt-check`, `lint`, `test`, `doc`, then `deny`.
-        run: make ci
+      - name: make fmt-check lint doc deny
+        run: make fmt-check lint doc deny
 
-  test-macos:
-    name: Test (macOS)
-    # The sandbox seam is platform-specific, and this repository is developed on macOS. Testing only
-    # on Linux would leave half of it unexercised.
-    runs-on: macos-latest
+  # The tests run everywhere the crate claims to work. `sandbox` is platform-specific, and a
+  # repository developed on macOS that only tests on Linux has one platform unexercised.
+  test:
+    # The label is the platform a reader cares about; `runs-on` is the image GitHub calls it by.
+    # `ubuntu-latest` is Linux, and naming the job after the image would ask a reader to know that.
+    name: Test (${{ matrix.platform }})
+    runs-on: ${{ matrix.image }}
+    strategy:
+      # One failing platform should not hide the others' results.
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux
+            image: ubuntu-latest
+          - platform: macOS
+            image: macos-latest
+          - platform: Windows
+            image: windows-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: make test
+        # Git Bash on Windows has `make` on its PATH; the default shell is PowerShell, where it does
+        # not. The step is the same command on all three platforms, which is the point.
+        shell: bash
         run: make test

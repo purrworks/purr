@@ -6,37 +6,44 @@ gate fails.
 ## What this repository is
 
 `purr` is a Rust library of building blocks for applications that build their own agents: messages,
-model calls, tools, sandboxed execution and skills.
+model calls, tools, sandboxed execution and skills. It is a kit, not a runtime; the application owns
+the conversation and decides when to call a model or run a tool.
 
-It is a kit, not a runtime. There is no loop, no storage, no session and no provider client. The
-application owns the conversation and decides when to call a model or run a tool. `docs/architecture.md`
-states the rules; read it before changing a module boundary.
+`README.md` and `docs/architecture.md` describe the target tree, and `src/` is smaller than they
+are. Check what exists before naming a path, and do not create a module just to make an import
+resolve.
 
 ## Commands
 
 ```bash
-make ci          # everything a pull request must pass
+make setup       # once per clone: prettier (pinned in package.json) and cargo-deny
+make test        # the fast loop
+make lint        # clippy, warnings as errors
+make ci          # the gate: fmt-check, lint, test, doc, deny
 make fmt         # write formatting (Rust, then documents)
 ```
 
-`make ci` runs, in order: `fmt-check`, `lint`, `test`, `doc`, `deny`. It is the same set CI runs, so
-a local failure and a red pull request are the same fact. `make setup` installs the two tools that do
-not come with the toolchain: prettier (pinned in `package.json`) and `cargo-deny`.
+`make ci` is the same set CI runs, so a local failure and a red pull request are the same fact.
+`make setup` is required before the first one; skipping it makes the gate fail for a reason that is
+not the change.
 
 `cargo build` succeeding is not evidence of anything here: the lints carry the rules, and they only
 apply to the targets clippy actually visited.
 
 ## Definition of done
 
-A change is done when:
-
-1. `make ci` passes, with no output from the first two steps.
+1. `make ci` passes: no formatting diff, and no warning from any step.
 2. Every new public item has a doc comment. `missing_docs` is a deny, so this is checked rather than
    remembered.
 3. Every new behaviour has a test. A test that only proves the code compiles is not one; assert the
    rule the code exists to keep.
 
-## Invariants
+Green is a floor, not the definition. A change that reaches it by removing a test or relaxing a lint
+is not done; see **Never**.
+
+## Rules
+
+Each of these is why a boundary sits where it does. `docs/architecture.md` carries the argument.
 
 **Dependencies point downward.**
 
@@ -46,63 +53,90 @@ error ← message ← inference ← tool
               ↖       skill  ←┘
 ```
 
-`message` must not name `inference` or `tool`. `inference` must not name `tool`: a tool may call a
-model, so naming the definition from `tool` would make the two depend on each other. Only application
-code depends on `tool`.
+`message` must not name `inference` or `tool`; `inference` must not name `tool`: a tool may call a
+model, so naming the definition from `tool` would make the two depend on each other. Only
+application code depends on `tool`.
 
-**Declarative types go in `message`, executable code in `tool`.** `ToolDefinition` and `ToolName`
-live beside the messages because both are input a model reads.
+**Declarative types in `message`, executable code in `tool`.** `ToolDefinition` and `ToolName` sit
+beside the messages because both are input a model reads.
 
-**A tool receives the capabilities it declared, and nothing else.** An undeclared capability reads as
-absent. Do not hand a tool a wider set because it is already assembled.
+**A tool receives the capabilities it declared, and nothing else.** An undeclared capability reads
+as absent. Do not hand a tool a wider set because it is already assembled.
 
 **Absence is not zero.** Optional counters stay `Option`. A missing measurement and a measured zero
-are different facts, and code that folds them together produces totals nobody can defend.
+are different facts.
 
-**No silent downgrade.** A sandbox boundary a backend cannot enforce is an error where the instance
-is built, never a weaker boundary that runs anyway.
-
-## Lints and what they mean in practice
-
-`unsafe_code = "forbid"`, `missing_docs = "deny"`, `clippy::unwrap_used = "deny"`,
-`clippy::expect_used = "warn"`, and CI passes `-D warnings`, so the warning fails too.
-
-- No `unwrap()` outside `#[cfg(test)]`.
-- No `expect()` outside tests. If a value truly cannot fail, construct it without a fallible call or
-  return a `Result`.
-- Never silence a lint with `#[allow(...)]`. Use `#[expect(lint, reason = "...")]`, so the day the
-  lint stops firing, the suppression does too.
-- If a lint complains about dead code, delete the code. Do not annotate it.
+**No silent downgrade.** A boundary a backend cannot enforce is an error where the instance is
+built, never a weaker boundary that runs anyway.
 
 ## Errors
 
 One `Error` type: `kind` for branching, `field` for locating the problem, `message` for a human, and
-`retry_after_millis` for a delay a caller should honour.
+`retry_after_millis` for a delay a caller should honour. Do not add a second error type.
 
-- A failure the caller must handle is `Err`.
-- A failure a _model_ must read is a `Content` with `is_error` on the `ToolResult`. The text is the
-  recovery information, and the model reads content, not status codes.
-- Do not add a second error type. Adding a `kind` variant is a vocabulary change, so change the
-  vocabulary deliberately.
+A failure the caller must handle is `Err`. A failure a _model_ must read is a `Content` with
+`is_error` on the `ToolResult`: the text is the recovery information, and a model reads content, not
+status codes. Adding a `kind` variant is a vocabulary change, so change the vocabulary deliberately.
 
-## Changing the shape
+## Ask first
 
-A new module, or a new top-level type that other modules import, is a change to `docs/architecture.md`
-first, in both languages. A document that describes a tree nobody has is worse than no document.
+- **A new dependency.** `serde` and `serde_json` are the whole set; `anyhow`, `thiserror` and
+  `async-trait` are deliberately absent.
+- **A change to a public type's shape**, an `ErrorKind` variant, or moving a type between modules.
+- **Raising `rust-version`, the edition, or the pinned toolchain.** Use the API that is available
+  now instead of the one that would be convenient.
+- **Editing the gate itself**: `Makefile`, `deny.toml`, `Cargo.toml` `[lints]`, `.github/`.
+
+## Never
+
+- **Never make the gate pass by weakening it.** No deleting or `#[ignore]`-ing a test, no relaxing a
+  lint, no `allow` in `deny.toml`, no `--no-verify`. If `make ci` fails for a reason unrelated to
+  your change, say so rather than working around it.
+- No `#[allow(...)]`. Use `#[expect(lint, reason = "...")]`, in tests too: a test module that calls
+  `unwrap()` carries `#![expect(clippy::unwrap_used, reason = ...)]` rather than an `allow`.
+- No `unwrap()` or `expect()` outside `#[cfg(test)]`. If a value truly cannot fail, construct it
+  without a fallible call.
+- No `unsafe`. It is `forbid`, so this is not a discussion.
+- If a lint complains about dead code, delete the code. Do not annotate it.
+- Do not add a loop, a store, a session, a daemon or a provider client. Their absence is the design;
+  an application that needs one writes it.
+- Do not create a `utils` module. Small helpers live with the type they serve.
+- Do not make the crate async where it does not need to be. The seams are async; the data is not.
+- Do not commit `.env`, keys, or anything under `docs/plans/`. `.gitignore` is a whitelist: a new
+  file is invisible until a rule names it, so add the rule rather than `git add -f`.
+- Do not force-push. `main` is protected and changes arrive by pull request.
 
 ## Tests
 
 - Name the rule, not the function: `a_tool_receives_only_what_it_declared`, not `test_binding`.
 - Prefer asserting the failure mode. A test that only checks the happy path documents nothing.
-- A test that reads files (layering, schema snapshots) must also assert that it found something, so it
-  cannot pass by reading nothing.
+- A test that reads files (layering, schema snapshots) must also assert that it found something, so
+  it cannot pass by reading nothing.
+- Unit tests live in `#[cfg(test)] mod tests` beside the code. A claim about the crate rather than a
+  function, such as the layering rule, goes in `tests/` as an integration test.
 
-## Do not
+## Docs and comments
 
-- Do not add a loop, a store, a session, a daemon or a provider client. Their absence is the design;
-  an application that needs one writes it.
-- Do not create a `utils` module. Small helpers live with the type they serve.
-- Do not make the crate async where it does not need to be. The seams are async; the data is not.
-- Do not commit `.env`, keys, or anything under `docs/plans/`. `.gitignore` is a whitelist: a new file
-  is invisible until a rule names it, so add the rule rather than `git add -f`.
-- Do not force-push. `main` is protected and changes arrive by pull request.
+- A new module, or a new top-level type other modules import, is a change to the shape:
+  `docs/architecture.md` first, in both languages, then the module tables in `README.md`,
+  `README_CN.md` and `src/lib.rs`. A document that describes a tree nobody has is worse than no
+  document.
+- Comments say why. One sentence, sentence case, no emoji, no banner rules. `rustfmt.toml` owns
+  layout and import order; do not restate them in prose.
+- Every Markdown file here is formatted by prettier, including this one. Do not hand-align tables;
+  `make fmt` does it.
+
+A field, as it is written here:
+
+```rust
+/// How long to wait before a retry, when the failure names a delay.
+///
+/// A field, so a caller does not read a number out of `message`.
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub retry_after_millis: Option<u64>,
+```
+
+## Commits
+
+`feat:` / `fix:` / `docs:` / `chore:`, then a lowercase sentence with no trailing period:
+`docs: state the architecture, in both languages`. One milestone per pull request.

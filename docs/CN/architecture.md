@@ -69,11 +69,13 @@ error ← message ← inference ← tool
 
 ## 错误
 
-一个 `Error` 类型，三个字段：
+一个 `Error` 类型，四个字段：
 
 - `kind`：程序分支判断的依据，封闭集合，看板可以按它分组
 - `field`：指向请求中具体位置的点分路径，调用方据此定位
 - `message`：给人读的
+- `retry_after_millis`：失败自带延迟时，调用方应当等待的毫秒数。调用方读一个字段，而不
+  是从 `message` 里解析数字。
 
 模型必须读到的失败是带 `is_error` 的 `ToolResult`。那段文字就是恢复信息，模型读的是内容，
 不是状态码。
