@@ -12,7 +12,7 @@ fn arguments_round_trip_as_an_object() {
     let call = ToolCall {
         id: "c1".to_owned(),
         name: ToolName::new("read").unwrap(),
-        arguments: ToolArguments::new(r#"{"path":"/a"}"#),
+        arguments: ToolArguments::new(r#"{"path":"/a"}"#).unwrap(),
     };
     let json = serde_json::to_string(&call).unwrap();
     assert!(json.contains(r#""arguments":{"path":"/a"}"#), "{json}");
@@ -26,7 +26,7 @@ fn arguments_decode_into_a_type() {
     struct Read {
         path: String,
     }
-    let arguments = ToolArguments::new(r#"{"path":"/a"}"#);
+    let arguments = ToolArguments::new(r#"{"path":"/a"}"#).unwrap();
     let read: Read = arguments.decode().unwrap();
     assert_eq!(read.path, "/a");
 }
@@ -267,4 +267,31 @@ fn every_kind_is_listed_exactly_once() {
         seen.push(*kind);
     }
     assert_eq!(seen.len(), 9);
+}
+
+#[test]
+fn arguments_keep_the_bytes_they_arrived_with() {
+    // The point of keeping raw JSON: a remote executor is asked to run exactly these bytes.
+    let spaced = ToolArguments::new(r#"{"path": "/a", "mode": "read"}"#).unwrap();
+    let compact = ToolArguments::new(r#"{"path":"/a","mode":"read"}"#).unwrap();
+    assert_eq!(spaced.raw(), r#"{"path": "/a", "mode": "read"}"#);
+    assert_eq!(compact.raw(), r#"{"path":"/a","mode":"read"}"#);
+    assert_ne!(
+        spaced, compact,
+        "same object, different bytes, so different values"
+    );
+
+    let json = serde_json::to_string(&spaced).unwrap();
+    assert_eq!(
+        json, r#"{"path": "/a", "mode": "read"}"#,
+        "serialising forwards the bytes instead of re-encoding them"
+    );
+}
+
+#[test]
+fn arguments_must_be_a_json_object() {
+    assert!(ToolArguments::new("not json").is_err());
+    let error = ToolArguments::new("[1, 2]").unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("arguments"));
+    assert!(ToolArguments::default().raw() == "{}");
 }

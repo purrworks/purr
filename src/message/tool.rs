@@ -1,11 +1,11 @@
-//! The tool nouns: what a tool is called, what it claims to accept, and the arguments one call
-//! carries.
+//! The tool nouns: what a tool is called, what it claims to accept, one call, and its result.
 //!
-//! All three are declarative, which is why they live in `message` rather than in `tool`: they are
-//! input a model reads.
+//! All of them are declarative, which is why they live in `message` rather than in `tool`: they are
+//! input a model reads, or the answer it produced. What lives in `tool` is the code that runs one.
 
 use serde::{Deserialize, Serialize};
 
+use super::Content;
 use crate::error::{Error, Result};
 
 /// What a model is told a tool accepts.
@@ -88,53 +88,135 @@ impl std::fmt::Display for ToolName {
     }
 }
 
-/// The argument object of one call.
+/// The argument object of one call, exactly as it arrived.
 ///
-/// The bytes are private and every constructor copies them. A call that has
-/// entered the log is immutable — it is content-addressed — and a caller still
-/// holding the source `Vec<u8>` would otherwise be able to change a
-/// conversation that has already been recorded.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolArguments(Box<str>);
+/// Kept as raw JSON rather than as a parsed value, so a call can be forwarded without being
+/// re-encoded. `{"a":1}` and `{"a": 1}` are the same object and different bytes, and re-encoding
+/// would quietly pick one for the caller — which matters when the argument object is the thing a
+/// remote executor is asked to run.
+///
+/// Equality is therefore **byte** equality, not semantic equality. Two objects that differ only in
+/// whitespace compare unequal, because they are not the same bytes.
+///
+/// A tool decodes this into its own type; the crate never guesses which.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolArguments(Box<serde_json::value::RawValue>);
+
+impl PartialEq for ToolArguments {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw() == other.raw()
+    }
+}
+
 impl Default for ToolArguments {
     fn default() -> Self {
         Self::empty()
     }
 }
+
 impl ToolArguments {
-    /// Wrap an encoded argument object. The bytes are copied.
-    #[must_use]
-    pub fn new(raw: impl Into<Box<str>>) -> Self {
-        Self(raw.into())
+    /// Wrap an argument object, checking that it is a JSON object.
+    ///
+    /// # Errors
+    ///
+    /// The text is not valid JSON, or it is valid JSON that is not an object.
+    pub fn new(json: &str) -> Result<Self> {
+        let value: serde_json::Value = serde_json::from_str(json).map_err(|error| {
+            Error::invalid(format!("tool arguments are not valid JSON: {error}")).at("arguments")
+        })?;
+        if !value.is_object() {
+            return Err(Error::invalid("tool arguments must be a JSON object").at("arguments"));
+        }
+        Ok(Self::keep(json.to_owned()))
     }
+
     /// An empty object.
     #[must_use]
     pub fn empty() -> Self {
-        Self("{}".into())
+        Self::keep("{}".to_owned())
     }
-    /// The encoded object.
+
+    /// The object as it was written.
     #[must_use]
     pub fn raw(&self) -> &str {
-        &self.0
+        self.0.get()
     }
+
     /// Decode into a caller's type.
+    ///
+    /// # Errors
+    ///
+    /// The bytes do not decode into that type. The error names the field, not the tool.
     pub fn decode<T: for<'de> Deserialize<'de>>(&self) -> Result<T> {
-        serde_json::from_str(&self.0)
+        serde_json::from_str(self.raw())
             .map_err(|error| Error::invalid(format!("tool arguments do not decode: {error}")))
     }
-}
-impl Serialize for ToolArguments {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> StdResult<S::Ok, S::Error> {
-        let value: serde_json::Value =
-            serde_json::from_str(&self.0).map_err(serde::ser::Error::custom)?;
-        value.serialize(serializer)
+
+    /// Keep text that has already been parsed.
+    ///
+    /// `RawValue` accepts anything JSON, and every caller here has just parsed the same text, so the
+    /// conversion cannot fail. A silent fallback would turn an impossible branch into an empty object
+    /// that looks real, which is why this panics instead of inventing a value.
+    fn keep(json: String) -> Self {
+        match serde_json::value::RawValue::from_string(json) {
+            Ok(raw) => Self(raw),
+            Err(_) => unreachable!("the text was parsed as JSON a moment ago"),
+        }
     }
 }
-impl<'de> Deserialize<'de> for ToolArguments {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> StdResult<Self, D::Error> {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        let encoded = serde_json::to_string(&value).map_err(serde::de::Error::custom)?;
-        Ok(Self(encoded.into()))
+
+/// One call the model asked for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    /// The provider-assigned id. Results echo it, and a batch folds back in this
+    /// order.
+    pub id: String,
+    /// Which tool.
+    pub name: ToolName,
+    /// What to pass. Opaque here: decoding it is the tool's business.
+    #[serde(default)]
+    pub arguments: ToolArguments,
+}
+
+/// What one call produced.
+///
+/// Three fields, and no more. A tool does not report cost here and does not ask
+/// for visibility here: the first is accounting's vocabulary and the second is a
+/// projection's, and both would make a result carry an opinion it cannot be
+/// held to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolResult {
+    /// Which call this answers.
+    pub call_id: String,
+    /// What to hand the model. Content, not a string: a tool that returns an
+    /// image and one that returns prose travel the same path.
+    pub content: Content,
+    /// Whether the model should read this as a failure.
+    ///
+    /// The error text is the recovery information, so a failure is content with
+    /// this flag rather than an absent result.
+    #[serde(default)]
+    pub is_error: bool,
+}
+
+impl ToolResult {
+    /// A successful result.
+    #[must_use]
+    pub fn ok(call_id: impl Into<String>, content: Content) -> Self {
+        Self {
+            call_id: call_id.into(),
+            content,
+            is_error: false,
+        }
+    }
+
+    /// A failure the model must read.
+    #[must_use]
+    pub fn failed(call_id: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            call_id: call_id.into(),
+            content: Content::text(message),
+            is_error: true,
+        }
     }
 }
-type StdResult<T, E> = std::result::Result<T, E>;
