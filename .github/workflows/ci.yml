@@ -1,0 +1,46 @@
+# The gate, in one job.
+#
+# The toolchain comes from `rust-toolchain.toml` rather than from this file: rustup reads that file
+# and installs what it names, so the pinned version lives in one place that a commit can review.
+# Writing the version here as well would create a second pin, and two pins drift.
+#
+# `-D warnings` on clippy is deliberate. The crate turns `unwrap_used` into a deny and `expect_used`
+# into a warning; without this flag the second one would pass silently in CI, and the rule would only
+# be enforced on the machine of whoever remembered to read the output.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # A clippy version that answers differently between the runner and a laptop is the same failure
+  # `rust-toolchain.toml` exists to prevent, so the lockfile is the only allowed source of truth.
+  CARGO_NET_RETRY: 3
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show the toolchain rustup selected
+        # Not a step that can fail on its own; it makes the log say which rustfmt and clippy ran,
+        # which is the first question when a formatting diff appears out of nowhere.
+        run: rustup show active-toolchain
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test

@@ -1,0 +1,59 @@
+# Whitelist. Everything is ignored unless a rule below allows it.
+#
+# The reason is the file this rule set keeps out: a `.env` holding a real API key sits in the working
+# tree, one `git add -A` away from being published. A blacklist has to predict every name worth
+# hiding; a whitelist has to name only what belongs.
+#
+# The cost is real and worth stating: a new top-level file, or a new kind of file inside the crate, is
+# invisible until a rule names it. Add the rule rather than `git add -f`.
+*
+*/
+
+# Directories must be re-included for git to descend into them. Their contents stay ignored:
+# `*` matches every file inside, and nothing below allows them wholesale.
+!*/
+
+# The repository's own files.
+!/.gitignore
+!/.github/
+!/.github/**
+!/Cargo.toml
+!/Cargo.lock
+!/rust-toolchain.toml
+!/rustfmt.toml
+!/README.md
+!/README_CN.md
+!/LICENSE
+
+# Documents. `docs/**.md` matches one level only: `**` before a non-slash is a plain `*`, and a `*`
+# does not cross a directory boundary. So `docs/architecture.md` is allowed and anything nested is
+# not, which is what we want for `docs/plans/` (working notes, rewritten constantly). The Chinese
+# translation is published alongside the English one, so its directory is named here.
+!/docs/
+!/docs/**.md
+!/docs/CN/
+!/docs/CN/*.md
+
+# Sources and the example that proves the library is usable without a runtime.
+!/src/
+!/src/**
+!/examples/
+!/examples/**
+
+# Formatting. The pins live in `package.json`/`package-lock.json` for the same reason the toolchain
+# lives in `rust-toolchain.toml`: an unpinned ruler moves without a commit.
+!/Makefile
+!/package.json
+!/package-lock.json
+!/.prettierrc.json
+!/.prettierignore
+
+# Denies come last because the last matching rule wins. These are never allowed, wherever they sit.
+/target/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.keystore
