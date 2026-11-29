@@ -1,0 +1,484 @@
+//! Starting and managing processes.
+//!
+//! The seam is **sessions**, not one-shot calls: a backend implements "start, read by cursor, write,
+//! signal, wait", and one-shot execution is what a caller does to a session. A backend therefore has
+//! one code path instead of two that must stay in step.
+
+use async_trait::async_trait;
+
+use super::{SessionExit, SessionSpec};
+use crate::error::{Error, Result};
+
+/// Which output stream a chunk belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStream {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+    /// A pty, which merges the two.
+    Tty,
+}
+
+/// One piece of output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputChunk {
+    /// The sequence number this chunk occupies.
+    pub seq: u64,
+    /// Which stream it came from.
+    pub stream: SessionStream,
+    /// The bytes, already cut at a UTF-8 boundary by the backend.
+    pub bytes: Vec<u8>,
+}
+
+/// A page of output, read from a cursor.
+///
+/// A log rather than a stream: a caller that reconnects — a restarted client, a
+/// dropped connection, a supervisor adopting its own process table — resumes from
+/// the sequence number it has.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionOutput {
+    /// The cursor to read from next time.
+    pub next_seq: u64,
+    /// The chunks after the requested cursor.
+    pub chunks: Vec<OutputChunk>,
+    /// Whether the process has finished writing.
+    pub eof: bool,
+    /// Output before this position was dropped and can no longer be read.
+    ///
+    /// A backend with a bounded buffer says so rather than skipping quietly, because a gap that is
+    /// not named is a caller that believes it has everything. Local backends always give `None`.
+    pub dropped_before: Option<u64>,
+}
+
+/// How much one `read` asks for when a caller drains a session.
+///
+/// A ceiling rather than "everything": an unbounded read is a call whose cost is decided by the
+/// amount of output, and a session that prints a gigabyte should not arrive in one allocation.
+const PAGE_BYTES: usize = 64 * 1024;
+
+/// A running session, which owns one process.
+#[async_trait]
+pub trait Session: Send + Sync {
+    /// Its id.
+    fn id(&self) -> &str;
+
+    /// Its process id, when it has one.
+    fn pid(&self) -> Option<u32>;
+
+    /// Read output after `after_seq`, up to `max_bytes`.
+    async fn read(&self, after_seq: u64, max_bytes: usize) -> Result<SessionOutput>;
+
+    /// Write to its input.
+    async fn write(&self, bytes: &[u8]) -> Result<()>;
+
+    /// Close its input after everything has been written.
+    async fn close_input(&self) -> Result<()>;
+
+    /// Terminate it.
+    async fn terminate(&self) -> Result<()>;
+
+    /// Wait for it to end.
+    async fn wait(&self) -> Result<SessionExit>;
+
+    /// Release the handle. Terminates a still-running session, because a handle
+    /// that outlived its process is worse than a handle that ended it.
+    async fn close(&self) -> Result<()>;
+}
+
+/// The drain loop, on the trait object rather than in the trait.
+///
+/// A provided `async fn` taking `self: Box<Self>` makes the trait lose its vtable under
+/// `async-trait`, and giving up `Box<dyn Session>` to save one method body is the wrong trade. Here
+/// it is an inherent method on the boxed object, which is the form a caller holds anyway.
+impl dyn Session {
+    /// Read to the end, wait for the exit, and close.
+    ///
+    /// Written once because every caller writes it once, and the one that forgets `close` leaks a
+    /// handle while the one that forgets the cursor repeats output.
+    ///
+    /// # Errors
+    ///
+    /// A read failed, the exit could not be collected, or the session returned neither output nor a
+    /// new cursor.
+    pub async fn collect(self: Box<Self>) -> Result<(SessionExit, SessionOutput)> {
+        let mut collected = SessionOutput::default();
+        let exit = loop {
+            let asked = collected.next_seq;
+            let page = self.read(asked, PAGE_BYTES).await?;
+
+            // A backend that dropped output says so on the page. It is carried up rather than
+            // discarded: an output that reports no gap is an output a caller believes is whole.
+            if let Some(before) = page.dropped_before {
+                collected.dropped_before = Some(
+                    collected
+                        .dropped_before
+                        .map_or(before, |seen| seen.max(before)),
+                );
+            }
+
+            // Reading forever is worse than failing: a backend that returns neither output nor a new
+            // cursor has nothing to say, and looping would hang the caller with no diagnosis.
+            if page.next_seq == asked && page.chunks.is_empty() && !page.eof {
+                return Err(Error::internal(
+                    "the session returned neither output nor a new cursor",
+                )
+                .at("read"));
+            }
+
+            collected.next_seq = page.next_seq;
+            collected.chunks.extend(page.chunks);
+            if page.eof {
+                break self.wait().await?;
+            }
+        };
+        collected.eof = true;
+        self.close().await?;
+        Ok((exit, collected))
+    }
+}
+
+/// A snapshot of one managed session, as [`SessionManager::list`] reports it.
+///
+/// The specification is deliberately reduced: `env` never leaves the session it
+/// belongs to, so a listing cannot become a credential dump.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    /// Which session.
+    pub id: String,
+    /// The command line.
+    pub argv: Vec<String>,
+    /// Its process id.
+    pub pid: Option<u32>,
+    /// Whether it is still running.
+    pub running: bool,
+    /// How it ended, when it has.
+    pub exit: Option<SessionExit>,
+}
+
+/// One boundary, and every session inside it.
+///
+/// Held behind an `Arc` because a handle is shared, which is why `close` takes `&self` rather than
+/// consuming the manager: closing is something two holders may both ask for.
+#[async_trait]
+pub trait SessionManager: Send + Sync {
+    /// Start one session under the confine this manager was opened with.
+    ///
+    /// Starting after [`SessionManager::close`] is an error, never a silent restart of the boundary
+    /// the caller just released.
+    async fn start(&self, spec: SessionSpec) -> Result<Box<dyn Session>>;
+
+    /// Everything still running, when the backend can see it.
+    ///
+    /// An empty list means "no reliable source", which is why the doc says so: a caller asking
+    /// whether it left anything behind needs to read this as "unknown at worst", not as "nothing".
+    /// After [`SessionManager::close`] it is always empty.
+    async fn list(&self) -> Result<Vec<SessionInfo>>;
+
+    /// Terminate one session by id.
+    async fn terminate(&self, id: &str) -> Result<()>;
+
+    /// Release the boundary and every session still inside it. Idempotent.
+    async fn close(&self) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "a test asserts, so a panic is how it reports the failure"
+    )]
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::error::{Error, ErrorKind};
+    use crate::sandbox::{ExitReason, SessionSpec};
+
+    /// What was done to a session, kept outside it so a test can read it after `collect` consumed it.
+    #[derive(Default)]
+    struct Counted {
+        reads: AtomicUsize,
+        waits: AtomicUsize,
+        closes: AtomicUsize,
+    }
+
+    /// A session that answers two pages, the second ending the output.
+    struct TwoPages(Arc<Counted>);
+
+    #[async_trait]
+    impl Session for TwoPages {
+        fn id(&self) -> &str {
+            "s1"
+        }
+
+        fn pid(&self) -> Option<u32> {
+            Some(42)
+        }
+
+        async fn read(&self, _after_seq: u64, _max: usize) -> Result<SessionOutput> {
+            let page = self.0.reads.fetch_add(1, Ordering::SeqCst);
+            let chunk = |seq: u64, bytes: &[u8]| OutputChunk {
+                seq,
+                stream: SessionStream::Stdout,
+                bytes: bytes.to_vec(),
+            };
+            Ok(if page == 0 {
+                SessionOutput {
+                    next_seq: 1,
+                    chunks: vec![chunk(0, b"first ")],
+                    eof: false,
+                    dropped_before: None,
+                }
+            } else {
+                SessionOutput {
+                    next_seq: 2,
+                    chunks: vec![chunk(1, b"second")],
+                    eof: true,
+                    dropped_before: None,
+                }
+            })
+        }
+
+        async fn write(&self, _bytes: &[u8]) -> Result<()> {
+            Ok(())
+        }
+
+        async fn close_input(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn terminate(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn wait(&self) -> Result<SessionExit> {
+            self.0.waits.fetch_add(1, Ordering::SeqCst);
+            Ok(SessionExit {
+                code: Some(0),
+                signal: None,
+                reason: ExitReason::Exited,
+            })
+        }
+
+        async fn close(&self) -> Result<()> {
+            self.0.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// A manager whose only real state is whether it was closed.
+    struct Closable {
+        closed: AtomicBool,
+    }
+
+    #[async_trait]
+    impl SessionManager for Closable {
+        async fn start(&self, _spec: SessionSpec) -> Result<Box<dyn Session>> {
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(Error::new(ErrorKind::Conflict, "this manager is closed"));
+            }
+            Ok(Box::new(TwoPages(Arc::default())))
+        }
+
+        async fn list(&self) -> Result<Vec<SessionInfo>> {
+            if self.closed.load(Ordering::SeqCst) {
+                return Ok(Vec::new());
+            }
+            Ok(vec![SessionInfo {
+                id: "s1".to_owned(),
+                argv: vec!["echo".to_owned()],
+                pid: Some(42),
+                running: true,
+                exit: None,
+            }])
+        }
+
+        async fn terminate(&self, _id: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<()> {
+            self.closed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_collected_session_reads_to_the_end_and_closes() {
+        let counted = Arc::new(Counted::default());
+        let session: Box<dyn Session> = Box::new(TwoPages(Arc::clone(&counted)));
+
+        let (exit, output) = session.collect().await.unwrap();
+
+        assert_eq!(counted.reads.load(Ordering::SeqCst), 2, "both pages read");
+        assert_eq!(
+            output.chunks.len(),
+            2,
+            "output from the first page is kept, not replaced"
+        );
+        let text: Vec<u8> = output
+            .chunks
+            .iter()
+            .flat_map(|chunk| chunk.bytes.clone())
+            .collect();
+        assert_eq!(text, b"first second".to_vec());
+        assert_eq!(output.next_seq, 2, "the cursor follows the last page");
+        assert!(output.eof);
+        assert_eq!(
+            counted.waits.load(Ordering::SeqCst),
+            1,
+            "waited exactly once"
+        );
+        assert_eq!(
+            counted.closes.load(Ordering::SeqCst),
+            1,
+            "closed exactly once"
+        );
+        assert_eq!(exit.code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_closed_manager_refuses_a_new_session() {
+        let manager = Closable {
+            closed: AtomicBool::new(false),
+        };
+        assert_eq!(manager.list().await.unwrap().len(), 1, "it sees its own");
+        assert!(manager.start(SessionSpec::default()).await.is_ok());
+
+        manager.close().await.unwrap();
+        manager.close().await.unwrap();
+
+        assert!(
+            manager.list().await.unwrap().is_empty(),
+            "a closed manager cannot see inside a boundary it released"
+        );
+        let error = manager.start(SessionSpec::default()).await.err().unwrap();
+        assert_eq!(error.kind, ErrorKind::Conflict);
+    }
+
+    /// A session that reports a gap on its first page.
+    struct Gapped;
+
+    #[async_trait]
+    impl Session for Gapped {
+        fn id(&self) -> &str {
+            "gapped"
+        }
+
+        fn pid(&self) -> Option<u32> {
+            None
+        }
+
+        async fn read(&self, after_seq: u64, _max: usize) -> Result<SessionOutput> {
+            if after_seq == 0 {
+                return Ok(SessionOutput {
+                    next_seq: 40,
+                    chunks: vec![OutputChunk {
+                        seq: 39,
+                        stream: SessionStream::Stdout,
+                        bytes: b"late".to_vec(),
+                    }],
+                    eof: false,
+                    dropped_before: Some(39),
+                });
+            }
+            Ok(SessionOutput {
+                next_seq: after_seq + 1,
+                chunks: Vec::new(),
+                eof: true,
+                dropped_before: None,
+            })
+        }
+
+        async fn write(&self, _bytes: &[u8]) -> Result<()> {
+            Ok(())
+        }
+
+        async fn close_input(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn terminate(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn wait(&self) -> Result<SessionExit> {
+            Ok(SessionExit {
+                code: Some(0),
+                signal: None,
+                reason: ExitReason::Exited,
+            })
+        }
+
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_collected_output_keeps_the_gap_a_backend_reported() {
+        // The failure this guards: `collect` concatenates pages, and a gap that is not carried up is
+        // an output a caller will read as complete.
+        let session: Box<dyn Session> = Box::new(Gapped);
+        let (_, output) = session.collect().await.unwrap();
+        assert_eq!(
+            output.dropped_before,
+            Some(39),
+            "the gap survives collection"
+        );
+        assert_eq!(output.chunks.len(), 1);
+    }
+
+    /// A session that never makes progress.
+    struct Stuck;
+
+    #[async_trait]
+    impl Session for Stuck {
+        fn id(&self) -> &str {
+            "stuck"
+        }
+
+        fn pid(&self) -> Option<u32> {
+            None
+        }
+
+        async fn read(&self, after_seq: u64, _max: usize) -> Result<SessionOutput> {
+            Ok(SessionOutput {
+                next_seq: after_seq,
+                chunks: Vec::new(),
+                eof: false,
+                dropped_before: None,
+            })
+        }
+
+        async fn write(&self, _bytes: &[u8]) -> Result<()> {
+            Ok(())
+        }
+
+        async fn close_input(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn terminate(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn wait(&self) -> Result<SessionExit> {
+            Err(Error::internal("never reached"))
+        }
+
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_that_makes_no_progress_fails_instead_of_looping() {
+        let session: Box<dyn Session> = Box::new(Stuck);
+        let error = session.collect().await.unwrap_err();
+        assert_eq!(error.field.as_deref(), Some("read"));
+        assert!(error.message.contains("neither output"), "{error:?}");
+    }
+}

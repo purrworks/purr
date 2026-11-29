@@ -19,7 +19,9 @@
 pub mod error;
 pub mod inference;
 pub mod message;
+pub mod sandbox;
 pub mod skill;
+pub mod tool;
 
 pub use error::{Error, ErrorKind, Result};
 pub use inference::{

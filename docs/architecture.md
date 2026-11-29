@@ -27,9 +27,12 @@ inference    ModelRef · Capabilities · Limits · Mode · Output
              Usage · Outcome · Money
              Generator · Embedder · Decider · Stream · Provider
 sandbox      Confine · Enforcement · ExecOptions · SessionExit
-             Backend · Sandbox · the exec tool
-tool         Tool · Registry · Binding · CapSet
-skill        Skill · SkillRootName · SkillIndex
+             SessionSpec · Resources · Files · NetPolicy · EnvPolicy
+             SessionManager · Session
+             Backend · Sandbox
+tool         Tool · ToolMeta · Registry · Binding · FileTree
+             Capability · CapSet · CapView · Allow · Kind
+skill        Skill · SkillName · SkillMeta · SkillIndex
 ```
 
 Dependencies point one way:
@@ -52,7 +55,7 @@ but both are input the model reads. Keeping them here also avoids a cycle:
 `inference` needs `ToolDefinition`, and a tool may call a model, so naming it from
 `tool` would make the two modules depend on each other.
 
-### Dependencies point downward
+## Dependencies point downward
 
 `inference` names model calls and does not know who makes them. `sandbox` names
 boundaries and does not know what a tool is. `skill` names instructions and does
@@ -75,6 +78,17 @@ An application that needs them builds them.
 **Provider clients.** Drivers change faster than this crate should. `inference`
 defines the traits; a driver such as `purr-openai` lives in its own crate and
 depends on this one.
+
+## Skills
+
+A skill is a directory whose entry point is `SKILL.md`, as the published Agent Skills specification
+defines it. `purr` carries the catalogue entry — `name`, `description`, `directory`, and the optional
+`license`, `compatibility` and `metadata` — and computes the two paths a caller needs:
+`entry()`, and `resource(relative)` for anything bundled beside the body.
+
+It does not parse `SKILL.md` and does not read it. Parsing frontmatter would make this crate depend on
+YAML to re-read a file the scanner already read; reading bytes is the file tree's job, inside the same
+boundary as everything else. The first level of disclosure is the whole of what a catalogue carries.
 
 ## Dependencies
 
@@ -107,16 +121,50 @@ A boundary has four independent dimensions: files, network, environment and
 resources. A single ordered ladder cannot express the common case: writes under
 `/srv`, no network, and four specific variables.
 
-A backend serves one confinement at a time and reports what it can enforce. If it
-cannot enforce a boundary, building the instance fails. It never downgrades
-silently, because a policy that is quietly ignored looks exactly like one that is
-enforced.
+The seam is a **process session**, not a one-shot call: a backend implements "start,
+read by cursor, write, signal, wait", and one-shot execution is what a caller does
+to a session.
+
+A mechanism is a factory ([`Backend`]) that opens a **session manager** for one
+confinement, because a backend instance is built with its boundary and a call can
+therefore not ask for a wider one. A manager owns one boundary and the sessions
+inside it, and it is held behind an `Arc` because a handle is shared.
+`Session::collect` is the one-shot view: read to the end, wait for the exit, and
+close. It is provided rather than written by each backend, because the loop only
+uses the session's own methods and there are two ways to get it wrong — a handle
+that is never closed, a cursor that is never advanced — which every backend would
+otherwise repeat.
+
+A `Session` owns one process: its output cursor, its exit, and the handle that ends
+it. The `SessionManager` is the caller's own handle: the caller opens it, holds it,
+and closes it when the boundary is done. There is no tool-facing view of a manager
+yet — no narrowed handle that offers only "start" — because that narrowing is part
+of the capability design, which is still open, so a tool cannot reach a process at
+all for now.
+
+A backend serves one confinement at a time and reports what it can enforce.
+`Sandbox::open` checks the confinement against that report before it opens
+anything, so a boundary the mechanism cannot keep is refused up front rather than
+downgraded behind the caller's back: a policy that is quietly ignored looks exactly
+like one that is enforced. The check lives in the sandbox rather than in each
+backend, because a mechanism that forgot to ask would be indistinguishable from one
+that asked and passed.
 
 ## Tools
 
-A tool declares the capabilities it needs and receives exactly those. An
-undeclared capability reads as absent, so a tool cannot be handed authority it did
-not ask for.
+A tool declares the capabilities it needs and receives exactly those. The
+mechanism is the type rather than a check: the binding handed to a tool is narrowed
+to the kinds that tool declared, so an undeclared capability is absent from its
+view — `None`, or an error that names the gap — instead of a value that happened to
+be assembled nearby.
+
+Three kinds exist: a file tree, a skill index, and a model. A process capability is
+deliberately absent for now, because the shape of a capability is being redesigned:
+it returns on a clean footing rather than as a slot with nothing behind it, so a
+tool running a command is deferred rather than ruled out. A tool that declared a
+capability the caller did not provide is refused by name before it runs, rather
+than being handed an empty slot and answering as though the capability were merely
+empty.
 
 Running tools is the application's job. `Registry` exists to remove a repeated
 lookup, not to make purr run anything.
