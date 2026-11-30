@@ -212,6 +212,28 @@ fn a_speech_call_with_nothing_to_say_is_refused() {
 }
 
 #[test]
+fn a_recording_is_borrowed_from_the_message_rather_than_copied_per_route() {
+    // The payload is a slice of the caller's buffer, so a route does not clone a recording to look
+    // at it: `reqwest` takes one owned copy when the form is built, not one per mapping step.
+    let message = Message {
+        role: Role::User,
+        content: Content::new([recording("audio/wav", &[1, 2, 3])]),
+        metadata: None,
+    };
+    let extracted = recording_of(std::slice::from_ref(&message)).unwrap();
+    assert_eq!(extracted.bytes, &[1, 2, 3]);
+    // The same address, not merely the same bytes: a clone would be a different allocation.
+    let original = match &message.content.0[0] {
+        Part::Audio {
+            source: MediaSource::Inline { bytes, .. },
+            ..
+        } => bytes.as_ptr(),
+        _ => unreachable!("the fixture is one audio part"),
+    };
+    assert_eq!(extracted.bytes.as_ptr(), original);
+}
+
+#[test]
 fn a_transcription_uploads_one_inline_recording_under_the_name_its_container_implies() {
     let messages = vec![Message {
         role: Role::User,
@@ -259,12 +281,12 @@ fn a_transcription_whose_media_type_is_not_one_the_wire_takes_is_refused_rather_
 
 #[test]
 fn a_media_type_with_parameters_is_still_its_own_container() {
-    let extracted = recording_of(&[Message {
+    let message = Message {
         role: Role::User,
         content: Content::new([recording("audio/WAV; codecs=1", &[1])]),
         metadata: None,
-    }])
-    .unwrap();
+    };
+    let extracted = recording_of(std::slice::from_ref(&message)).unwrap();
     assert_eq!(extracted.file_name, "audio.wav");
 }
 

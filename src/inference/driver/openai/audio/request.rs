@@ -119,12 +119,16 @@ fn voice_body(voice: &Voice) -> Value {
 }
 
 /// The one recording a transcription takes, ready to be the `file` part.
+///
+/// The payload is borrowed up to this point: an `Arc<[Message]>` keeps the conversation alive, so
+/// the caller's buffer is not cloned per route — a real recording is megabytes. `reqwest` needs a
+/// `'static` body and is handed an owned copy here, at the one place that cost is unavoidable.
 #[derive(Debug)]
-pub(crate) struct Recording {
+pub(crate) struct Recording<'a> {
     /// The payload.
-    pub bytes: Vec<u8>,
+    pub bytes: &'a [u8],
     /// The media type the caller declared, sent verbatim.
-    pub media_type: String,
+    pub media_type: &'a str,
     /// The name the part carries: the wire reads the container from it.
     pub file_name: &'static str,
 }
@@ -134,7 +138,7 @@ pub(crate) struct Recording {
 /// One user message and exactly one audio part. A URL is refused rather than fetched, because
 /// downloading it would be a second network door this crate does not open, and a text part is
 /// refused rather than dropped: this wire's prompt is a field of the options, not a message.
-pub(crate) fn recording_of(messages: &[Message]) -> Result<Recording> {
+pub(crate) fn recording_of(messages: &[Message]) -> Result<Recording<'_>> {
     let [message] = messages else {
         return Err(Error::invalid(
             "a transcription takes one user message carrying its recording",
@@ -155,7 +159,7 @@ pub(crate) fn recording_of(messages: &[Message]) -> Result<Recording> {
             .at(at));
         };
         let (bytes, media_type) = match source {
-            MediaSource::Inline { media_type, bytes } => (bytes.clone(), media_type.clone()),
+            MediaSource::Inline { media_type, bytes } => (bytes.as_slice(), media_type.as_str()),
             MediaSource::Url { .. } => {
                 return Err(Error::unsupported(
                     "a transcription uploads bytes; fetching a URL would be a second network door \
@@ -170,7 +174,7 @@ pub(crate) fn recording_of(messages: &[Message]) -> Result<Recording> {
             )
             .at(at));
         }
-        let file_name = file_name(&media_type).ok_or_else(|| {
+        let file_name = file_name(media_type).ok_or_else(|| {
             Error::unsupported(format!(
                 "this wire transcribes flac, mp3, mp4, mpeg, mpga, m4a, ogg, wav or webm, and \
                  {media_type:?} is none of them"
@@ -208,9 +212,9 @@ pub(crate) fn transcription_request(
         .at("options.openai/audio-transcription.timestamp_granularities"));
     }
     let recording = recording_of(&request.messages)?;
-    let file = reqwest::multipart::Part::bytes(recording.bytes)
+    let file = reqwest::multipart::Part::bytes(recording.bytes.to_owned())
         .file_name(recording.file_name.to_owned())
-        .mime_str(&recording.media_type)
+        .mime_str(recording.media_type)
         .map_err(|_| {
             Error::invalid(format!("{:?} is not a media type", recording.media_type))
                 .at("messages[0]")

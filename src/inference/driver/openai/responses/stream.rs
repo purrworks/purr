@@ -63,7 +63,8 @@ impl Indexer {
 
 /// Frames in, events out, and the answer that the last frame settles.
 #[derive(Debug)]
-pub(crate) struct Assembler {
+#[doc(hidden)]
+pub struct Assembler {
     indexer: Indexer,
     /// Set by the terminal event: the answer, or why there is none.
     answer: Option<Result<GenerateResponse>>,
@@ -82,8 +83,14 @@ pub(crate) struct Assembler {
 }
 
 impl Assembler {
+    /// One frame, as a bench feeds it.
+    #[doc(hidden)]
+    pub fn apply_for_bench(&mut self, data: &str) -> Result<Option<StreamEvent>> {
+        self.apply(data)
+    }
+
     /// One per call.
-    pub(crate) fn new(
+    pub fn new(
         vendor: impl Into<String>,
         requested: ModelRef,
         request_id: Option<String>,
@@ -102,7 +109,8 @@ impl Assembler {
     }
 
     /// Whether the answer is settled.
-    pub(crate) fn settled(&self) -> bool {
+    #[doc(hidden)]
+    pub fn settled(&self) -> bool {
         self.answer.is_some() || self.failure.is_some()
     }
 
@@ -111,7 +119,12 @@ impl Assembler {
     /// # Errors
     ///
     /// The payload is not an event, or its sequence number went backwards, or it reports a failure.
-    pub(crate) fn apply(&mut self, data: &str) -> Result<Option<StreamEvent>> {
+    #[doc(hidden)]
+    pub fn apply(&mut self, data: &str) -> Result<Option<StreamEvent>> {
+        // A frame is parsed once and borrowed throughout: the event's strings are read in place,
+        // and the only clones are the fragments a caller actually takes away. The rest of the cost is
+        // two integer lookups and one hash insert per new part, which is why this is linear in frames
+        // and not in the size of the conversation.
         let event: Value = serde_json::from_str(data).map_err(|error| {
             Error::new(
                 ErrorKind::Unusable,
@@ -236,7 +249,8 @@ impl Assembler {
     /// Three endings, and the middle one is the point: a stream that produced an error reports that
     /// error rather than the truncation that followed it, and a stream nobody finished reading is
     /// truncated rather than handed over half-built.
-    pub(crate) fn into_answer(self) -> Result<GenerateResponse> {
+    #[doc(hidden)]
+    pub fn into_answer(self) -> Result<GenerateResponse> {
         if let Some(answer) = self.answer {
             return answer;
         }
@@ -271,6 +285,15 @@ fn error_frame(event: &Value) -> Error {
         error = error.at(param);
     }
     error
+}
+
+/// The assembler a bench drives, with the same defaults a real call has.
+#[doc(hidden)]
+#[must_use]
+pub fn stream_assembler_for_bench(vendor: &str) -> Assembler {
+    let requested = ModelRef::new(format!("{vendor}/gpt-5"))
+        .unwrap_or_else(|_| unreachable!("a vendor and a model always form a reference"));
+    Assembler::new(vendor, requested, None, Vec::new())
 }
 
 /// One call's stream: frames in, events out, an answer at the end.

@@ -18,6 +18,17 @@ use crate::inference::{
 };
 use crate::message::{Content, Message, Part, Role, ToolArguments, ToolCall, ToolName};
 
+/// The parser a bench measures, without the transport.
+#[doc(hidden)]
+pub fn responses_parse_for_bench(
+    body: &Value,
+    vendor: &str,
+    requested: &ModelRef,
+    request_id: Option<String>,
+) -> Result<GenerateResponse> {
+    parse(body, vendor, requested, request_id)
+}
+
 /// Read one response object.
 ///
 /// `requested` is the reference the call named, used only when the answer does not say which model
@@ -71,8 +82,18 @@ pub(crate) fn parse(
     }
 
     let finish = finish_reason(status, &body["incomplete_details"], asked_for_tools)?;
+    // A name the provider returns may itself carry a slash, so it is joined as a ModelId and the
+    // vendor, rather than formatted into one string and parsed again.
     let answering = match body["model"].as_str() {
-        Some(name) if !name.is_empty() => ModelRef::new(format!("{vendor}/{name}"))?,
+        Some(name) if !name.is_empty() => {
+            crate::inference::driver::openai::answering_model(vendor, name).map_err(|_| {
+                Error::new(
+                    ErrorKind::Unusable,
+                    "the answering model name is empty".to_owned(),
+                )
+                .at("model")
+            })?
+        }
         _ => requested.clone(),
     };
 
@@ -521,6 +542,20 @@ mod tests {
             Some("resp_1")
         );
         assert_eq!(answer.outcome.receipt.request_id.as_deref(), Some("req_1"));
+    }
+
+    #[test]
+    fn a_model_name_with_a_slash_is_still_one_id_and_not_a_new_vendor() {
+        // Providers publish ids with separators in them; formatting `vendor/name` and parsing it back
+        // would report the first half as the vendor, and a wrong vendor is a wrong bill.
+        let mut body = text_body();
+        body["model"] = json!("meta-llama/Llama-3.3-70B-Instruct");
+        let answer = parse_body(body).unwrap();
+        assert_eq!(
+            answer.model.as_str(),
+            "openai/meta-llama/Llama-3.3-70B-Instruct"
+        );
+        assert_eq!(answer.model.vendor(), "openai");
     }
 
     #[test]

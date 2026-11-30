@@ -10,6 +10,13 @@ pub(crate) mod request;
 pub(crate) mod response;
 pub(crate) mod stream;
 
+#[doc(hidden)]
+pub use request::responses_body_for_bench;
+#[doc(hidden)]
+pub use response::responses_parse_for_bench;
+#[doc(hidden)]
+pub use stream::stream_assembler_for_bench;
+
 pub use options::{
     HostedTool, Include, PromptCacheMode, PromptCacheTtl, PromptTemplate, ReasoningEffort,
     ReasoningMode, ReasoningSummary, ResponseFormat, ResponsesOptions, SearchContextSize,

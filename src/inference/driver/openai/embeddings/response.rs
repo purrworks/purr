@@ -76,7 +76,7 @@ pub(crate) fn parse(
     }
 
     let model = match body["model"].as_str() {
-        Some(answered) => ModelRef::new(format!("{vendor}/{answered}"))?,
+        Some(answered) => crate::inference::driver::openai::answering_model(vendor, answered)?,
         None => requested.clone(),
     };
     Ok(EmbedResponse {

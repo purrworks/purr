@@ -143,6 +143,20 @@ pub(crate) fn generations(
     })
 }
 
+/// The edit form a bench builds, so the payload cost is measurable.
+#[doc(hidden)]
+pub fn images_form_for_bench(request: &ModelRequest) -> Option<reqwest::multipart::Form> {
+    let config = crate::inference::driver::openai::config::Config::new(
+        crate::inference::driver::openai::config::Auth::Bearer("bench".to_owned()),
+    );
+    let options = request
+        .options
+        .get::<crate::inference::driver::openai::ImageEditOptions>()
+        .cloned()
+        .unwrap_or_default();
+    edits(request, &config, &options).ok()?.form
+}
+
 /// Build the multipart body for an edit.
 pub(crate) fn edits(
     request: &ModelRequest,
@@ -158,7 +172,7 @@ pub(crate) fn edits(
         let (bytes, media_type) = inline(source, index)?;
         form = form.part(
             "image[]",
-            reqwest::multipart::Part::bytes(bytes)
+            reqwest::multipart::Part::bytes(bytes.to_owned())
                 .file_name(file_name(index, media_type))
                 .mime_str(media_type)
                 .map_err(|_| {
@@ -170,7 +184,7 @@ pub(crate) fn edits(
         let (bytes, media_type) = inline(mask, images.len())?;
         form = form.part(
             "mask",
-            reqwest::multipart::Part::bytes(bytes)
+            reqwest::multipart::Part::bytes(bytes.to_owned())
                 .file_name(format!("mask.{}", extension(media_type)))
                 .mime_str(media_type)
                 .map_err(|_| {
@@ -219,10 +233,14 @@ pub(crate) fn edits(
     })
 }
 
-/// The bytes of one inline source, or a refusal naming what an upload cannot be.
-fn inline(source: &MediaSource, index: usize) -> Result<(Vec<u8>, &str)> {
+/// One inline source, by reference: the payload stays where the caller put it.
+///
+/// Borrowed because an `Arc<[Message]>` keeps the conversation alive, so the caller's buffer is not
+/// cloned per route — a real image is megabytes. `reqwest` needs a `'static` body and takes an
+/// owned copy where the form is built, at the one place that cost is unavoidable.
+fn inline(source: &MediaSource, index: usize) -> Result<(&[u8], &str)> {
     match source {
-        MediaSource::Inline { media_type, bytes } => Ok((bytes.clone(), media_type.as_str())),
+        MediaSource::Inline { media_type, bytes } => Ok((bytes.as_slice(), media_type.as_str())),
         MediaSource::Url { .. } => Err(Error::unsupported(
             "an upload takes bytes; fetching a URL would be a second network door this crate does not open",
         )

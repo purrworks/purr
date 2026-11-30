@@ -92,5 +92,10 @@ name = "openai"
 path = "examples/openai/main.rs"
 required-features = ["openai"]
 
+[[bench]]
+name = "openai"
+harness = false
+required-features = ["openai"]
+
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }

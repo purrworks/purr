@@ -29,6 +29,18 @@ pub(crate) struct Prepared {
     pub warnings: Vec<Warning>,
 }
 
+/// The body a bench needs, without the transport.
+#[doc(hidden)]
+#[must_use]
+pub fn responses_body_for_bench(request: &ModelRequest) -> Value {
+    let config = crate::inference::driver::openai::config::Config::new(
+        crate::inference::driver::openai::config::Auth::Bearer("bench".to_owned()),
+    );
+    build(request, &config, false)
+        .map(|prepared| prepared.body)
+        .unwrap_or(Value::Null)
+}
+
 /// Build the body for one call.
 ///
 /// `streaming` sets `stream: true`; the absent spelling is the wire's default and is what a whole

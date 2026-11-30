@@ -24,6 +24,8 @@ pub use options::{
     ImageBackground, ImageEditOptions, ImageModeration, ImageOutputFormat, ImageQuality,
     ImagesOptions, InputFidelity,
 };
+#[doc(hidden)]
+pub use request::images_form_for_bench;
 pub(crate) use request::{edits, generations};
 pub(crate) use response::parse;
 

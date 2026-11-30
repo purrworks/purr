@@ -57,6 +57,12 @@ pub use images::{
     ImagesOptions, InputFidelity,
 };
 pub use responses::{
+    responses_body_for_bench, responses_parse_for_bench, stream_assembler_for_bench,
+};
+
+pub use images::images_form_for_bench;
+
+pub use responses::{
     HostedTool, Include, PromptCacheMode, PromptCacheTtl, PromptTemplate, ReasoningEffort,
     ReasoningMode, ReasoningSummary, ResponseFormat, ResponsesOptions, SearchContextSize,
     ServiceTier, ToolChoice, Truncation, Verbosity,
@@ -633,7 +639,7 @@ pub(crate) fn resolve_model(model: Option<&ModelRef>, config: &Config) -> Result
                 Error::invalid("the request names no model, and this driver has no default")
                     .at("model")
             })?;
-            ModelRef::new(format!("{}/{}", config.vendor(), id.as_str()))?
+            answering_model(config.vendor(), id.as_str())?
         }
     };
     if model.vendor() != config.vendor() {
@@ -646,6 +652,17 @@ pub(crate) fn resolve_model(model: Option<&ModelRef>, config: &Config) -> Result
         .at("model"));
     }
     Ok(model)
+}
+
+/// The reference a provider's own model name becomes, without losing a slash inside it.
+///
+/// A model id may contain a separator — `meta-llama/Llama-3.3-70B-Instruct` is a real one — so
+/// formatting `vendor/name` and parsing it back would report the whole string as the vendor half.
+/// This builds the two halves separately, which is why a response model is never round-tripped
+/// through a formatted reference.
+pub(crate) fn answering_model(vendor: &str, name: &str) -> Result<ModelRef> {
+    let id = crate::inference::ModelId::new(name)?;
+    ModelRef::new(format!("{vendor}/{}", id.as_str()))
 }
 
 /// One header, or the error naming which one could not be built.
@@ -703,6 +720,16 @@ mod tests {
 
     fn driver(auth: Auth) -> Result<Driver> {
         Driver::new(Config::new(auth))
+    }
+
+    #[test]
+    fn an_answering_model_name_with_a_slash_is_not_a_vendor_change() {
+        // Providers publish ids with separators in them. Joining `vendor/name` and parsing it back
+        // would take the first half as the vendor, and a wrong vendor is a wrong bill.
+        let model = answering_model("openai", "meta-llama/Llama-3.3-70B-Instruct").unwrap();
+        assert_eq!(model.vendor(), "openai");
+        assert_eq!(model.name(), "meta-llama/Llama-3.3-70B-Instruct");
+        assert_eq!(model.as_str(), "openai/meta-llama/Llama-3.3-70B-Instruct");
     }
 
     #[test]
