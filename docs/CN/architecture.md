@@ -79,6 +79,7 @@ inference/driver/
              openai   Driver · Config · Endpoint · Auth
                       ResponsesOptions   一个文本回合，走 POST /responses
                       EmbeddingsOptions  一批文档，走 POST /embeddings
+                      DecisionsOptions   一批带类型的问题，走 POST /decisions
 ```
 
 依赖只有一个方向：
@@ -120,8 +121,8 @@ error ← message ← inference ← tool
 藏在一个 feature 后面。缺席的是那种"不管调用方要不要都会到来"的客户端，因为那样每个构建都要背着
 某个供应商的接口，每次审计也要把它算进去。今天有一个：`openai`，答一个文本回合（走
 `POST /responses`，一次性或流式）、生成或修改一张图（`/images/generations` 与 `/images/edits`）、
-合成语音、转写一段录音（`/audio/speech` 与 `/audio/transcriptions`），以及把一批文档变成向量
-（`POST /embeddings`）。它剩下的那一个路由——判断——会带着自己的 option 类型，出现在同一个目录里。
+合成语音、转写一段录音（`/audio/speech` 与 `/audio/transcriptions`）、把一批文档变成向量
+（`POST /embeddings`），以及把一批带类型的问题变成判定（`POST /decisions`）。
 
 ## 一套词汇，以及替代一个类型的那道检查
 

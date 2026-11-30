@@ -20,8 +20,8 @@
 
 目前真正带着两个：`skill-directory`，从 `SKILL.md` 目录读出的一份目录册；以及 `openai`，走
 OpenAI responses 面回答一个文本回合、在图像端点上生成或修改一张图、在音频端点合成语音或
-转写一段录音、在 `POST /embeddings` 上把一批文档变成向量的驱动。`sandbox/host/` 是宿主写出来
-以后该放的地方。
+转写一段录音、在 `POST /embeddings` 上把一批文档变成向量、在 `POST /decisions` 上把一批带类型的
+问题变成判定的驱动。`sandbox/host/` 是宿主写出来以后该放的地方。
 
 ## 模块
 
@@ -47,8 +47,8 @@ error ← message ← inference ← tool
 ## 不包含什么
 
 没有循环、没有存储、没有会话服务，也没有工具：工具是你自己的代码，这个 crate 提供跑工具的机制而
-不提供任何工具。驱动有一个——`openai`，藏在 feature 后面，目前只覆盖一个供应商的一个端点——它的
-代码属于 `inference/driver/`，挨着它实现的那个 trait。
+不提供任何工具。驱动有一个——`openai`，藏在 feature 后面，覆盖一个供应商的几个端点——它的代码
+属于 `inference/driver/`，挨着它实现的那些 trait。
 
 ## 类型放哪
 

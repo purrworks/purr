@@ -12,9 +12,7 @@
 //! | speech | [`AudioSpeechOptions`] | `POST /audio/speech` |
 //! | a transcript | [`AudioTranscriptionOptions`] | `POST /audio/transcriptions` |
 //! | a batch of documents | [`EmbeddingsOptions`] | `POST /embeddings`, through [`Embedder`] |
-//!
-//! The remaining route of this driver — decisions — arrives with its own option type, which is what
-//! selects it.
+//! | a batch of questions | [`DecisionsOptions`] | `POST /decisions`, through [`Decider`] |
 //!
 //! # Building one
 //!
@@ -41,6 +39,7 @@
 
 mod audio;
 mod config;
+mod decisions;
 mod embeddings;
 mod http;
 mod images;
@@ -51,6 +50,7 @@ pub use audio::{
     TranscriptionResponseFormat, Voice,
 };
 pub use config::{Auth, Azure, Config, Endpoint};
+pub use decisions::DecisionsOptions;
 pub use embeddings::EmbeddingsOptions;
 pub use images::{
     ImageBackground, ImageEditOptions, ImageModeration, ImageOutputFormat, ImageQuality,
@@ -70,8 +70,9 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::{
-    EmbedRequest, EmbedResponse, Embedder, GenerateResponse, Generator, ModelRef, ModelRequest,
-    Output, Provider, ProviderOptions, Stream, driver::openai::config::Resource,
+    Decider, DecisionRequest, DecisionResponse, EmbedRequest, EmbedResponse, Embedder,
+    GenerateResponse, Generator, ModelRef, ModelRequest, Output, Provider, ProviderOptions, Stream,
+    driver::openai::config::Resource,
 };
 
 /// One endpoint, one credential, and the deadlines between them.
@@ -163,11 +164,13 @@ impl Driver {
         images::parse(&body, &prepared.model, request_id, format)
     }
 
-    /// The generator and the embedder this driver serves, assembled into the door an application
-    /// calls.
+    /// The generator, embedder and decider this driver serves, assembled into the door an
+    /// application calls.
     #[must_use]
     pub fn provider(&self) -> Provider {
-        Provider::new(Arc::new(self.clone())).with_embedder(Arc::new(self.clone()))
+        Provider::new(Arc::new(self.clone()))
+            .with_embedder(Arc::new(self.clone()))
+            .with_decider(Arc::new(self.clone()))
     }
 
     /// One `POST /embeddings`, whole.
@@ -209,6 +212,53 @@ impl Driver {
             .at("body")
         })?;
         embeddings::parse(&body, self.config.vendor(), &prepared.model, request_id)
+    }
+
+    /// One `POST /decisions`, whole.
+    async fn judgments(&self, request: DecisionRequest) -> Result<DecisionResponse> {
+        let options = request
+            .options
+            .get::<DecisionsOptions>()
+            .cloned()
+            .unwrap_or_default();
+        let prepared = decisions::build(&request, &self.config, &options)?;
+        let url = self.config.endpoint.url(Resource::Decisions);
+
+        let response = self
+            .agent
+            .post(url)
+            .headers(self.header_map()?)
+            .json(&prepared.body)
+            .send()
+            .await
+            .map_err(transport)?;
+        let status = response.status();
+        let request_id = header(&response, "x-request-id");
+        let retry_after = header(&response, "retry-after");
+        let text = response.text().await.map_err(transport)?;
+        if !status.is_success() {
+            let mut error = http::status_error(status.as_u16(), &text);
+            if let Some(delay) =
+                retry_after.and_then(|value| http::retry_after_millis(&value, now()))
+            {
+                error = error.retry_after(delay);
+            }
+            return Err(error);
+        }
+        let body: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+            Error::new(
+                ErrorKind::Unusable,
+                format!("the decision answer is not JSON: {error}"),
+            )
+            .at("body")
+        })?;
+        decisions::parse(
+            &body,
+            self.config.vendor(),
+            &prepared.model,
+            &request.questions,
+            request_id,
+        )
     }
 
     /// One `POST /audio/speech`, whole: the clip is the answer.
@@ -413,6 +463,17 @@ impl Embedder for Driver {
 }
 
 #[async_trait]
+impl Decider for Driver {
+    fn accepts(&self) -> &'static [&'static str] {
+        DECISION_ACCEPTS
+    }
+
+    async fn decide(&self, request: DecisionRequest) -> Result<DecisionResponse> {
+        self.judgments(request).await
+    }
+}
+
+#[async_trait]
 impl Generator for Driver {
     fn accepts(&self) -> &'static [&'static str] {
         ACCEPTS
@@ -532,6 +593,11 @@ const ACCEPTS: &[&str] = &[
 /// Not in [`ACCEPTS`]: an embedding is not a generation call, so a request carrying these options is
 /// one the generator must still refuse.
 const EMBED_ACCEPTS: &[&str] = &[EmbeddingsOptions::ID];
+
+/// The options this driver's decider serves.
+///
+/// Separate from both generation and embeddings: a batch of questions has its own request and door.
+const DECISION_ACCEPTS: &[&str] = &[DecisionsOptions::ID];
 
 /// One route, chosen before dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -701,6 +767,14 @@ mod tests {
             &[EmbeddingsOptions::ID],
             "the embedder declares the one route it serves, and the generator does not claim it"
         );
+        let decider: &dyn Decider = &built;
+        assert_eq!(
+            decider.accepts(),
+            &[DecisionsOptions::ID],
+            "the decider declares the one route it serves, and the generator does not claim it"
+        );
+        let assembled = format!("{provider:?}");
+        assert!(assembled.contains("decider: true"), "{assembled}");
     }
 
     #[test]

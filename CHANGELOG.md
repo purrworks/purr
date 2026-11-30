@@ -84,8 +84,14 @@ enum variant; every new field is `#[serde(default)]`, so stored JSON still decod
   `encoding_format` is fixed to `float`: asking for `base64` would only mean decoding the same
   floats on the way in.
 
-Decisions are not in this release: that route arrives with its own option type, and one that is
-absent is absent from the public surface rather than a stub answering `Unsupported`.
+- One decision route: `DecisionsOptions` for `POST /decisions`, served through `Decider`, with text
+  input and predicate, choice and score questions answered in order. Choice and score verdicts keep
+  their confidence and candidate distributions, while a refusal keeps `reason: None` because the
+  wire states no reason. A short answer, an out-of-range probability or a boolean choice is refused
+  rather than reattributed, clamped or coerced; unreported usage stays unreported.
+
+This driver has no video route and no chat-completions dialect: routes it does not serve are absent
+from the public surface rather than stubs answering `Unsupported`.
 
 ## 0.1.0-rc.1
 
