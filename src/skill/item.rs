@@ -16,6 +16,7 @@ const MAX_DESCRIPTION: usize = 1024;
 /// references beside it. The body itself is not here. Reading it is the caller's job, inside the
 /// same boundary as everything else, so this type only says where to look.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "SkillFields")]
 pub struct Skill {
     /// The name the skill is known by.
     pub name: SkillName,
@@ -36,6 +37,34 @@ pub struct Skill {
     pub directory: String,
     /// The optional fields the specification allows.
     pub meta: SkillMeta,
+}
+
+/// The wire shape of a [`Skill`].
+///
+/// Deserialization goes through [`Skill::new`] rather than through the fields above, because a type that
+/// can be built two ways with two sets of rules is a type whose rules are optional. A catalogue read
+/// from a configuration file therefore rejects a relative directory and an empty description for the
+/// same reason a directory scan does.
+#[derive(Deserialize)]
+struct SkillFields {
+    name: SkillName,
+    description: String,
+    directory: String,
+    #[serde(default)]
+    meta: SkillMeta,
+}
+
+impl TryFrom<SkillFields> for Skill {
+    type Error = Error;
+
+    fn try_from(fields: SkillFields) -> Result<Self> {
+        Self::new(
+            fields.name,
+            fields.description,
+            fields.directory,
+            fields.meta,
+        )
+    }
 }
 
 /// What the specification allows beyond a name and a description.
@@ -111,10 +140,16 @@ impl Skill {
         let relative = Path::new(relative);
         // `has_root` rather than `is_absolute`: on Windows a leading `\` or `/` is rooted without a
         // drive, and that is exactly a path that would escape the directory.
+        // Three ways out, and `has_root` catches only the first two:
+        //
+        // - rooted (`/etc/passwd`, and on Windows `\x` without a drive);
+        // - `..`, which walks outward one component at a time;
+        // - a **prefix without a root**, such as `C:foo`. That one is neither rooted nor a parent, and
+        //   `join` replaces the whole base path with it — the reason it is named separately.
         if relative.has_root()
             || relative
                 .components()
-                .any(|component| matches!(component, Component::ParentDir))
+                .any(|component| matches!(component, Component::ParentDir | Component::Prefix(_)))
         {
             return Err(
                 Error::invalid("a skill resource is a path inside the skill directory")

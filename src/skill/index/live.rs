@@ -65,7 +65,9 @@ impl Live {
     ///
     /// The same as [`Directory::open`].
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
-        let root = root.into();
+        // Resolved once and stored resolved: a refresh happens later, possibly after the process has
+        // changed its working directory, and a relative root would then name a different place.
+        let root = super::directory::absolute(root.into())?;
         let directory = Directory::open(&root)?;
         Ok(Self {
             root,

@@ -59,17 +59,7 @@ impl Directory {
     /// one skill. Precedence between *roots* is [`Sources`](crate::skill::Sources), which is told the
     /// order.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
-        let root = root.into();
-        let root = if root.is_absolute() {
-            root
-        } else {
-            std::env::current_dir()
-                .map_err(|error| {
-                    Error::invalid(format!("cannot resolve the skills root: {error}"))
-                        .at("directory")
-                })?
-                .join(root)
-        };
+        let root = absolute(root.into())?;
 
         let entries =
             fs::read_dir(&root).map_err(|error| unreadable("the skills root", &root, error))?;
@@ -304,6 +294,21 @@ fn located(error: Error, path: &Path) -> Error {
         message: format!("{}: {}", path.join(ENTRY).display(), error.message),
         ..error
     }
+}
+
+/// Resolve a root against the working directory, once.
+///
+/// Once is the point: [`Skill::directory`] must be rooted, and a caller that keeps a root across a
+/// `chdir` must not have it mean a different directory afterwards.
+pub(super) fn absolute(root: PathBuf) -> Result<PathBuf> {
+    if root.is_absolute() {
+        return Ok(root);
+    }
+    Ok(std::env::current_dir()
+        .map_err(|error| {
+            Error::invalid(format!("cannot resolve the skills root: {error}")).at("directory")
+        })?
+        .join(root))
 }
 
 /// A filesystem failure, with the path it happened on.
@@ -811,6 +816,25 @@ mod tests {
         sorted.sort_unstable();
         assert_eq!(about, sorted, "warnings follow the paths, not the disk");
         assert_eq!(about.len(), 3);
+    }
+
+    #[test]
+    fn a_root_is_resolved_once_and_kept_resolved() {
+        // A refresh happens later, possibly after a `chdir`. A root stored as given would then name a
+        // different directory, so the resolution happens at construction.
+        let absolute_root = absolute(PathBuf::from("/srv/skills")).unwrap();
+        assert_eq!(
+            absolute_root,
+            PathBuf::from("/srv/skills"),
+            "an absolute root is unchanged"
+        );
+
+        let relative_root = absolute(PathBuf::from("skills")).unwrap();
+        assert!(relative_root.is_absolute(), "{relative_root:?}");
+        assert_eq!(
+            relative_root,
+            std::env::current_dir().unwrap().join("skills")
+        );
     }
 
     #[test]
