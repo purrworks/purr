@@ -62,8 +62,15 @@ impl Ranker {
             let (name, name_terms) = occurrences(skill.name.as_str());
             let (description, description_terms) = occurrences(&skill.description);
 
-            for term in name.keys().chain(description.keys()) {
-                *frequency.entry(term.clone()).or_insert(0) += 1;
+            // Document frequency counts **documents**. A term in both fields of one skill is that
+            // skill once: counting it twice lets `df` exceed the number of documents, which drives the
+            // inverse document frequency negative and scores a match below zero — where the caller
+            // reads it as "no match".
+            let mut terms: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+            terms.extend(name.keys().map(String::as_str));
+            terms.extend(description.keys().map(String::as_str));
+            for term in terms {
+                *frequency.entry(term.to_owned()).or_insert(0) += 1;
             }
             name_total += u64::from(name_terms);
             description_total += u64::from(description_terms);
@@ -75,9 +82,6 @@ impl Ranker {
             });
         }
 
-        // A term appearing in both fields of one document is that document, once: the counts above
-        // chain both key sets, so a shared term was added twice. Halving is wrong; recounting is
-        // cheap and exact.
         let count = docs.len().max(1) as f64;
         let average_name = (name_total as f64 / count).max(f64::MIN_POSITIVE);
         let average_description = (description_total as f64 / count).max(f64::MIN_POSITIVE);
@@ -138,27 +142,35 @@ impl Ranker {
         let indexed = if exact {
             term
         } else {
-            name.or(description).map_or(term, |(indexed, _)| indexed)
+            name.or(description).map_or(term, |(indexed, _, _)| indexed)
         };
 
+        // The discount is applied to the **score**, not to the term frequency: a prefix hit is worth
+        // half an exact one whatever the counts are. Discounting the frequency instead would let a
+        // document that prefixes a term four times outrank a document that says it.
         let mut score = 0.0;
-        if let Some((_, frequency)) = name {
-            score +=
-                NAME_WEIGHT * self.saturate(frequency, doc.name_terms, self.average_name, indexed);
+        if let Some((_, frequency, exact)) = name {
+            score += NAME_WEIGHT
+                * self.saturate(frequency, doc.name_terms, self.average_name, indexed)
+                * if exact { 1.0 } else { PREFIX_WEIGHT };
         }
-        if let Some((_, frequency)) = description {
+        if let Some((_, frequency, exact)) = description {
             score += self.saturate(
                 frequency,
                 doc.description_terms,
                 self.average_description,
                 indexed,
-            );
+            ) * if exact { 1.0 } else { PREFIX_WEIGHT };
         }
         score
     }
 
     /// Okapi's term-frequency half, with the length normalisation and the inverse document frequency
     /// of the indexed term.
+    ///
+    /// The inverse document frequency is always positive because `frequency` counts documents and a
+    /// term cannot be in more documents than there are: the formula's numerator is `documents -
+    /// containing + 0.5 ≥ 0.5`.
     fn saturate(&self, frequency: f64, length: u32, average: f64, indexed: &str) -> f64 {
         let documents = self.docs.len() as f64;
         let containing = f64::from(self.frequency.get(indexed).copied().unwrap_or(0));
@@ -169,19 +181,22 @@ impl Ranker {
 }
 
 /// The best match of a query term in one field: the exact term, or the highest-frequency term that
-/// starts with it at a discount.
-fn best_match<'a>(field: &'a HashMap<String, u32>, term: &str) -> Option<(&'a str, f64)> {
+/// starts with it. The third value says which of the two it was.
+fn best_match<'a>(field: &'a HashMap<String, u32>, term: &str) -> Option<(&'a str, f64, bool)> {
     if let Some((indexed, frequency)) = field.get_key_value(term) {
-        return Some((indexed.as_str(), f64::from(*frequency)));
+        return Some((indexed.as_str(), f64::from(*frequency), true));
     }
     field
         .iter()
         .filter(|(indexed, _)| indexed.starts_with(term))
-        .map(|(indexed, frequency)| (indexed.as_str(), f64::from(*frequency) * PREFIX_WEIGHT))
-        .fold(None, |best: Option<(&str, f64)>, candidate| match best {
-            Some(best) if best.1 >= candidate.1 => Some(best),
-            _ => Some(candidate),
-        })
+        .map(|(indexed, frequency)| (indexed.as_str(), f64::from(*frequency), false))
+        .fold(
+            None,
+            |best: Option<(&str, f64, bool)>, candidate| match best {
+                Some(best) if best.1 >= candidate.1 => Some(best),
+                _ => Some(candidate),
+            },
+        )
 }
 
 /// Term frequencies for one field, and how many terms it held.
@@ -284,6 +299,25 @@ mod tests {
             .collect()
     }
     #[test]
+    fn a_term_in_both_fields_of_one_skill_is_not_penalised_for_matching_twice() {
+        // Document frequency counts *documents*, not fields. Counting a term once per field makes
+        // `df` exceed the number of documents, the inverse document frequency goes negative, and a
+        // skill whose name and description both mention the query scores below zero — which this
+        // ranker then drops as "no match".
+        let skills = vec![
+            Skill::new(
+                SkillName::new("review").unwrap(),
+                "Check a review diff",
+                "/srv/skills/review",
+                SkillMeta::default(),
+            )
+            .unwrap(),
+        ];
+        let ranker = Ranker::new(&skills);
+        assert_eq!(ranker.rank("review"), vec![0], "the only skill must match");
+    }
+
+    #[test]
     fn a_hit_in_the_name_beats_the_same_hit_in_the_description() {
         // The rule the whole weighting exists for: someone who typed a name meant the name.
         let skills = vec![
@@ -332,6 +366,30 @@ mod tests {
             vec![0],
             "a prefix search finds the longer name"
         );
+    }
+
+    #[test]
+    fn repeating_a_prefixed_term_does_not_outrank_saying_it() {
+        // The discount belongs to the score, not to the term frequency: with it on the frequency, a
+        // document that prefixes `web` four times scores 2.0 against an exact hit's 1.0 and wins.
+        let skills = vec![
+            Skill::new(
+                SkillName::new("web").unwrap(),
+                "Something else entirely",
+                "/srv/skills/web",
+                SkillMeta::default(),
+            )
+            .unwrap(),
+            Skill::new(
+                SkillName::new("webfetch").unwrap(),
+                "webfetch webfetch webfetch webfetch",
+                "/srv/skills/webfetch",
+                SkillMeta::default(),
+            )
+            .unwrap(),
+        ];
+        let ranker = Ranker::new(&skills);
+        assert_eq!(ranker.rank("web"), vec![0, 1], "the exact name still wins");
     }
 
     #[test]

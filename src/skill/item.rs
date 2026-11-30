@@ -72,9 +72,11 @@ impl Skill {
         if description.is_empty() {
             return Err(Error::invalid("a skill needs a description").at("description"));
         }
-        if description.len() > MAX_DESCRIPTION {
+        // Characters, not bytes: the specification caps the description at 1024 characters, and a
+        // byte count would reject a valid Chinese description at roughly a third of its allowance.
+        if description.chars().count() > MAX_DESCRIPTION {
             return Err(Error::invalid(format!(
-                "a skill description is at most {MAX_DESCRIPTION} bytes"
+                "a skill description is at most {MAX_DESCRIPTION} characters"
             ))
             .at("description"));
         }

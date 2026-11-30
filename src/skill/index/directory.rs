@@ -80,15 +80,21 @@ impl Directory {
             if !path.is_dir() || !path.join(ENTRY).is_file() {
                 continue;
             }
-            let source = fs::read_to_string(path.join(ENTRY))
-                .map_err(|error| unreadable("a skill", &path, error))?;
-            if source.len() > MAX_BYTES {
+            // Asked of the metadata rather than measured after reading: the point of a limit is not to
+            // hold the whole file first and then decide it was too large.
+            let manifest = path.join(ENTRY);
+            let size = fs::metadata(&manifest)
+                .map_err(|error| unreadable("a skill", &path, error))?
+                .len();
+            if size > MAX_BYTES as u64 {
                 return Err(Error::invalid(format!(
-                    "{}: larger than {MAX_BYTES} bytes",
-                    path.join(ENTRY).display()
+                    "{}: {size} bytes, over the {MAX_BYTES}-byte limit",
+                    manifest.display()
                 ))
                 .at("SKILL.md"));
             }
+            let source = fs::read_to_string(&manifest)
+                .map_err(|error| unreadable("a skill", &path, error))?;
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -656,6 +662,94 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_file_written_on_windows_is_read() {
+        // CRLF everywhere, including the fences: `trim_end` handles the carriage return, and this pins
+        // it, because a stray `\r` would make the fences unrecognisable.
+        let source = "---\r\nname: review\r\ndescription: Check a diff\r\n---\r\n\r\nBody.\r\n";
+        let (skill, warning) = parse("review", Path::new("/srv/skills/review"), source).unwrap();
+        assert_eq!(skill.name.as_str(), "review");
+        assert_eq!(skill.description, "Check a diff");
+        assert!(warning.is_none());
+    }
+
+    #[test]
+    fn a_block_scalar_description_is_read_whole() {
+        // The reason a real parser is used instead of a line splitter: `>` folding is common in the
+        // wild, and a hand-rolled reader would either drop the second line or keep the indentation.
+        let skill = skill_of(
+            "review",
+            "name: review\ndescription: >\n  Check a diff against the house rules.\n  Use it before a commit.\n",
+        );
+        assert_eq!(
+            skill.description,
+            "Check a diff against the house rules. Use it before a commit.\n"
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_an_error() {
+        let root = Root::new();
+        fs::create_dir_all(root.0.join("broken")).unwrap();
+        fs::write(root.0.join("broken/SKILL.md"), [0xff_u8, 0xfe, 0x00]).unwrap();
+
+        let error = Directory::open(&root.0).unwrap_err();
+        assert_eq!(error.field.as_deref(), Some("directory"));
+        assert!(error.message.contains("broken"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_root_that_is_a_file_is_an_error() {
+        let root = Root::new();
+        let file = root.0.join("not-a-directory");
+        fs::write(&file, "x").unwrap();
+
+        let error = Directory::open(&file).unwrap_err();
+        assert_eq!(error.field.as_deref(), Some("directory"));
+    }
+
+    #[test]
+    fn an_empty_frontmatter_block_names_the_missing_field() {
+        let error = parse(
+            "review",
+            Path::new("/srv/skills/review"),
+            "---\n---\n\nBody.\n",
+        )
+        .unwrap_err();
+        assert_eq!(error.field.as_deref(), Some("frontmatter"));
+    }
+
+    #[test]
+    fn the_walk_does_not_descend() {
+        // A skill is a direct child of the root. Descending would make a root with a `vendor/` folder
+        // silently adopt somebody else's catalogue.
+        let root = Root::new();
+        root.write(
+            "vendor/review/SKILL.md",
+            &skill_md("name: review\ndescription: Nested\n"),
+        );
+
+        assert!(Directory::open(&root.0).unwrap().skills().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_skill_directory_is_followed() {
+        // Sharing one skill between two roots by symlink is common enough that skipping it would be a
+        // silent omission.
+        let root = Root::new();
+        let real = Root::new();
+        real.write(
+            "review/SKILL.md",
+            &skill_md("name: review\ndescription: Check a diff\n"),
+        );
+        std::os::unix::fs::symlink(real.0.join("review"), root.0.join("review")).unwrap();
+
+        let directory = Directory::open(&root.0).unwrap();
+        assert_eq!(directory.skills().len(), 1);
+        assert_eq!(directory.skills()[0].name.as_str(), "review");
     }
 
     #[test]

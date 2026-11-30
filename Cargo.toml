@@ -33,5 +33,10 @@ missing_docs = "deny"
 unwrap_used = "deny"
 expect_used = "warn"
 
+[[bench]]
+name = "skill"
+harness = false
+required-features = ["skill-directory"]
+
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }

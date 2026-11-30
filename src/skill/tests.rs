@@ -36,6 +36,20 @@ fn a_name_follows_the_specification() {
 }
 
 #[test]
+fn a_description_is_bounded_in_characters_not_bytes() {
+    // The specification caps a description at 1024 characters. Measuring bytes would reject a valid
+    // Chinese description at about a third of its allowance — the rule would be about the encoding
+    // rather than about what a prompt carries.
+    let name = SkillName::new("review").unwrap();
+    let at_limit = "表".repeat(1024);
+    assert!(Skill::new(name.clone(), at_limit, "/srv/review", SkillMeta::default()).is_ok());
+
+    let over = "表".repeat(1025);
+    let error = Skill::new(name, over, "/srv/review", SkillMeta::default()).unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("description"));
+}
+
+#[test]
 fn a_description_is_required_and_bounded() {
     let name = SkillName::new("review").unwrap();
     assert!(Skill::new(name.clone(), "", "/srv/review", SkillMeta::default()).is_err());
