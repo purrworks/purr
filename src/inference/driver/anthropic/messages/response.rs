@@ -33,6 +33,17 @@ const SERVER_BLOCKS: &[&str] = &[
     "container_upload",
 ];
 
+/// The parser a bench measures, without the transport.
+#[doc(hidden)]
+pub fn messages_parse_for_bench(
+    body: &Value,
+    vendor: &str,
+    requested: &ModelRef,
+    request_id: Option<String>,
+) -> Result<GenerateResponse> {
+    parse(body, vendor, requested, request_id)
+}
+
 /// Read one message object.
 ///
 /// `requested` is the reference the call named, used only when the answer does not say which model

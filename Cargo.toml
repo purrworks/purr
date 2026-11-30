@@ -100,10 +100,20 @@ name = "openai"
 path = "examples/openai/main.rs"
 required-features = ["openai"]
 
+[[example]]
+name = "anthropic"
+path = "examples/anthropic/main.rs"
+required-features = ["anthropic"]
+
 [[bench]]
 name = "openai"
 harness = false
 required-features = ["openai"]
+
+[[bench]]
+name = "anthropic"
+harness = false
+required-features = ["anthropic"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }

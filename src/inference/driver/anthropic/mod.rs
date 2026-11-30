@@ -64,6 +64,8 @@ pub use messages::{
     ThinkingDisplay, ToolChoice,
 };
 
+pub use messages::{messages_body_for_bench, messages_parse_for_bench, stream_assembler_for_bench};
+
 /// One host, one credential, and the deadlines between them.
 #[derive(Debug, Clone)]
 pub struct Anthropic {

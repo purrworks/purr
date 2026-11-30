@@ -17,3 +17,9 @@ pub use options::{
     CacheControl, Effort, MessagesOptions, OutputFormat, ServiceTier, Speed, Thinking,
     ThinkingDisplay, ToolChoice,
 };
+#[doc(hidden)]
+pub use request::messages_body_for_bench;
+#[doc(hidden)]
+pub use response::messages_parse_for_bench;
+#[doc(hidden)]
+pub use stream::stream_assembler_for_bench;

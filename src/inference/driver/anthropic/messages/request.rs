@@ -38,6 +38,19 @@ pub(crate) struct Prepared {
     pub(crate) warnings: Vec<Warning>,
 }
 
+/// The body a bench needs, without the transport.
+#[doc(hidden)]
+#[must_use]
+pub fn messages_body_for_bench(request: &ModelRequest) -> Value {
+    let config = Config::new(crate::inference::driver::Auth::Header {
+        name: "x-api-key".to_owned(),
+        value: "bench".to_owned(),
+    });
+    build(request, &config, false)
+        .map(|prepared| prepared.body)
+        .unwrap_or(Value::Null)
+}
+
 /// Build the body for one call.
 ///
 /// `streaming` adds `stream: true`. Its absence is the wire's default and therefore what a whole

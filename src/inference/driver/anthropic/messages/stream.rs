@@ -126,7 +126,8 @@ impl Draft {
 
 /// Frames in, events out, and the answer `message_stop` settles.
 #[derive(Debug)]
-pub(crate) struct Assembler {
+#[doc(hidden)]
+pub struct Assembler {
     /// The half-built answer, by the wire's block index.
     blocks: BTreeMap<u32, Draft>,
     /// The id `message_start` named the message with, which is the answer's response id.
@@ -153,6 +154,12 @@ pub(crate) struct Assembler {
 }
 
 impl Assembler {
+    /// One frame, as a bench feeds it.
+    #[doc(hidden)]
+    pub fn apply_for_bench(&mut self, data: &str) -> Result<Option<StreamEvent>> {
+        self.apply(data)
+    }
+
     /// One per call.
     pub(crate) fn new(
         vendor: impl Into<String>,
@@ -518,6 +525,15 @@ fn truncated() -> Error {
 fn error_of(event: &Value) -> Error {
     let detail = serde_json::from_value::<Detail>(event["error"].clone()).ok();
     refused(detail.as_ref(), "the stream failed", None)
+}
+
+/// The assembler a bench drives, with the same defaults a real call has.
+#[doc(hidden)]
+#[must_use]
+pub fn stream_assembler_for_bench(vendor: &str) -> Assembler {
+    let requested = ModelRef::new(format!("{vendor}/claude-sonnet-4-5"))
+        .unwrap_or_else(|_| unreachable!("a vendor and a model always form a reference"));
+    Assembler::new(vendor, requested, None, Vec::new())
 }
 
 /// One call's stream: frames in, events out, an answer at the end.

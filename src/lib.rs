@@ -8,7 +8,7 @@
 //! | [`error`] | One failure shape, with a coordinate in the request. |
 //! | [`message`] | Messages, their parts, and the tool definitions that ride beside them. |
 //! | [`inference`] | Model identity, capabilities, the call shapes, the driver traits, and what a call cost. |
-//! | [`inference::driver`] | Vendors, over a network, and the one credential shape they share. One ships: `openai`, behind its feature. |
+//! | [`inference::driver`] | Vendors, over a network, and the one credential shape they share. Two ship: `openai` and `anthropic`, each behind its own feature. |
 //! | [`tool`] | Tool definitions in execution, the capabilities a tool declares, and a registry. |
 //! | [`sandbox`] | Four independent boundary dimensions, and what a backend can enforce. |
 //! | [`skill`] | Instructions with a name, one line, and a path to the body. |
@@ -16,8 +16,8 @@
 //! What is absent is as deliberate as what is present. There is no loop, no storage and no session:
 //! the application owns the conversation and decides when to call a model or run a tool. An
 //! implementation of a seam — a driver, a sandbox host, a skill index — is a feature a caller enables,
-//! so a build that enables none of them carries no vendor interface at all. `openai` is such a
-//! feature, and one endpoint of it so far. `docs/architecture.md`
+//! so a build that enables none of them carries no vendor interface at all. `openai` and `anthropic`
+//! are such features, and each carries the routes its own vendor serves. `docs/architecture.md`
 //! states the rules that decide where a type lives.
 
 pub mod error;
