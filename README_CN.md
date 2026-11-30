@@ -18,8 +18,8 @@
 能力内部——`inference/driver/`、`sandbox/host/`、`skill/index/`——所以驱动绑的是供应商，沙箱宿主
 绑的是平台，两者互不渗漏。
 
-目前真正带着的是 `skill-directory`：从 `SKILL.md` 目录读出的一份目录册。另外那两个目录，是驱动和
-宿主写出来以后该放的地方。
+目前真正带着两个：`skill-directory`，从 `SKILL.md` 目录读出的一份目录册；以及 `openai`，走
+OpenAI responses 面回答一个文本回合的驱动。`sandbox/host/` 是宿主写出来以后该放的地方。
 
 ## 模块
 
@@ -44,8 +44,9 @@ error ← message ← inference ← tool
 
 ## 不包含什么
 
-没有循环、没有存储、没有会话服务。没有模型供应商的驱动，也没有工具：驱动是一个等你有了才开启的
-feature，它的代码属于 `inference/driver/`，挨着它实现的那个 trait。
+没有循环、没有存储、没有会话服务，也没有工具：工具是你自己的代码，这个 crate 提供跑工具的机制而
+不提供任何工具。驱动有一个——`openai`，藏在 feature 后面，目前只覆盖一个供应商的一个端点——它的
+代码属于 `inference/driver/`，挨着它实现的那个 trait。
 
 ## 类型放哪
 

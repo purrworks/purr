@@ -34,6 +34,21 @@ enum variant; every new field is `#[serde(default)]`, so stored JSON still decod
 ### Added
 
 - `inference::Candidate`: one label a model weighed, and how likely it thought it was.
+- `inference::driver::openai`, behind the `openai` feature: a driver that answers one text turn over
+  `POST /responses`. `Config` takes an `Endpoint` (`OpenAi`, `Azure` on the v1 surface, or any base URL
+  that speaks the same wire), an `Auth` (`Bearer`, or a named header such as Azure's `api-key`), the
+  deadlines, and an optional default model. `ResponsesOptions` carries every knob that endpoint has,
+  typed: reasoning effort and summary, text format and verbosity, tool choice, truncation, service
+  tier, prompt-cache keys, hosted tools, and the `include` list.
+- The driver refuses what it cannot honour instead of degrading it: a part the wire has no field for
+  is `Unsupported` naming the message and the part, an output item it does not read is `Unusable`
+  naming the item, and a `finish_reason` this vocabulary lacks is never invented. A reasoning part
+  without both its id and its encrypted content is dropped with a warning, because replaying half of
+  one is a request the provider rejects.
+
+Streaming, images, edits, speech, transcription, embeddings and decisions are not in this release:
+`generate_stream` answers `Unsupported` rather than pretending, and each route arrives with its own
+option type.
 
 ## 0.1.0-rc.1
 

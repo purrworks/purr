@@ -24,12 +24,13 @@ seam 真的能用。
 [features]
 default = []
 skill-directory = ["dep:yaml_serde"]
+openai = ["dep:reqwest", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
 ```
 
 `default = []` 是让上面那句话成立的关键：核心除了 `serde`、`serde_json`、`async-trait` 什么都
-不需要，而每个实现都是调用方亲手写下的名字。它从第一个可选依赖起才开始证明什么；在那之前两遍
-编译的是同一组 cfg，数量由 `tests/core_dependencies.rs` 守住。`dep:` 意味着没启用的实现根本不在依赖图里，
-所以 `cargo tree` 回答"我引入了什么"时不需要加限定语。
+不需要，而每个实现都是调用方亲手写下的名字。`tests/core_dependencies.rs` 守住这个主张：必需依赖
+恰好是那三个，且每个可选依赖都能通过 `dep:` 被打开，所以没有一个能躺在清单里没人能启用。`dep:`
+还意味着没启用的实现根本不在依赖图里，所以 `cargo tree` 回答"我引入了什么"时不需要加限定语。
 
 实现在它服务的能力**内部**，每个能力一个子目录——因为读者就是去那里找，也因为一个驱动和一个
 沙箱宿主彼此无话可说：
@@ -74,6 +75,9 @@ tool         Tool · ToolMeta · Registry · Binding
 skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources · Warning
              index/   Directory          从 SKILL.md 目录读出的目录册，BM25 排序
                       Live · Refresh     同一份目录册，在读取过程中重建并整体替换
+inference/driver/
+             openai   Driver · Config · Endpoint · Auth
+                      ResponsesOptions   一个文本回合，走 POST /responses
 ```
 
 依赖只有一个方向：
@@ -113,7 +117,8 @@ error ← message ← inference ← tool
 
 **核心里的供应商客户端。** `inference` 定义 trait，实现它的驱动放在 `inference/driver/`，
 藏在一个 feature 后面。缺席的是那种"不管调用方要不要都会到来"的客户端，因为那样每个构建都要背着
-某个供应商的接口，每次审计也要把它算进去。
+某个供应商的接口，每次审计也要把它算进去。今天有一个：`openai`，只答一个文本回合，走
+`POST /responses`。
 
 ## 一套词汇，以及替代一个类型的那道检查
 
@@ -198,9 +203,14 @@ trait。
 
 实现自己的依赖单独一行，藏在 feature 后面；`dep:` 让没启用的实现根本不在依赖图里：
 
-| Feature           | Crate        | 为什么                                                                                                                                         |
-| ----------------- | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `skill-directory` | `yaml_serde` | `SKILL.md` 的 frontmatter 是 YAML，而目录索引是唯一必须解析它的东西。核心从不读文件，所以不启用这个 feature 的调用方不会背上一个 YAML 解析器。 |
+| Feature           | Crate                | 为什么                                                                                                                                         |
+| ----------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skill-directory` | `yaml_serde`         | `SKILL.md` 的 frontmatter 是 YAML，而目录索引是唯一必须解析它的东西。核心从不读文件，所以不启用这个 feature 的调用方不会背上一个 YAML 解析器。 |
+| `openai`          | `reqwest`            | 一个供应商的 HTTP 面。默认 features 关掉：默认那组会选 native-tls，而一个二进制链接哪套 TLS 是这个二进制的决定。                               |
+| `openai`          | `eventsource-stream` | server-sent events 是一个有边角情形的线格式（CRLF、多行 `data:`、跨读边界的分片），手写解析就是每个边角一个 bug。                              |
+| `openai`          | `futures-util`       | 在 `eventsource-stream` 产出的流上取 `.next()`。                                                                                               |
+| `openai`          | `base64`             | 内联媒体按 data URL 走，答案里的字节也是 base64 回来的。                                                                                       |
+| `openai`          | `tokio`              | `time` 模块：一个不出声的流就是超时，而自己造这座钟是生态里已经有的轮子。                                                                      |
 
 `tests/core_dependencies.rs` 同时守住这两半：必需依赖就是上面那三个，而每个可选依赖都必须被某个
 feature 以 `dep:` 指名，这样就没有哪个能躺在 manifest 里无人可达。

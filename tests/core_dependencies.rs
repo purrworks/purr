@@ -42,6 +42,13 @@ impl Entry {
     }
 }
 
+/// Whether a value is still open: one `{` or `[` without its partner.
+fn unbalanced(body: &str) -> bool {
+    let opens = body.matches('{').count() + body.matches('[').count();
+    let closes = body.matches('}').count() + body.matches(']').count();
+    opens > closes
+}
+
 /// The entries of one section, in the order a change would read them.
 ///
 /// A parser for one file, because the alternative is a TOML dependency in a test that exists to count
@@ -63,7 +70,12 @@ fn section(source: &str, wanted: &str) -> Vec<Entry> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if line.starts_with(char::is_whitespace) {
+        // A wrapped inline table closes on a line of its own, at column zero, so indentation alone
+        // does not say whether this is a new entry. Unbalanced brackets do.
+        let open = current
+            .as_ref()
+            .is_some_and(|entry| unbalanced(&entry.body));
+        if line.starts_with(char::is_whitespace) || open {
             // A continuation of the entry above: a multi-line table or an array.
             if let Some(entry) = current.as_mut() {
                 entry.body.push('\n');

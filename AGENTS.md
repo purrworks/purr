@@ -78,6 +78,11 @@ built, never a weaker boundary that runs anyway.
 | `async-trait`                            | An `async fn` in a trait is not object-safe on the pinned toolchain, and `Provider` has to hold a `dyn Generator`. The alternative is writing `Pin<Box<dyn Future>>` in every driver.     |
 | `tokio` (dev)                            | `#[tokio::test]` runs the async tests.                                                                                                                                                    |
 | `yaml_serde` (feature `skill-directory`) | `SKILL.md` frontmatter is YAML, and parsing it is the one thing a directory index cannot leave to a caller. Behind `dep:`, so a build that does not enable the feature does not carry it. |
+| `reqwest` (feature `openai`)             | One vendor's HTTP surface, with default features off: the default set selects native-tls, and which TLS stack a binary links is the binary's decision.                                    |
+| `eventsource-stream` (feature `openai`)  | Server-sent events have edge cases (CRLF, multi-line `data:`, a boundary across reads); parsing them by hand is a bug per edge case.                                                      |
+| `futures-util` (feature `openai`)        | `.next()` over the event stream that crate produces.                                                                                                                                      |
+| `base64` (feature `openai`)              | Inline media travels as a data URL, and an answer's bytes arrive base64-encoded.                                                                                                          |
+| `tokio` (feature `openai`, and dev)      | The `time` module: a stream that says nothing is a timeout. Also `#[tokio::test]`.                                                                                                        |
 
 A dependency is a decision, so it is a row here and a line in `docs/architecture.md`, both languages.
 
