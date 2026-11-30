@@ -31,3 +31,8 @@ That is the module to read when the question is not "does the driver work" but "
 actually say": a request id and a measured zero are both easier to see printed than to reason about
 in the mapping code, and a reasoning part's summary and the encrypted content it is replayed by are
 not the same fact.
+
+One number is deliberately not the audio's own length: `AudioDurationMillis` is what the provider
+_billed_. The example sends 0.3 seconds of sine and is charged one whole second, so the two numbers
+disagree on purpose — a meter records what a call cost, and a caller that wants how long the clip
+plays reads the media.

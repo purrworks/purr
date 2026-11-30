@@ -130,6 +130,10 @@ pub(crate) fn transcription(
 /// A missing usage is not a zero one: an endpoint that reported nothing leaves the answer
 /// unreported rather than free. A usage this driver cannot read is refused instead of being
 /// dropped, because a dropped account reads as a call that cost nothing.
+///
+/// The duration shape is what the provider *billed*, not how long the recording is: a 0.3s clip
+/// comes back as one second. `AudioDurationMillis` is documented that way for exactly this reason,
+/// so the number is never restated as the audio's own length.
 fn usage(value: &Value) -> Result<Usage> {
     if value.is_null() {
         return Ok(Usage::default());
