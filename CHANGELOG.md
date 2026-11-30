@@ -3,6 +3,18 @@
 One section per release, newest first. What moved and why, not every commit: a change a
 caller has to act on is named with the shape it changed.
 
+## Unreleased
+
+### Changed
+
+- `Provider::generate` and `Provider::generate_stream` now refuse a conversation that is not well
+  formed — an assistant turn asking for tools that nothing answers, a tool result under a role that
+  cannot carry it. `message::validate_well_formed` existed, was documented as the check before a
+  conversation is forwarded, and was called by nothing; an ill-formed conversation reached the
+  provider and came back as a 400 naming neither the message nor the call. A request that used to be
+  sent and rejected upstream is now refused before dispatch, so this is a behaviour change even
+  though no signature moved. `embed` and `decide` are untouched: neither is a conversation.
+
 ## 0.1.0-rc.1
 
 The first release candidate. Everything below is new; there is no earlier version to
