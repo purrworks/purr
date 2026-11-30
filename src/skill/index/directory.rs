@@ -300,6 +300,11 @@ fn located(error: Error, path: &Path) -> Error {
 ///
 /// Once is the point: [`Skill::directory`] must be rooted, and a caller that keeps a root across a
 /// `chdir` must not have it mean a different directory afterwards.
+///
+/// `is_absolute` rather than `has_root`, which is the opposite of the choice in [`Skill::resource`]: a
+/// path that is rooted without a drive — `/srv/skills` on Windows — is relative to the current drive,
+/// and joining the working directory is exactly the right reading of it. There, the question was
+/// whether the path escapes; here it is whether the path is complete.
 pub(super) fn absolute(root: PathBuf) -> Result<PathBuf> {
     if root.is_absolute() {
         return Ok(root);
@@ -822,19 +827,20 @@ mod tests {
     fn a_root_is_resolved_once_and_kept_resolved() {
         // A refresh happens later, possibly after a `chdir`. A root stored as given would then name a
         // different directory, so the resolution happens at construction.
-        let absolute_root = absolute(PathBuf::from("/srv/skills")).unwrap();
+        //
+        // The absolute case cannot use a literal: `/srv/skills` is absolute on Unix and merely rooted
+        // on Windows, where it means "this drive, \srv\skills". `current_dir` is absolute on both,
+        // which is the predicate `absolute` actually uses.
+        let here = std::env::current_dir().unwrap();
         assert_eq!(
-            absolute_root,
-            PathBuf::from("/srv/skills"),
-            "an absolute root is unchanged"
+            absolute(here.clone()).unwrap(),
+            here,
+            "absolute is unchanged"
         );
 
         let relative_root = absolute(PathBuf::from("skills")).unwrap();
         assert!(relative_root.is_absolute(), "{relative_root:?}");
-        assert_eq!(
-            relative_root,
-            std::env::current_dir().unwrap().join("skills")
-        );
+        assert_eq!(relative_root, here.join("skills"));
     }
 
     #[test]
