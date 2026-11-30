@@ -288,7 +288,10 @@ fn finish_reason(
 }
 
 /// One token account, normalized to inclusive totals.
-fn usage(value: &Value) -> Result<Usage> {
+///
+/// Shared with the streaming surface, which reports an interim account in the same shape and must
+/// normalize it the same way.
+pub(crate) fn usage(value: &Value) -> Result<Usage> {
     if value.is_null() {
         // Absence is not zero: a call that reported no meter is not a call that cost nothing.
         return Ok(Usage::default());

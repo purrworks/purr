@@ -39,7 +39,10 @@ pub(crate) struct Prepared {
 }
 
 /// Build the body for one call.
-pub(crate) fn build(request: &ModelRequest, config: &Config) -> Result<Prepared> {
+///
+/// `streaming` adds `stream: true`. Its absence is the wire's default and therefore what a whole
+/// answer sends: a call that will not read a stream does not ask for one.
+pub(crate) fn build(request: &ModelRequest, config: &Config, streaming: bool) -> Result<Prepared> {
     let model = crate::inference::driver::anthropic::model_of(request, config)?;
     let options = request.options.get::<MessagesOptions>();
     let (messages, mut warnings) = conversation(&request.messages)?;
@@ -99,6 +102,9 @@ pub(crate) fn build(request: &ModelRequest, config: &Config) -> Result<Prepared>
 
     if let Some(options) = options {
         apply(&mut body, options, max_tokens, &mut warnings)?;
+    }
+    if streaming {
+        body.insert("stream".to_owned(), json!(true));
     }
 
     Ok(Prepared {

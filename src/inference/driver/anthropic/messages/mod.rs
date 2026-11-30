@@ -7,6 +7,9 @@
 mod options;
 pub(crate) mod request;
 pub(crate) mod response;
+pub(crate) mod stream;
+#[cfg(test)]
+mod stream_tests;
 #[cfg(test)]
 mod tests;
 

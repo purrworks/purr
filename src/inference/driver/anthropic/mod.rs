@@ -37,10 +37,12 @@
 //! application's decision; a refusal that named a delay carries it in
 //! [`Error::retry_after_millis`](crate::Error::retry_after_millis) instead.
 //!
-//! It does not stream yet. `POST /v1/messages` has no terminal object — `message_stop` carries
-//! nothing — so an answer arrives by being assembled from increments, which is a second piece of work
-//! and not a weaker version of this one; [`Generator::generate_stream`] answers
-//! [`Unsupported`](crate::ErrorKind::Unsupported) until it lands.
+//! # Streaming, which is the opposite arrangement
+//!
+//! `POST /v1/messages` has no terminal object — `message_stop` carries nothing — so a streamed answer
+//! arrives by being assembled from increments. Where the chat surface's driver reads its answer out of
+//! one frame at the end, [`Generator::generate_stream`] here holds the half-built answer and reads it
+//! with the same mapping a whole call uses once the last frame arrives.
 
 mod config;
 mod messages;
@@ -106,7 +108,7 @@ impl Anthropic {
 
     /// One `POST /v1/messages`, whole.
     async fn answer(&self, request: ModelRequest) -> Result<GenerateResponse> {
-        let prepared = messages::request::build(&request, &self.config)?;
+        let prepared = messages::request::build(&request, &self.config, false)?;
         let url = self.config.endpoint.url(Resource::Messages);
 
         let response = self
@@ -148,6 +150,50 @@ impl Anthropic {
         Ok(answer)
     }
 
+    /// One `POST /v1/messages`, incrementally.
+    ///
+    /// The body is the one a whole call sends, with `stream: true` in it, so the two ask for the same
+    /// thing and differ only in how the answer comes back.
+    async fn stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>> {
+        let prepared = messages::request::build(&request, &self.config, true)?;
+        let url = self.config.endpoint.url(Resource::Messages);
+
+        let response = self
+            .agent
+            .post(url)
+            .headers(self.header_map()?)
+            .header("accept", "text/event-stream")
+            .json(&prepared.body)
+            .send()
+            .await
+            .map_err(transport)?;
+        let status = response.status();
+        // Read before the body is: they are gone once the stream is taken, and both of them are facts
+        // a caller acts on.
+        let request_id = header(&response, "request-id");
+        let retry_after = header(&response, "retry-after");
+        if !status.is_success() {
+            let text = response.text().await.map_err(transport)?;
+            let mut error = status_error(status.as_u16(), &text);
+            if let Some(delay) = retry_after.as_deref().and_then(retry_after_millis) {
+                error = error.retry_after(delay);
+            }
+            return Err(error);
+        }
+
+        let assembler = messages::stream::Assembler::new(
+            self.config.vendor(),
+            prepared.model,
+            request_id,
+            prepared.warnings,
+        );
+        Ok(Box::new(messages::stream::ResponseStream::new(
+            assembler,
+            response,
+            self.config.stream_idle_timeout,
+        )))
+    }
+
     /// The headers every request carries.
     fn header_map(&self) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
@@ -173,11 +219,8 @@ impl Generator for Anthropic {
         self.answer(request).await
     }
 
-    async fn generate_stream(&self, _request: ModelRequest) -> Result<Box<dyn Stream>> {
-        Err(Error::unsupported(
-            "this driver does not stream yet: the answer is assembled from increments, which is a \
-             second milestone, so ask for the whole answer",
-        ))
+    async fn generate_stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>> {
+        self.stream(request).await
     }
 }
 
@@ -228,7 +271,7 @@ struct Envelope {
 /// The `error` object, all of it optional: a gateway that answers 502 with HTML must not turn into a
 /// decode failure, because then the failure reported is about the decoder rather than about the call.
 #[derive(Debug, Deserialize)]
-struct Detail {
+pub(crate) struct Detail {
     #[serde(default)]
     r#type: Option<String>,
     #[serde(default)]
@@ -244,11 +287,22 @@ fn status_error(status: u16, body: &str) -> Error {
     let detail = serde_json::from_str::<Envelope>(body)
         .ok()
         .and_then(|envelope| envelope.error);
-    let code = detail.as_ref().and_then(|detail| detail.r#type.as_deref());
+    refused(
+        detail.as_ref(),
+        &format!("the provider refused the request with HTTP {status}"),
+        Some(status),
+    )
+}
+
+/// One refusal, judged by the host's own code first and the status behind it second.
+///
+/// Shared with the streaming surface: a stream's `error` event is the same envelope without a status,
+/// so it is read by this one table rather than by a second that could drift from it.
+pub(crate) fn refused(detail: Option<&Detail>, fallback: &str, status: Option<u16>) -> Error {
+    let code = detail.and_then(|detail| detail.r#type.as_deref());
     let message = detail
-        .as_ref()
         .and_then(|detail| detail.message.clone())
-        .unwrap_or_else(|| format!("the provider refused the request with HTTP {status}"));
+        .unwrap_or_else(|| fallback.to_owned());
     // The host's own word is kept when the message does not carry it: a caller reading a dashboard
     // needs it, and losing it turns every unknown refusal into one line of prose.
     let message = match code {
@@ -261,7 +315,7 @@ fn status_error(status: u16, body: &str) -> Error {
         // difference decides whether a caller tries another model or another endpoint.
         Some(ErrorKind::NotFound) if message.contains("model:") => ErrorKind::UnknownModel,
         Some(kind) => kind,
-        None => kind_of_status(status),
+        None => status.map(kind_of_status).unwrap_or(ErrorKind::Unavailable),
     };
     Error::new(kind, message)
 }

@@ -19,9 +19,7 @@ use super::super::{
 use super::request::build;
 use super::response::parse;
 use crate::error::ErrorKind;
-use crate::inference::{
-    CacheTtl, FinishReason, Generator, ModelRef, ModelRequest, ProviderOptions,
-};
+use crate::inference::{CacheTtl, FinishReason, ModelRef, ModelRequest, ProviderOptions};
 use crate::message::{
     Content, MediaSource, Message, Part, Role, ToolArguments, ToolCall, ToolName, ToolResult,
 };
@@ -53,7 +51,7 @@ fn with(options: MessagesOptions) -> ModelRequest {
 }
 
 fn body(request: &ModelRequest) -> Value {
-    build(request, &config()).unwrap().body
+    build(request, &config(), false).unwrap().body
 }
 
 fn call(id: &str, arguments: &str) -> ToolCall {
@@ -114,7 +112,12 @@ fn answer(body: &Value) -> crate::Result<crate::inference::GenerateResponse> {
 fn a_system_role_message_is_refused_because_system_is_a_field_here() {
     // The host keeps its system prompt beside the conversation, not inside it: hoisting a system
     // message would move it, and dropping one would change what the model was told.
-    let error = build(&request(vec![Message::system("be terse")]), &config()).unwrap_err();
+    let error = build(
+        &request(vec![Message::system("be terse")]),
+        &config(),
+        false,
+    )
+    .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported);
     assert_eq!(error.field.as_deref(), Some("messages[0]"));
 
@@ -204,6 +207,7 @@ fn a_reasoning_part_without_a_signature_is_dropped_and_warned_about() {
             }]),
         ]),
         &config(),
+        false,
     )
     .unwrap();
     assert_eq!(prepared.warnings.len(), 1);
@@ -240,6 +244,7 @@ fn redacted_thinking_is_replayed_verbatim() {
             assistant([answered.message.content.0[0].clone()]),
         ]),
         &config(),
+        false,
     )
     .unwrap();
     assert_eq!(
@@ -268,12 +273,12 @@ fn a_missing_max_tokens_defaults_and_says_so() {
     // there is; the substitution is reported instead.
     let mut unnamed = request(vec![Message::user("hi")]);
     unnamed.max_output_tokens = None;
-    let prepared = build(&unnamed, &config()).unwrap();
+    let prepared = build(&unnamed, &config(), false).unwrap();
     assert_eq!(prepared.body["max_tokens"], 4096);
     assert_eq!(prepared.warnings.len(), 1);
     assert_eq!(prepared.warnings[0].code, "max_tokens_defaulted");
 
-    let named = build(&request(vec![Message::user("hi")]), &config()).unwrap();
+    let named = build(&request(vec![Message::user("hi")]), &config(), false).unwrap();
     assert_eq!(named.body["max_tokens"], 1024);
     assert!(named.warnings.is_empty());
 }
@@ -289,6 +294,7 @@ fn a_thinking_budget_below_the_floor_is_refused_by_field() {
             ..MessagesOptions::default()
         }),
         &config(),
+        false,
     )
     .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
@@ -311,6 +317,7 @@ fn a_thinking_budget_at_or_above_max_tokens_is_refused() {
                 ..MessagesOptions::default()
             }),
             &config(),
+            false,
         )
         .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid, "{budget}");
@@ -330,7 +337,7 @@ fn a_thinking_budget_at_or_above_max_tokens_is_refused() {
         ..MessagesOptions::default()
     });
     roomy.max_output_tokens = Some(1025);
-    let body = build(&roomy, &config()).unwrap().body;
+    let body = build(&roomy, &config(), false).unwrap().body;
     assert_eq!(body["thinking"]["type"], "enabled");
     assert_eq!(body["thinking"]["budget_tokens"], 1024);
     assert_eq!(body["thinking"]["display"], "omitted");
@@ -345,6 +352,7 @@ fn temperature_with_thinking_is_refused_because_the_wire_requires_one() {
             ..MessagesOptions::default()
         }),
         &config(),
+        false,
     )
     .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
@@ -365,7 +373,7 @@ fn temperature_with_thinking_is_refused_because_the_wire_requires_one() {
             ..MessagesOptions::default()
         });
         request.max_output_tokens = Some(4096);
-        assert!(build(&request, &config()).is_ok(), "{thinking:?}");
+        assert!(build(&request, &config(), false).is_ok(), "{thinking:?}");
     }
 }
 
@@ -397,6 +405,7 @@ fn a_video_or_audio_part_is_refused_by_its_coordinate() {
                 metadata: None,
             }]),
             &config(),
+            false,
         )
         .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unsupported, "{kind:?}");
@@ -451,6 +460,7 @@ fn a_document_is_a_pdf_or_plain_text_and_anything_else_is_refused() {
             metadata: None,
         }]),
         &config(),
+        false,
     )
     .unwrap();
     let block = &pdf.body["messages"][0]["content"][0];
@@ -472,6 +482,7 @@ fn a_document_is_a_pdf_or_plain_text_and_anything_else_is_refused() {
             metadata: None,
         }]),
         &config(),
+        false,
     )
     .unwrap();
     assert_eq!(
@@ -492,6 +503,7 @@ fn a_document_is_a_pdf_or_plain_text_and_anything_else_is_refused() {
             metadata: None,
         }]),
         &config(),
+        false,
     )
     .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported);
@@ -513,6 +525,7 @@ fn a_plain_text_document_that_is_not_utf8_is_unusable_rather_than_lossy() {
             metadata: None,
         }]),
         &config(),
+        false,
     )
     .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unusable);
@@ -586,6 +599,7 @@ fn a_temperature_and_a_top_p_together_are_sent_with_a_warning() {
             ..MessagesOptions::default()
         }),
         &config(),
+        false,
     )
     .unwrap();
     // An `f32` widened to a JSON number is the same value the wire receives, not the shortest float.
@@ -602,7 +616,7 @@ fn a_temperature_and_a_top_p_together_are_sent_with_a_warning() {
 fn a_call_that_names_another_vendor_is_refused_by_field() {
     let mut request = request(vec![Message::user("hi")]);
     request.model = Some(ModelRef::new("openai/gpt-5").unwrap());
-    let error = build(&request, &config()).unwrap_err();
+    let error = build(&request, &config(), false).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid);
     assert_eq!(error.field.as_deref(), Some("model"));
 }
@@ -613,11 +627,11 @@ fn a_request_naming_no_model_falls_back_to_the_configured_one() {
     fallback.default_model = Some(crate::inference::ModelId::new("claude-haiku-4-5").unwrap());
     let mut unnamed = request(vec![Message::user("hi")]);
     unnamed.model = None;
-    let prepared = build(&unnamed, &fallback).unwrap();
+    let prepared = build(&unnamed, &fallback, false).unwrap();
     assert_eq!(prepared.body["model"], "claude-haiku-4-5");
     assert_eq!(prepared.model.as_str(), "anthropic/claude-haiku-4-5");
 
-    let error = build(&unnamed, &config()).unwrap_err();
+    let error = build(&unnamed, &config(), false).unwrap_err();
     assert_eq!(error.field.as_deref(), Some("model"));
 }
 
@@ -658,15 +672,18 @@ fn the_provider_declares_the_one_route_this_driver_serves() {
     assert_eq!(MessagesOptions::ID, "anthropic/messages");
 }
 
-#[tokio::test]
-async fn a_stream_says_that_it_does_not_stream_yet() {
-    let error = driver()
-        .generate_stream(request(vec![Message::user("hi")]))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(error.kind, ErrorKind::Unsupported);
-    assert!(error.message.contains("stream"), "{error:?}");
+#[test]
+fn a_streaming_call_asks_for_a_stream_and_a_whole_one_does_not() {
+    // The absent spelling is the wire's own default, so a caller that will not read a stream does not
+    // ask for one; the rest of the body is the same in both.
+    let whole = build(&request(vec![Message::user("hi")]), &config(), false).unwrap();
+    assert!(whole.body.get("stream").is_none(), "{}", whole.body);
+
+    let streaming = build(&request(vec![Message::user("hi")]), &config(), true).unwrap();
+    assert_eq!(streaming.body["stream"], json!(true));
+    assert_eq!(streaming.body["messages"], whole.body["messages"]);
+    assert_eq!(streaming.body["max_tokens"], whole.body["max_tokens"]);
+    assert_eq!(streaming.warnings.len(), whole.warnings.len());
 }
 
 // ---------------------------------------------------------------- response
