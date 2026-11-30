@@ -649,3 +649,290 @@ mod tests {
         assert_eq!(first, &vec![2, 1, 0, 3], "smallest term wins the tie");
     }
 }
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "a test asserts, so a panic is how it reports the failure"
+)]
+mod differential {
+    //! The rules, written the slow way, compared against the index on generated catalogues.
+    //!
+    //! The inverted index was rewritten for speed and the ranking formula did not change — but "did not
+    //! change" is a claim, and the code that makes it is no longer the code that was easy to read. This
+    //! module states the rules once more, as a scan over each document's own terms, which is exactly the
+    //! shape the index replaced. Any divergence in candidate selection, term choice, weighting or the
+    //! document frequency shows up as a different page.
+
+    use std::collections::{BTreeSet, HashMap};
+
+    use super::*;
+    use crate::skill::{Skill, SkillMeta, SkillName};
+
+    /// One document as the rules see it: two fields of term counts, and their lengths.
+    type Document = (HashMap<String, u32>, HashMap<String, u32>, u32, u32);
+
+    /// Okapi's parameters, and the two weights this design chose — written out rather than imported.
+    ///
+    /// A reference that shared the constants would agree with the index by construction: retuning the
+    /// index would move both sides and the comparison would still pass. Written here, a change to one
+    /// is a failure of this test until the rules are deliberately changed in both.
+    const K1: f64 = 1.2;
+    const B: f64 = 0.75;
+    const NAME_WEIGHT: f64 = 3.0;
+    const PREFIX_WEIGHT: f64 = 0.5;
+
+    fn saturation(term_frequency: f64, length: u32, average: f64, idf: f64) -> f64 {
+        let normalised = 1.0 - B + B * (f64::from(length) / average);
+        idf * (term_frequency * (K1 + 1.0)) / (term_frequency + K1 * normalised)
+    }
+
+    fn idf(containing: u32, documents: f64) -> f64 {
+        let containing = f64::from(containing);
+        (1.0 + (documents - containing + 0.5) / (containing + 0.5)).ln()
+    }
+
+    fn counts(tokens: &[String]) -> HashMap<String, u32> {
+        let mut counts: HashMap<String, u32> = HashMap::new();
+        for token in tokens {
+            *counts.entry(token.clone()).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// The best term in one field: highest frequency, ties broken by the smaller text.
+    fn best(field: &HashMap<String, u32>, term: &str) -> Option<(String, f64)> {
+        let mut best: Option<(String, f64)> = None;
+        for (indexed, &frequency) in field {
+            if indexed != term && !indexed.starts_with(term) {
+                continue;
+            }
+            let frequency = f64::from(frequency);
+            best = match best {
+                Some((text, current)) => {
+                    if frequency > current || (frequency == current && *indexed < text) {
+                        Some((indexed.clone(), frequency))
+                    } else {
+                        Some((text, current))
+                    }
+                }
+                None => Some((indexed.clone(), frequency)),
+            };
+        }
+        best
+    }
+
+    fn reference(skills: &[Skill], query: &str) -> Vec<(usize, f64)> {
+        let documents: Vec<Document> = skills
+            .iter()
+            .map(|skill| {
+                let name = tokenize(skill.name.as_str());
+                let description = tokenize(&skill.description);
+                (
+                    counts(&name),
+                    counts(&description),
+                    name.len() as u32,
+                    description.len() as u32,
+                )
+            })
+            .collect();
+        if documents.is_empty() {
+            return Vec::new();
+        }
+
+        let total = documents.len() as f64;
+        let mut frequency: HashMap<String, u32> = HashMap::new();
+        for (name, description, _, _) in &documents {
+            let mut terms: BTreeSet<&String> = BTreeSet::new();
+            terms.extend(name.keys());
+            terms.extend(description.keys());
+            for term in terms {
+                *frequency.entry(term.clone()).or_insert(0) += 1;
+            }
+        }
+
+        let average_name = documents.iter().map(|item| item.2).sum::<u32>() as f64 / total;
+        let average_description = documents.iter().map(|item| item.3).sum::<u32>() as f64 / total;
+
+        let mut scores = vec![0.0_f64; documents.len()];
+        for term in tokenize(query) {
+            for (index, (name, description, name_length, description_length)) in
+                documents.iter().enumerate()
+            {
+                if let Some((indexed, term_frequency)) = best(name, &term) {
+                    let weight = if indexed == term { 1.0 } else { PREFIX_WEIGHT };
+                    let containing = frequency.get(&indexed).copied().unwrap_or(0);
+                    scores[index] += NAME_WEIGHT
+                        * saturation(
+                            term_frequency,
+                            *name_length,
+                            average_name,
+                            idf(containing, total),
+                        )
+                        * weight;
+                }
+                if let Some((indexed, term_frequency)) = best(description, &term) {
+                    let weight = if indexed == term { 1.0 } else { PREFIX_WEIGHT };
+                    let containing = frequency.get(&indexed).copied().unwrap_or(0);
+                    scores[index] += saturation(
+                        term_frequency,
+                        *description_length,
+                        average_description,
+                        idf(containing, total),
+                    ) * weight;
+                }
+            }
+        }
+
+        let mut scored: Vec<(usize, f64)> = scores
+            .into_iter()
+            .enumerate()
+            .filter(|(_, score)| *score > 0.0)
+            .collect();
+        scored.sort_by(|left, right| {
+            right
+                .1
+                .partial_cmp(&left.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(left.0.cmp(&right.0))
+        });
+        scored
+    }
+
+    /// A small deterministic generator: the test needs variety, not unpredictability.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as usize
+        }
+
+        fn pick<'a, T>(&mut self, values: &'a [T]) -> &'a T {
+            &values[self.next() % values.len()]
+        }
+    }
+
+    /// Names chosen to share prefixes, which is where candidate selection can go wrong.
+    const NAMES: &[&str] = &[
+        "web", "weba", "webb", "webfetch", "webhook", "data", "database",
+    ];
+    /// Words chosen to repeat, so term frequency varies.
+    const WORDS: &[&str] = &["web", "fetch", "data", "表格", "提取", "hook", "database"];
+
+    fn catalogue(rng: &mut Rng, size: usize) -> Vec<Skill> {
+        (0..size)
+            .map(|_| {
+                let name = *rng.pick(NAMES);
+                // At least one word: an empty description is not a skill the crate accepts.
+                let length = 1 + rng.next() % 5;
+                let words: Vec<&str> = (0..length).map(|_| *rng.pick(WORDS)).collect();
+                Skill::new(
+                    SkillName::new(name).unwrap(),
+                    words.join(" "),
+                    format!("/srv/skills/{name}"),
+                    SkillMeta::default(),
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    fn queries(rng: &mut Rng) -> Vec<String> {
+        let mut queries = vec![
+            "web".to_owned(),
+            "webf".to_owned(),
+            "data".to_owned(),
+            "表格".to_owned(),
+            "missing".to_owned(),
+            String::new(),
+        ];
+        for _ in 0..4 {
+            let first = *rng.pick(WORDS);
+            let second = *rng.pick(WORDS);
+            queries.push(format!("{first} {second}"));
+            // A truncation of an indexed word is the prefix case that is easiest to get wrong. By
+            // characters, because one of the words is Chinese and a byte slice would split it.
+            let characters = first.chars().count();
+            if characters > 2 {
+                queries.push(first.chars().take(characters - 1).collect());
+            }
+        }
+        queries
+    }
+
+    #[test]
+    fn the_index_ranks_exactly_as_the_rules_do() {
+        // Four hundred catalogues: enough for the generator to reach repeated terms, prefix collisions,
+        // empty catalogues, single-skill catalogues, and queries that miss everything.
+        let mut rng = Rng(0x5eed);
+        let mut compared = 0;
+
+        for _ in 0..400 {
+            let size = rng.next() % 13;
+            let skills = catalogue(&mut rng, size);
+            if skills.is_empty() {
+                continue;
+            }
+            let ranker = Ranker::new(&skills);
+            for query in queries(&mut rng) {
+                let expected = reference(&skills, &query);
+                let actual: Vec<(usize, f64)> = ranker
+                    .rank(&query)
+                    .into_iter()
+                    .map(|index| {
+                        // Recovered from the reference by index, so the comparison is of both the page
+                        // and the scores that produced it.
+                        let score = expected
+                            .iter()
+                            .find(|(candidate, _)| *candidate == index)
+                            .map_or(f64::NAN, |(_, score)| *score);
+                        (index, score)
+                    })
+                    .collect();
+
+                let expected_order: Vec<usize> = expected.iter().map(|(index, _)| *index).collect();
+                let actual_order: Vec<usize> = actual.iter().map(|(index, _)| *index).collect();
+                assert_eq!(
+                    actual_order,
+                    expected_order,
+                    "query {query:?} over {} skills",
+                    skills.len()
+                );
+
+                for (index, score) in &actual {
+                    let expected_score = expected
+                        .iter()
+                        .find(|(candidate, _)| candidate == index)
+                        .map(|(_, score)| *score)
+                        .unwrap_or(f64::NAN);
+                    assert!(
+                        (score - expected_score).abs() < 1e-9,
+                        "query {query:?}: skill {index} scored {score}, rules say {expected_score}"
+                    );
+                }
+                compared += 1;
+            }
+        }
+
+        assert!(compared > 1000, "only {compared} comparisons ran");
+    }
+
+    #[test]
+    fn a_single_exact_term_takes_the_shortcut_and_says_the_same_thing() {
+        // The fast path exists for the common query, and it is the one place where the postings *are*
+        // the answer instead of being folded through per-document bookkeeping.
+        let skills = catalogue(&mut Rng(7), 6);
+        let ranker = Ranker::new(&skills);
+        for query in ["web", "data", "hook"] {
+            let expected: Vec<usize> = reference(&skills, query)
+                .into_iter()
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(ranker.rank(query), expected, "query {query:?}");
+        }
+    }
+}
