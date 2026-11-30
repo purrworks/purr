@@ -25,9 +25,12 @@ inference    ModelRef · Capabilities · Limits · Mode · Output
              Usage · Outcome · Money
              Generator · Embedder · Decider · Stream · Provider
 sandbox      Confine · Enforcement · ExecOptions · SessionExit
-             Backend · Sandbox · exec 工具
-tool         Tool · Registry · Binding · CapSet
-skill        Skill · SkillRootName · SkillIndex
+             SessionSpec · Resources · Files · NetPolicy · EnvPolicy
+             SessionManager · Session
+             Backend · Sandbox
+tool         Tool · ToolMeta · Registry · Binding · Capability
+             Capability · CapSet · CapView · Allow
+skill        Skill · SkillName · SkillMeta · SkillIndex
 ```
 
 依赖只有一个方向：
@@ -49,7 +52,7 @@ error ← message ← inference ← tool
 放在这里还避免了一个循环依赖：`inference` 需要 `ToolDefinition`，而工具可能会调模型，
 如果从 `tool` 里指名它，两个模块就会互相依赖。
 
-### 依赖只向下
+## 依赖只向下
 
 `inference` 指名模型调用，但不知道谁在调。`sandbox` 指名边界，但不知道工具是什么。
 `skill` 指名说明，但不知道自己从哪里挂载。
@@ -67,6 +70,17 @@ error ← message ← inference ← tool
 
 **供应商客户端。** 驱动的变化速度比这个 crate 应该承受的快。`inference` 只定义 trait；
 像 `purr-openai` 这样的驱动放在独立 crate 里，依赖这一个。
+
+## 技能
+
+一个技能是一个目录，入口固定为 `SKILL.md`，这是公开的 Agent Skills 规范定义的形状。purr 只带
+目录条目——`name`、`description`、`directory`，以及可选的 `license`、`compatibility`、
+`metadata`——并算出调用方需要的两个路径：`entry()`，以及取同目录资源的 `resource(relative)`。
+
+它不解析、也不读取 `SKILL.md`。解析 frontmatter 会让这个 crate 依赖 YAML 去重读扫描方已经读过的
+文件；读字节是调用方的事。一个技能只给出正文与资源所在的两个路径，至于由谁去读——应用自己提供的
+文件能力、沙箱的文件边界、还是对象存储——由那一方按自己的规则决定。这个 crate 贡献的是路径和
+解析资源的入口，不是访问本身。
 
 ## 依赖
 
@@ -96,15 +110,46 @@ error ← message ← inference ← tool
 边界有四个互相独立的维度：文件、网络、环境、资源。一条有序的阶梯表达不了"写 `/srv`、
 无网络、只有这几个变量"，而这才是部署真正需要的形状。
 
-一个后端实例服务一个边界，并声明它实际能enforce什么。enforce 不了的边界在构造实例时就
-失败，不会静默降级，因为一条被悄悄忽略的策略，看起来和一条被执行的策略完全一样。
+seam 是**进程会话**，不是一次性调用：后端实现"启动、按游标读、写、发信号、等待"，一次性执行
+是调用方对一个会话做的事。
+
+一个机制是工厂（`Backend`），为某一个边界打开一个**会话管理器**——因为后端实例带着它的边界被
+构造，所以调用无法要求比它更宽。管理器持有一个边界以及其中的会话，并且放在 `Arc` 里，因为句柄
+是共享的。`Session::collect` 是一次性执行的视角：读到结尾、等退出、关掉。它由 trait
+提供，而不是每个后端各写一遍，因为那段循环只用到会话自己的方法，而写错的方式只有两种——句柄一直
+不关、游标一直不前进——不提供的话，每个后端都要重犯一次。
+
+一个 `Session` 拥有一个进程：它的输出游标、它的退出、以及结束它的句柄。`SessionManager` 是调用方
+自己的句柄：调用方打开它、持有它，边界用完时由调用方关掉。目前还没有面向工具的视角——没有一
+个只提供"启动"的收窄句柄——因为收窄句柄就是一个能力，而 purr 在它发出的句柄能保证被关掉之前不会
+发一个。所以工具现在根本碰不到进程。
+
+一个后端实例服务一个边界，并声明它实际能enforce什么。调用方在打开任何东西之前，先拿边界去比对
+这个声明，所以机制守不住的边界会被当场拒绝，而不是在背后降级：一条被悄悄忽略的策略，看起来和
+一条被执行的策略完全一样。
 
 ## 工具
 
-工具声明它需要的能力，并且只拿到这些。没声明过的能力读出来是缺省的，所以工具拿不到它没
-要求过的权限。
+一个能力就是一个名字加一个值：名字是工具声明的，值是名字背后的那个对象。purr **一个都不自带**：
+存在哪些能力由应用决定，因为一个能力是伸进应用自己世界的句柄，而一个列出它们的 crate，等于
+凭空发明了一份它看不见的清单。应用要加一个能力，就为自己定义的 trait 实现 `Capability`，
+仅此而已。
 
-执行工具是应用的事。`Registry` 只是省掉一套重复的查找，并不意味着 purr 要跑什么东西。
+工具声明它需要的名字，并且只拿到这些。机制是类型而不是检查：交给工具的绑定会被收窄到它
+声明过的名字，所以没声明过的能力在它的视野里根本不存在——一个指出缺口的错误，而不是一个碰巧被
+装配在旁边的值。
+
+集合拥有，绑定借用。`CapSet` 每个名字持有一个 `Arc`，交给工具的绑定持有那张表里的引用，所以能力
+不可能活过授予它的那次调用；工具真的需要跨调用持有时，就在那个决定看得见的地方克隆 `Arc`。这
+正是能力不会变成一个没人关得掉的句柄的原因：关掉它的是调用方丢弃集合，中间没有任何东西可以泄漏。
+
+声明了某种能力而调用方没有提供时，工具会在运行之前被按名字拒绝，而不是拿到一个空绑定然后表现得
+像"这个能力本来就是空的"。进程能力目前仍然缺席，因为沙箱还没有面向工具的句柄，所以"工具跑命令"
+是被推迟，而不是被否定——而决定自己动手的应用可以自己写这个能力，现在它做得到。
+
+执行工具是应用的事，而 `Registry` 就是应用拿来执行它的东西：单个调用用 `call`，模型一次返回的
+多个调用用 `call_batch`。批次是串行、按给定顺序作答的，因为模型的 tool 消息与它的调用一一对应；
+跑不起来的调用变成带 `is_error` 的结果，而不是让整批失败——整批失败会掩盖那些确实跑通了的调用。
 
 ## 稳定性
 

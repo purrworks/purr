@@ -8,6 +8,9 @@
 //! | [`error`] | One failure shape, with a coordinate in the request. |
 //! | [`message`] | Messages, their parts, and the tool definitions that ride beside them. |
 //! | [`inference`] | Model identity, capabilities, the call shapes, the driver traits, and what a call cost. |
+//! | [`tool`] | Tool definitions in execution, the capabilities a tool declares, and a registry. |
+//! | [`sandbox`] | Four independent boundary dimensions, and what a backend can enforce. |
+//! | [`skill`] | Instructions with a name, one line, and a path to the body. |
 //!
 //! What is absent is as deliberate as what is present. There is no loop, no storage, no session and
 //! no provider client: the application owns the conversation and decides when to call a model or run
@@ -16,6 +19,9 @@
 pub mod error;
 pub mod inference;
 pub mod message;
+pub mod sandbox;
+pub mod skill;
+pub mod tool;
 
 pub use error::{Error, ErrorKind, Result};
 pub use inference::{
