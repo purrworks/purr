@@ -267,6 +267,12 @@ fn every_kind_is_listed_exactly_once() {
         seen.push(*kind);
     }
     assert_eq!(seen.len(), 9);
+
+    // `all()` is documented as declaration order, and so is the `Ord` this type derives for its
+    // `BTreeMap` keys. If the two disagree, a serialized breakdown gains a key order nobody declared.
+    let mut sorted = seen.clone();
+    sorted.sort();
+    assert_eq!(seen, sorted, "all() and the derived order disagree");
 }
 
 #[test]

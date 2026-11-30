@@ -12,32 +12,6 @@ use serde::{Deserialize, Serialize};
 use super::id::ModelId;
 use crate::message::PartKind;
 
-/// One thing a model can be asked to do.
-///
-/// Output shapes and operations share one vocabulary on purpose. A check that says "this model, text
-/// only" must not need a second word for "and not embeddings", because two vocabularies eventually
-/// disagree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Mode {
-    /// Produces a text answer.
-    Text,
-    /// Produces an image.
-    Image,
-    /// Produces audio.
-    Audio,
-    /// Produces video.
-    Video,
-    /// Answers with tool calls. It rides on generation rather than replacing it:
-    /// a request that offers tools needs this channel *and* the output it asked
-    /// for.
-    ToolCall,
-    /// Turns documents into vectors.
-    Embed,
-    /// Answers a batch of typed questions.
-    Decide,
-}
-
 /// Why a generation stopped.
 ///
 /// The canonical set: a driver maps its provider's vocabulary onto it, and reports an
@@ -59,11 +33,18 @@ pub enum FinishReason {
     Error,
 }
 
-/// What a request asks a model to produce.
+/// One thing a model can be asked to do, and what a request asks it to produce.
 ///
-/// The only modality switch in the crate: one request type, one response type and one call serve every
-/// output, because the answer is always [`crate::Content`] and its parts say what arrived.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+/// One vocabulary rather than two: a capability declaration and a request both name an `Output`, so
+/// there is no table translating one into the other and no way for the two to disagree.
+///
+/// Three of the seven are not *shapes* but **operations** — [`Output::ToolCall`] rides on a turn that
+/// already produces something, and [`Output::Embed`] and [`Output::Decide`] have their own request
+/// types. A generation call cannot ask for those three: [`Output::is_generation`] is what a dispatcher
+/// checks, and it is checked in one place rather than assumed in several.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Output {
     /// The next assistant turn: text, tool calls, or both.
@@ -73,31 +54,67 @@ pub enum Output {
     Image,
     /// Synthesised speech.
     Audio,
-    /// Generated video. Unary at the call even when the provider runs
-    /// it as a long task.
+    /// Generated video. Unary at the call even when the provider runs it as a long task.
     Video,
+    /// Answers with tool calls.
+    ///
+    /// A **declaration only**: a model that can call tools lists this in [`Capabilities::outputs`].
+    /// A request never names it, because a tool call rides on the shape that was asked for — offering
+    /// tools is `ModelRequest::tools`, and what comes back is that shape plus zero or more
+    /// [`crate::message::PartKind::ToolCall`] parts.
+    ToolCall,
+    /// Turns documents into vectors.
+    Embed,
+    /// Answers a batch of typed questions.
+    Decide,
 }
 
 impl Output {
-    /// The mode this output requires.
+    /// Whether a generation call may ask for this.
+    ///
+    /// The four shapes are generation outputs; the three operations are not, and a generation request
+    /// that names one has confused two calls. `Provider::generate` refuses them, so the confusion is
+    /// an error where the request enters rather than a driver's guess.
     #[must_use]
-    pub fn mode(self) -> Mode {
+    pub fn is_generation(self) -> bool {
+        // A `match` rather than `matches!` so that a new variant cannot inherit "not a shape"
+        // silently: adding one fails to compile here until someone classifies it.
         match self {
-            Self::Text => Mode::Text,
-            Self::Image => Mode::Image,
-            Self::Audio => Mode::Audio,
-            Self::Video => Mode::Video,
+            Self::Text | Self::Image | Self::Audio | Self::Video => true,
+            Self::ToolCall | Self::Embed | Self::Decide => false,
         }
     }
 
-    /// The part kind this output produces.
+    /// Every output, in declaration order.
+    ///
+    /// Exists so a test can iterate the vocabulary instead of repeating it. A hand-written list in a
+    /// test silently stops covering the variant someone adds next year; `every_output_is_classified`
+    /// also asserts the length, so a forgotten entry fails rather than shrinking the loop.
     #[must_use]
-    pub fn part_kind(self) -> PartKind {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Text,
+            Self::Image,
+            Self::Audio,
+            Self::Video,
+            Self::ToolCall,
+            Self::Embed,
+            Self::Decide,
+        ]
+    }
+
+    /// The part kind this output produces, when it produces parts.
+    ///
+    /// `None` for the three operations, whose answers are vectors, verdicts, or the tool calls of a
+    /// turn rather than a media part.
+    #[must_use]
+    pub fn part_kind(self) -> Option<PartKind> {
         match self {
-            Self::Text => PartKind::Text,
-            Self::Image => PartKind::Image,
-            Self::Audio => PartKind::Audio,
-            Self::Video => PartKind::Video,
+            Self::Text => Some(PartKind::Text),
+            Self::Image => Some(PartKind::Image),
+            Self::Audio => Some(PartKind::Audio),
+            Self::Video => Some(PartKind::Video),
+            Self::ToolCall | Self::Embed | Self::Decide => None,
         }
     }
 }
@@ -116,8 +133,8 @@ pub struct Capabilities {
     pub inputs: Vec<PartKind>,
     /// What it can be asked to do. Empty means text only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub modes: Vec<Mode>,
-    /// Default vector width. `Some(n)` also implies [`Mode::Embed`].
+    pub outputs: Vec<Output>,
+    /// Default vector width. `Some(n)` also implies [`Output::Embed`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_dimensions: Option<u32>,
     /// Whether the provider offers its own web search.
@@ -126,32 +143,32 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    /// Every mode this model serves, after defaults.
+    /// Every output this model serves, after defaults.
     ///
-    /// Declared modes, plus `Embed` when a width is declared, plus `Text` when
-    /// nothing at all was declared. This is the function every reader should
-    /// use: `modes` alone under-reports.
+    /// The declared list, plus `Embed` when a width is declared, plus `Text` when nothing at all was
+    /// declared. This is the function every reader should use: the field alone under-reports.
     #[must_use]
-    pub fn effective_modes(&self) -> Vec<Mode> {
-        let mut out: Vec<Mode> = Vec::with_capacity(self.modes.len() + 2);
-        for mode in &self.modes {
-            if !out.contains(mode) {
-                out.push(*mode);
+    pub fn effective_outputs(&self) -> Vec<Output> {
+        let mut out: Vec<Output> = Vec::with_capacity(self.outputs.len() + 2);
+        for output in &self.outputs {
+            if !out.contains(output) {
+                out.push(*output);
             }
         }
-        if self.embedding_dimensions.is_some_and(|width| width > 0) && !out.contains(&Mode::Embed) {
-            out.push(Mode::Embed);
+        if self.embedding_dimensions.is_some_and(|width| width > 0) && !out.contains(&Output::Embed)
+        {
+            out.push(Output::Embed);
         }
         if out.is_empty() {
-            out.push(Mode::Text);
+            out.push(Output::Text);
         }
         out
     }
 
     /// Whether it can do one thing.
     #[must_use]
-    pub fn can(&self, mode: Mode) -> bool {
-        self.effective_modes().contains(&mode)
+    pub fn can(&self, output: Output) -> bool {
+        self.effective_outputs().contains(&output)
     }
 
     /// Whether it accepts one input kind. An undeclared list filters nothing.
@@ -201,8 +218,8 @@ pub struct Lifecycle {
 
 /// Everything a deployment declares about one model.
 ///
-/// There is no operation list: a model whose `inputs` include audio and whose
-/// modes are text *is* a transcription service, and no label says so twice.
+/// There is no separate operation list: a model whose `inputs` include audio and whose `outputs` are
+/// text *is* a transcription service, and no label says so twice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelDescriptor {
     /// The name within its vendor.
@@ -228,22 +245,40 @@ mod tests {
     #[test]
     fn a_silent_declaration_is_a_text_generator() {
         let capabilities = Capabilities::default();
-        assert_eq!(capabilities.effective_modes(), vec![Mode::Text]);
-        assert!(capabilities.can(Mode::Text));
-        assert!(!capabilities.can(Mode::Image));
-        assert!(!capabilities.can(Mode::ToolCall));
+        assert_eq!(capabilities.effective_outputs(), vec![Output::Text]);
+        assert!(capabilities.can(Output::Text));
+        assert!(!capabilities.can(Output::Image));
+        assert!(!capabilities.can(Output::ToolCall));
     }
 
     #[test]
-    fn a_declared_embedding_width_implies_only_the_embed_mode() {
+    fn every_output_is_classified() {
+        // Two vocabularies live on `Output`: shapes a request may ask for, and operations that only a
+        // capability declaration names. The partition is `is_generation`, and this test is what makes
+        // a new variant decide. `part_kind` must agree — a shape produces a part, an operation does
+        // not — so the two answers cannot drift.
+        let all = Output::all();
+        assert_eq!(all.len(), 7, "a variant was added without listing it");
+
+        for output in all {
+            assert_eq!(
+                output.is_generation(),
+                output.part_kind().is_some(),
+                "{output:?} is classified differently by is_generation and part_kind"
+            );
+        }
+    }
+
+    #[test]
+    fn a_declared_embedding_width_implies_only_the_embed_output() {
         let capabilities = Capabilities {
             embedding_dimensions: Some(1024),
             ..Capabilities::default()
         };
-        let modes = capabilities.effective_modes();
-        assert!(modes.contains(&Mode::Embed));
+        let outputs = capabilities.effective_outputs();
+        assert!(outputs.contains(&Output::Embed));
         assert!(
-            !modes.contains(&Mode::Text),
+            !outputs.contains(&Output::Text),
             "a declared width replaces the silent default"
         );
     }

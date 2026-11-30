@@ -33,7 +33,10 @@ pub struct ModelRequest {
     /// second "whatever is configured" meaning: purr has no layer between the caller and the driver,
     /// so the caller's list is the list, and `None` here would only be a second way to spell empty.
     pub tools: Arc<[ToolDefinition]>,
-    /// What to produce. `None` means text.
+    /// What to produce.
+    ///
+    /// `None` means text. Only the four shapes are admissible — [`Output::is_generation`] must hold —
+    /// and [`crate::inference::Provider::generate`] refuses a request naming an operation.
     pub output: Option<Output>,
     /// A driver's own options, typed by the driver.
     pub options: Options,

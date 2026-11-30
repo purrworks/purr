@@ -66,7 +66,7 @@ Two rules keep the feature set from drifting:
 error        one error shape, with a coordinate in the request
 message      Message · Content · Part · ToolCall · ToolResult · Arguments
              ToolName · ToolDefinition
-inference    ModelRef · Capabilities · Limits · Mode · Output
+inference    ModelRef · Capabilities · Limits · Output
              ModelRequest · GenerateResponse · StreamEvent
              EmbedRequest · EmbedResponse
              Question · Verdict · DecisionRequest · DecisionResponse
@@ -135,6 +135,24 @@ An application that needs them builds them.
 implements one lives in `inference/driver/` behind a feature. What is absent is a
 client that arrives whether or not a caller asked for it, because then every build
 would carry a vendor's interface and every audit would include it.
+
+## One vocabulary, and the check that replaces a type
+
+`Output` names both what a request asks for and what a model declares it can do. The
+four shapes — text, image, audio, video — are the first kind. The three operations —
+tool calls, embeddings, decisions — are the second: a tool call rides on a shape
+rather than replacing it, and the other two have their own request types.
+
+One enum rather than two because the two would need a hand-written table between
+them, and a table that no compiler checks is a table that drifts. The cost is that
+`ModelRequest::output` can now name an operation, which a generation call cannot
+honour, so `Provider` refuses it before dispatch. The check lives in `Provider` and
+not in each driver for the reason it lives in `sandbox` rather than in each backend: a
+driver that forgot to ask is indistinguishable from one that asked and passed.
+
+`Details` splits one call's account by content kind using the same `PartKind` the
+messages use. It once had a narrower `Modality` enum — the same five variants with no
+link between them — and a kind added to one silently went uncounted by the other.
 
 ## Skills
 
