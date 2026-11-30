@@ -90,6 +90,15 @@ enum variant; every new field is `#[serde(default)]`, so stored JSON still decod
   wire states no reason. A short answer, an out-of-range probability or a boolean choice is refused
   rather than reattributed, clamped or coerced; unreported usage stays unreported.
 
+- `examples/openai/`: one example that runs every route against a live key, with a module that
+  prints what each answer carries back — both identifiers, the token totals, the cache split, the
+  reasoning tokens and every part. The readings differ by route on purpose (only `/responses` names a
+  response object; a clip reports characters rather than tokens), which is easier to see printed than
+  to argue about in the mapping code.
+- `benches/openai.rs`: the mapping measured at the shapes a conversation has. ~77µs to build a
+  200-message body, ~14µs to parse a 256-item response, ~0.4µs per streamed frame against ~0.3µs for
+  `serde_json::from_str` alone — linear in frames, not in the size of the conversation.
+
 This driver has no video route and no chat-completions dialect: routes it does not serve are absent
 from the public surface rather than stubs answering `Unsupported`.
 
