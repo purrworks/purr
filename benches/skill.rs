@@ -5,6 +5,22 @@
 //! largest thing in the crate.
 //!
 //! Run with `cargo bench --features skill-directory`.
+//!
+//! Three of the rows are subtractions rather than measurements, which is where the interesting content
+//! is:
+//!
+//! - `open` covers `read_dir`, `metadata`, `read_to_string`, the YAML parse, the sort **and** building
+//!   the ranker, so it is one number for four costs. The row above it is the floor — reading every file
+//!   and discarding it — and the difference is parsing plus indexing. At 5000 skills that difference is
+//!   about 40 ms of 134 ms, which is why the ranker stays eager: making it lazy would buy a third of
+//!   that at the cost of interior mutability, for a cost paid once per process.
+//! - `every skill (empty query)` ranks nothing: it is the clone of the whole catalogue.
+//! - `one word − empty` is therefore rank plus sort, and `one word − limit(5)` is the clone of the
+//!   matches only. `limit` does **not** make ranking cheaper — every document is still scored; it only
+//!   caps what is cloned.
+//!
+//! The fixture's descriptions all contain `documents` and `tables`, so those two queries match every
+//! skill (`df = N`): the worst case for ranking, not the typical one. `tables 4` matches a tenth.
 
 #![expect(
     clippy::expect_used,
@@ -24,7 +40,13 @@ struct Root(PathBuf);
 
 impl Root {
     fn new(skills: usize) -> Self {
-        let path = std::env::temp_dir().join(format!("purr-bench-{}-{skills}", std::process::id()));
+        // The nonce keeps two concurrent runs from deleting each other's fixture mid-measurement.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let nonce = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "purr-bench-{}-{nonce}-{skills}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("a temporary root");
         for index in 0..skills {
@@ -77,6 +99,24 @@ fn main() {
         let root = Root::new(size);
         let path: &Path = &root.0;
 
+        // The floor: reading every `SKILL.md` and throwing it away. `open` minus this is parsing plus
+        // indexing, which is the part that could be made lazier.
+        report(
+            &format!("read every SKILL.md, no parsing, {size} skills"),
+            time(5, || {
+                let mut total = 0;
+                for entry in std::fs::read_dir(path).expect("read_dir") {
+                    let entry = entry.expect("entry");
+                    if entry.path().is_dir() {
+                        total += std::fs::read_to_string(entry.path().join("SKILL.md"))
+                            .expect("read")
+                            .len();
+                    }
+                }
+                total
+            }),
+        );
+
         report(
             &format!("Directory::open, {size} skills"),
             time(5, || Directory::open(path).expect("open")),
@@ -84,11 +124,12 @@ fn main() {
 
         let directory = Directory::open(path).expect("open");
         for (label, query) in [
-            ("one word in the description", "documents"),
-            ("two words", "tables documents"),
+            ("every skill matches (one word)", "documents"),
+            ("every skill matches (two words)", "tables documents"),
+            ("a tenth of the catalogue", "tables 4"),
             ("a name prefix", "skill-04"),
             ("a miss", "kubernetes"),
-            ("every skill (empty query)", ""),
+            ("every skill (empty query, clone only)", ""),
         ] {
             report(
                 &format!("search {label}, {size} skills"),

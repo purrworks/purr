@@ -71,12 +71,13 @@ built, never a weaker boundary that runs anyway.
 
 ## Dependencies, and why each is here
 
-| Crate         | Why                                                                                                                                                                                   |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `serde`       | Every shape that travels has to be encodable.                                                                                                                                         |
-| `serde_json`  | `ToolArguments` keeps the bytes the model sent; `Metadata::attributes` is one value per key.                                                                                          |
-| `async-trait` | An `async fn` in a trait is not object-safe on the pinned toolchain, and `Provider` has to hold a `dyn Generator`. The alternative is writing `Pin<Box<dyn Future>>` in every driver. |
-| `tokio` (dev) | `#[tokio::test]` runs the async tests.                                                                                                                                                |
+| Crate                                    | Why                                                                                                                                                                                       |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `serde`                                  | Every shape that travels has to be encodable.                                                                                                                                             |
+| `serde_json`                             | `ToolArguments` keeps the bytes the model sent; `Metadata::attributes` is one value per key.                                                                                              |
+| `async-trait`                            | An `async fn` in a trait is not object-safe on the pinned toolchain, and `Provider` has to hold a `dyn Generator`. The alternative is writing `Pin<Box<dyn Future>>` in every driver.     |
+| `tokio` (dev)                            | `#[tokio::test]` runs the async tests.                                                                                                                                                    |
+| `yaml_serde` (feature `skill-directory`) | `SKILL.md` frontmatter is YAML, and parsing it is the one thing a directory index cannot leave to a caller. Behind `dep:`, so a build that does not enable the feature does not carry it. |
 
 A dependency is a decision, so it is a row here and a line in `docs/architecture.md`, both languages.
 

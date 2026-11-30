@@ -168,15 +168,16 @@ impl Ranker {
     /// Okapi's term-frequency half, with the length normalisation and the inverse document frequency
     /// of the indexed term.
     ///
-    /// The inverse document frequency is always positive because `frequency` counts documents and a
-    /// term cannot be in more documents than there are: the formula's numerator is `documents -
-    /// containing + 0.5 ≥ 0.5`.
-    fn saturate(&self, frequency: f64, length: u32, average: f64, indexed: &str) -> f64 {
+    /// The inverse document frequency is always positive because of the `1 +` **inside** the log: the
+    /// argument is `1 + (N - df + 0.5)/(df + 0.5)`, which exceeds 1 for every `df ≥ 0`. `df ≤ N` is not
+    /// enough on its own — with the bare ratio, `df = N` gives `ln(0.5 / (N + 0.5)) < 0`, which would
+    /// score a match below zero and hide it from a caller. That `1 +` is load-bearing.
+    fn saturate(&self, term_frequency: f64, length: u32, average: f64, indexed: &str) -> f64 {
         let documents = self.docs.len() as f64;
-        let containing = f64::from(self.frequency.get(indexed).copied().unwrap_or(0));
-        let idf = (1.0 + (documents - containing + 0.5) / (containing + 0.5)).ln();
+        let document_frequency = f64::from(self.frequency.get(indexed).copied().unwrap_or(0));
+        let idf = (1.0 + (documents - document_frequency + 0.5) / (document_frequency + 0.5)).ln();
         let normalised = 1.0 - B + B * (f64::from(length) / average);
-        idf * (frequency * (K1 + 1.0)) / (frequency + K1 * normalised)
+        idf * (term_frequency * (K1 + 1.0)) / (term_frequency + K1 * normalised)
     }
 }
 
@@ -189,14 +190,11 @@ fn best_match<'a>(field: &'a HashMap<String, u32>, term: &str) -> Option<(&'a st
     field
         .iter()
         .filter(|(indexed, _)| indexed.starts_with(term))
-        .map(|(indexed, frequency)| (indexed.as_str(), f64::from(*frequency), false))
-        .fold(
-            None,
-            |best: Option<(&str, f64, bool)>, candidate| match best {
-                Some(best) if best.1 >= candidate.1 => Some(best),
-                _ => Some(candidate),
-            },
-        )
+        // Equal counts are broken on the term. The winner selects the document frequency, so picking
+        // one by hash order would make the same query rank differently in another process — and a
+        // tie-break on the final sort cannot undo a score that was already different.
+        .max_by(|left, right| left.1.cmp(right.1).then_with(|| right.0.cmp(left.0)))
+        .map(|(indexed, &frequency)| (indexed.as_str(), f64::from(frequency), false))
 }
 
 /// Term frequencies for one field, and how many terms it held.
@@ -216,6 +214,11 @@ fn occurrences(text: &str) -> (HashMap<String, u32>, u32) {
 /// No stopword list: a skill named `the-thing` is searchable by `the`, and dropping it would make the
 /// index disagree with what a caller can see. The query is tokenized by this same function, so the two
 /// sides cannot drift.
+///
+/// No Unicode normalisation either: `café` written as one code point and as `e` plus a combining accent
+/// index differently, and a full-width digit never folds to its ASCII form. A caller with such text
+/// should normalise before writing it; doing it here would mean holding a second copy of the text, and
+/// the names are ASCII by [`SkillName`](crate::skill::SkillName) anyway.
 fn tokenize(text: &str) -> Vec<String> {
     let text = text.to_lowercase();
     let mut terms = Vec::new();
@@ -256,6 +259,7 @@ fn is_cjk(character: char) -> bool {
         | 0x4E00..=0x9FFF   // Han
         | 0xAC00..=0xD7AF   // Hangul syllables
         | 0xF900..=0xFAFF   // Han, compatibility
+        | 0x20000..=0x2FA1F // Han, extensions B and beyond
     )
 }
 
@@ -319,18 +323,20 @@ mod tests {
 
     #[test]
     fn a_hit_in_the_name_beats_the_same_hit_in_the_description() {
-        // The rule the whole weighting exists for: someone who typed a name meant the name.
+        // The rule the whole weighting exists for: someone who typed a name meant the name. The
+        // descriptions are one term each, so both sides normalise identically and only the weight
+        // separates them — with `NAME_WEIGHT = 1` this fixture produces an exact tie and fails.
         let skills = vec![
             Skill::new(
                 SkillName::new("archive").unwrap(),
-                "Store review notes forever",
+                "review",
                 "/srv/skills/archive",
                 SkillMeta::default(),
             )
             .unwrap(),
             Skill::new(
                 SkillName::new("review").unwrap(),
-                "Check a diff",
+                "x",
                 "/srv/skills/review",
                 SkillMeta::default(),
             )
@@ -452,8 +458,47 @@ mod tests {
             .unwrap(),
         ];
         let ranker = Ranker::new(&skills);
-        let first = ranker.rank("same");
-        assert_eq!(first, ranker.rank("same"));
-        assert_eq!(first.len(), 2);
+        assert_eq!(
+            ranker.rank("same"),
+            vec![0, 1],
+            "declaration order, not hash order"
+        );
+        assert_eq!(ranker.rank("same"), vec![0, 1], "and the same answer twice");
+    }
+
+    #[test]
+    fn a_prefix_tie_does_not_depend_on_hash_order() {
+        // Two indexed terms of equal frequency under one prefix, with different document frequencies.
+        // The winner picks the idf, so resolving the tie by hash order gives one catalogue two
+        // rankings depending on the process — and the sort's own tie-break cannot undo a score that
+        // was already different.
+        //
+        // Sixty-four indexes, not two: `HashMap` seeds per instance, so two may agree by luck. Each
+        // index is an independent draw, and a rule that does not exist would make all of them agree
+        // with probability 2^-63.
+        let names = ["weba-webb", "weba", "webb", "weba-x"];
+        let skills: Vec<Skill> = names
+            .iter()
+            .map(|name| {
+                Skill::new(
+                    SkillName::new(*name).unwrap(),
+                    "same",
+                    format!("/srv/skills/{name}"),
+                    SkillMeta::default(),
+                )
+                .unwrap()
+            })
+            .collect();
+
+        let answers: Vec<Vec<usize>> = (0..64).map(|_| Ranker::new(&skills).rank("web")).collect();
+        let first = &answers[0];
+        assert!(
+            answers.iter().all(|answer| answer == first),
+            "the same query gave different answers: {answers:?}"
+        );
+        // The rule, not just self-consistency: the lexicographically smaller indexed term wins the
+        // tie, which gives `weba` — the more common term — the lower score for `weba-webb`, so that
+        // skill lands after `weba` itself.
+        assert_eq!(first, &vec![2, 1, 0, 3], "smallest term wins the tie");
     }
 }

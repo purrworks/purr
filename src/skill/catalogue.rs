@@ -113,9 +113,10 @@ pub trait SkillIndex: Send + Sync {
     /// The skills matching a query, in the order they should be presented, at most `query.limit` of
     /// them when one is given.
     ///
-    /// An empty query means everything. What "matching" means is the storage's decision: a directory
-    /// index is expected to match a case-insensitive substring of the name and the description, a
-    /// database runs its own `LIKE`, and an embedding store answers by similarity. The crate does not
+    /// An empty query means everything. What "matching" means is the storage's decision: the directory
+    /// index tokenises the name and the description and ranks them, so a term prefix matches and a
+    /// substring *inside* a term does not; a database runs its own `LIKE`; an embedding store answers
+    /// by similarity. The crate does not
     /// define the rule — defining it would let two stores answer the same question differently while
     /// both claiming to implement this trait.
     ///

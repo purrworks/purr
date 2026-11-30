@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
 use crate::skill::index::rank::Ranker;
 use crate::skill::{Query, Skill, SkillIndex, SkillMeta, SkillName, Warning};
 
@@ -50,12 +50,14 @@ impl Directory {
     ///
     /// # Errors
     ///
-    /// The root cannot be read or is not a directory, an entry has no frontmatter, the frontmatter is
-    /// not valid YAML or lacks a required field, or a required field breaks the specification's rules.
+    /// The root cannot be read or is not a directory, a `SKILL.md` is over the 1 MiB limit or has an
+    /// empty body, an entry has no frontmatter, the frontmatter is not valid YAML or lacks a required
+    /// field, a required field breaks the specification's rules, or two skills claim one name.
     ///
-    /// Two directories cannot claim the same name: a name must equal its directory, and the entries of
-    /// one directory are unique. Precedence between *roots* is [`Sources`](crate::skill::Sources),
-    /// which is told the order.
+    /// The duplicate check exists **because** a frontmatter name is kept when it disagrees with its
+    /// directory: two directories can therefore claim one name, and `find` resolves a name to exactly
+    /// one skill. Precedence between *roots* is [`Sources`](crate::skill::Sources), which is told the
+    /// order.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         let root = if root.is_absolute() {
@@ -63,7 +65,8 @@ impl Directory {
         } else {
             std::env::current_dir()
                 .map_err(|error| {
-                    Error::invalid(format!("cannot resolve the skills root: {error}")).at("root")
+                    Error::invalid(format!("cannot resolve the skills root: {error}"))
+                        .at("directory")
                 })?
                 .join(root)
         };
@@ -84,7 +87,7 @@ impl Directory {
             // hold the whole file first and then decide it was too large.
             let manifest = path.join(ENTRY);
             let size = fs::metadata(&manifest)
-                .map_err(|error| unreadable("a skill", &path, error))?
+                .map_err(|error| unreadable("a skill", &manifest, error))?
                 .len();
             if size > MAX_BYTES as u64 {
                 return Err(Error::invalid(format!(
@@ -94,7 +97,7 @@ impl Directory {
                 .at("SKILL.md"));
             }
             let source = fs::read_to_string(&manifest)
-                .map_err(|error| unreadable("a skill", &path, error))?;
+                .map_err(|error| unreadable("a skill", &manifest, error))?;
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -112,6 +115,10 @@ impl Directory {
         // Declared order, because a prompt renders this list: two runs must not shuffle the same
         // skills, or a cached prefix of the conversation stops matching.
         skills.sort_by(|left, right| left.name.cmp(&right.name));
+
+        // The same reason as the skills: a caller renders these, so disk order would make the list
+        // move between two runs.
+        warnings.sort_by(|left, right| left.about.cmp(&right.about));
 
         // Now that a name may differ from its directory, two directories can claim one name. That is a
         // conflict rather than a preference: `find` resolves a name to one skill, and which of the two
@@ -300,8 +307,21 @@ fn located(error: Error, path: &Path) -> Error {
 }
 
 /// A filesystem failure, with the path it happened on.
+///
+/// A missing path keeps [`ErrorKind::NotFound`] rather than becoming `Invalid`: a program branches on
+/// `kind`, and "the mount is not there" is a different answer from "the YAML is broken" — one is worth
+/// retrying with a fixed environment, the other needs the file fixed.
 fn unreadable(what: &str, path: &Path, error: std::io::Error) -> Error {
-    Error::invalid(format!("cannot read {what} at {}: {error}", path.display())).at("directory")
+    let kind = match error.kind() {
+        std::io::ErrorKind::NotFound => ErrorKind::NotFound,
+        _ => ErrorKind::Invalid,
+    };
+    Error {
+        kind,
+        field: Some("directory".to_owned()),
+        message: format!("cannot read {what} at {}: {error}", path.display()),
+        retry_after_millis: None,
+    }
 }
 
 #[cfg(test)]
@@ -566,26 +586,6 @@ mod tests {
     }
 
     #[test]
-    fn a_second_directory_cannot_claim_an_existing_name() {
-        // There is no separate duplicate check, because none is reachable: a name has to equal its
-        // directory and a directory has one entry, so a second claim is always a mismatch. This pins
-        // that the mismatch rule is what catches it, and that the message names the offender.
-        let root = Root::new();
-        root.write(
-            "review/SKILL.md",
-            &skill_md("name: review\ndescription: Check a diff\n"),
-        );
-        root.write(
-            "review-copy/SKILL.md",
-            &skill_md("name: review\ndescription: Duplicate\n"),
-        );
-
-        let error = Directory::open(&root.0).unwrap_err();
-        assert_eq!(error.field.as_deref(), Some("name"));
-        assert!(error.message.contains("review-copy"), "{}", error.message);
-    }
-
-    #[test]
     fn a_warning_reaches_the_caller_through_the_directory() {
         let root = Root::new();
         root.write(
@@ -604,8 +604,10 @@ mod tests {
 
     #[test]
     fn two_skills_claiming_one_name_is_a_conflict() {
-        // Reachable only because a name may differ from its directory. `find` resolves a name to one
-        // skill, so a second claim would make which one it returned an accident of disk order.
+        // Reachable only because a name may differ from its directory, and it has to be a conflict:
+        // `find` resolves a name to exactly one skill, so which of the two it returned would be an
+        // accident of disk order. The message names both places, which is what a person needs to
+        // decide which one to rename.
         let root = Root::new();
         root.write(
             "review/SKILL.md",
@@ -618,7 +620,12 @@ mod tests {
 
         let error = Directory::open(&root.0).unwrap_err();
         assert_eq!(error.field.as_deref(), Some("name"));
-        assert!(error.message.contains("review"), "{}", error.message);
+        assert!(error.message.contains("review-copy"), "{}", error.message);
+        assert!(
+            error.message.contains("two skills claim the name"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
@@ -750,6 +757,69 @@ mod tests {
         let directory = Directory::open(&root.0).unwrap();
         assert_eq!(directory.skills().len(), 1);
         assert_eq!(directory.skills()[0].name.as_str(), "review");
+    }
+
+    #[test]
+    fn a_skill_over_the_size_limit_is_refused_before_it_is_read() {
+        let root = Root::new();
+        // Valid frontmatter, then padding: the limit is about the file, not about the parse.
+        let mut source = skill_md("name: review\ndescription: Check a diff\n");
+        source.push_str(&"x".repeat(MAX_BYTES));
+        root.write("review/SKILL.md", &source);
+
+        let error = Directory::open(&root.0).unwrap_err();
+        assert_eq!(error.field.as_deref(), Some("SKILL.md"));
+        assert!(error.message.contains("limit"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_skill_at_the_size_limit_is_read() {
+        // The boundary belongs to the file, so exactly the limit is allowed: an off-by-one in the
+        // comparison is invisible without this.
+        let mut source = skill_md("name: review\ndescription: Check a diff\n");
+        let padding = MAX_BYTES - source.len();
+        source.push_str(&"x".repeat(padding));
+        assert_eq!(source.len(), MAX_BYTES);
+
+        let root = Root::new();
+        root.write("review/SKILL.md", &source);
+        assert_eq!(Directory::open(&root.0).unwrap().skills().len(), 1);
+    }
+
+    #[test]
+    fn warnings_come_back_in_a_stable_order() {
+        let root = Root::new();
+        // Each directory's frontmatter names a *different* skill, which is what produces a warning.
+        for (directory, name) in [
+            ("aaa-copy", "aaa"),
+            ("zzz-copy", "zzz"),
+            ("mmm-copy", "mmm"),
+        ] {
+            root.write(
+                &format!("{directory}/SKILL.md"),
+                &skill_md(&format!("name: {name}\ndescription: Check a diff\n")),
+            );
+        }
+
+        let directory = Directory::open(&root.0).unwrap();
+        let about: Vec<&str> = directory
+            .warnings()
+            .iter()
+            .map(|warning| warning.about.as_str())
+            .collect();
+        let mut sorted = about.clone();
+        sorted.sort_unstable();
+        assert_eq!(about, sorted, "warnings follow the paths, not the disk");
+        assert_eq!(about.len(), 3);
+    }
+
+    #[test]
+    fn a_missing_root_is_not_found_rather_than_invalid() {
+        // A program branches on `kind`: a mount that is missing is worth retrying once the environment
+        // is fixed, a malformed file is not.
+        let error = Directory::open("/nonexistent/purr/skills").unwrap_err();
+        assert_eq!(error.kind, crate::error::ErrorKind::NotFound);
+        assert_eq!(error.field.as_deref(), Some("directory"));
     }
 
     #[test]

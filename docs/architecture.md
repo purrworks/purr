@@ -176,7 +176,22 @@ stop early if it learns how many are wanted only after scoring everything.
 
 What the text _is_ stays the storage's business: one store matches a substring, another splits on spaces
 and ranks by BM25, a third embeds it and compares vectors. That is why several keywords need no parameter
-here — a query is text, and what to do with it is the thing the trait is a seam to. The query goes **into** the storage — a directory walks its files, a database
+here — a query is text, and what to do with it is the thing the trait is a seam to.
+
+The directory index ranks. Okapi BM25 over two fields, with the name weighted three times the
+description, because a skill is reached by its name and the description is read second. A term prefix
+matches at half weight and only one match per field counts, so an exact hit outranks a prefix and a
+document cannot climb by prefixing several indexed terms at once. CJK is indexed as single characters
+plus adjacent pairs: those scripts have no spaces, and a pair is the smallest unit that carries meaning
+without a segmentation dictionary. A document matching nothing is absent rather than last, and equal
+scores keep catalogue order, so the same question twice cannot reorder a page. Nothing here is a knob;
+a caller wanting a different ranking wants a different index.
+
+A name that disagrees with its directory is a **warning**, not a failure. The specification says they
+match, third-party skills break it often enough that refusing them would refuse skills that work, so the
+name from the frontmatter is kept — it is the one a model sees — and `Directory::warnings` reports the
+disagreement, in the same stable order as the skills. A reader that turns it into a failure refuses
+working skills; a reader that drops it makes the oddity invisible. The query goes **into** the storage — a directory walks its files, a database
 runs its own `LIKE`, an embedding store compares vectors — because an interface that returned a slice to
 be filtered would force every store to hand over everything first, which is what a large catalogue cannot
 afford. Which of those rules applies is the storage's decision; the crate does not define one, because a
