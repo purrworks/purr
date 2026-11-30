@@ -374,7 +374,19 @@ mod tests {
         assert_eq!(skill.directory, "/srv/skills/pdf-tables");
 
         let warning = warning.unwrap();
-        assert_eq!(warning.about, "/srv/skills/pdf-tables/SKILL.md");
+        // The separator is the platform's, so the rule is asserted as a rule: a path a human can open,
+        // naming the file the warning came from.
+        assert!(
+            warning.about.starts_with(&skill.directory),
+            "{}",
+            warning.about
+        );
+        assert_eq!(
+            Path::new(&warning.about)
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("SKILL.md")
+        );
         assert!(warning.message.contains("pdf-table"), "{}", warning.message);
         assert!(
             warning.message.contains("pdf-tables"),
