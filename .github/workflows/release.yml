@@ -1,0 +1,69 @@
+# Publishing, and nothing else.
+#
+# A tag is the only trigger, because a tag is the only thing that says "this commit is a release". The
+# version in the tag and the version in the manifest are checked against each other before anything is
+# uploaded: a tag naming a version the manifest does not carry would publish something nobody asked for,
+# and a published version cannot be unpublished.
+#
+# The gate has already run on this commit — it is on `main`, which requires it — but the suite runs again
+# here. A release is the one place where "the check passed on some commit" is not good enough.
+#
+# `CARGO_REGISTRY_TOKEN` is a repository secret holding a crates.io API token. Without it this workflow
+# fails at the upload, which is the right place to fail.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+# One release at a time: two uploads of one version is a race cargo refuses to lose gracefully.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show the toolchain rustup selected
+        run: rustup show active-toolchain
+
+      - name: Check the tag against the manifest
+        # Read from `Cargo.toml` rather than from `cargo metadata`, because this is the number a reader of
+        # the diff sees and the one the tag has to agree with.
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+
+      - name: make test
+        run: make test
+
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # A candidate is marked as one, so a reader who arrives at the release page is told what the
+        # version already says: this is not the stable one.
+        run: |
+          case "$GITHUB_REF_NAME" in
+            *-*) prerelease=--prerelease ;;
+            *)   prerelease= ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            $prerelease
