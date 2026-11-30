@@ -12,18 +12,27 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 
 /// A model's own name, without the vendor.
+///
+/// "Without the vendor" is the only rule. Vendors publish names with separators inside them —
+/// `meta-llama/Llama-3.3-70B-Instruct`, `anthropic.claude-3-5-sonnet-20240620-v1:0`,
+/// `us.anthropic.claude-3-5-sonnet-20241022-v2:0` — and a crate that policed the alphabet would be
+/// unable to describe the models it exists to describe. A slash here is part of the name; the vendor
+/// is a separate field, and [`ModelRef`] is where the two are joined.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ModelId(String);
 
 impl ModelId {
     /// Wrap a name.
+    ///
+    /// # Errors
+    ///
+    /// The name is empty. Nothing else is refused: see the type's documentation for why a slash is
+    /// not a mistake.
     pub fn new(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
-        if value.is_empty() || value.contains('/') {
-            return Err(Error::invalid(
-                "a model id is a bare name; the vendor lives in ModelRef",
-            ));
+        if value.is_empty() {
+            return Err(Error::invalid("a model id cannot be empty"));
         }
         Ok(Self(value))
     }
@@ -82,6 +91,10 @@ impl std::fmt::Display for ModelRef {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "a test asserts, so a panic is how it reports the failure"
+)]
 mod tests {
     use super::*;
 
@@ -94,11 +107,29 @@ mod tests {
     }
 
     #[test]
-    fn a_model_id_is_a_bare_name() {
-        assert!(ModelId::new("gpt-5").is_ok());
-        assert!(
-            ModelId::new("openai/gpt-5").is_err(),
-            "the vendor lives in ModelRef"
-        );
+    fn a_model_id_keeps_the_separators_a_vendor_publishes() {
+        // These are real ids, and every one of them is unreachable if the crate rejects a slash.
+        for published in [
+            "gpt-5",
+            "meta-llama/Llama-3.3-70B-Instruct",
+            "anthropic.claude-3-5-sonnet-20240620-v1:0",
+            "us.anthropic.claude-3-5-sonnet-20241022-v2:0",
+        ] {
+            let id = ModelId::new(published).unwrap();
+            assert_eq!(id.as_str(), published, "the name is kept verbatim");
+        }
+
+        assert!(ModelId::new("").is_err(), "a name has to be something");
+    }
+
+    #[test]
+    fn an_id_with_a_slash_joins_back_into_a_reference() {
+        // The reason the slash is allowed: a reference is `vendor/name`, and the split takes the
+        // *first* separator. An id that already contains one must still round trip, or a deployment
+        // could name a model it cannot then call.
+        let id = ModelId::new("meta-llama/Llama-3.3-70B-Instruct").unwrap();
+        let reference = ModelRef::new(format!("together/{}", id.as_str())).unwrap();
+        assert_eq!(reference.vendor(), "together");
+        assert_eq!(reference.name(), id.as_str());
     }
 }
