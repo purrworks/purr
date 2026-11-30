@@ -86,7 +86,8 @@ pub(crate) fn parse(
                 let signature = block["signature"].as_str().ok_or_else(|| {
                     Error::new(
                         ErrorKind::Unusable,
-                        "a thinking block carries no signature, so it could not be replayed",
+                        "a thinking block carries no signature, and the answer is refused because \
+                         of it: a trace nobody can replay breaks the next turn",
                     )
                     .at(&at)
                 })?;

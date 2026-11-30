@@ -29,8 +29,8 @@ they arrive are the answer's only source and `stream.result()` is where it exist
 opposite of the OpenAI example, where the increments are a preview and a terminal event carries the
 answer.
 
-Change `MODEL` at the top of the file to whatever your account or gateway serves, and read the error
-each call prints rather than assuming one is missing.
+Set `ANTHROPIC_MODEL` to whatever your account or gateway serves — it defaults to `DEFAULT_MODEL`
+at the top of the file — and read the error each call prints rather than assuming one is missing.
 
 ## `receipt.rs`: what came back, field by field
 

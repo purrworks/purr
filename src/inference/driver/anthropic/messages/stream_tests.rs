@@ -217,9 +217,9 @@ fn an_empty_partial_json_is_an_empty_object() {
 
 #[test]
 fn a_signature_that_arrives_after_its_thinking_is_attached_to_it() {
-    let mut assembler = assembler();
+    let mut one_frame = assembler();
     let shown = feed(
-        &mut assembler,
+        &mut one_frame,
         [
             message_start(),
             json!({
@@ -242,8 +242,8 @@ fn a_signature_that_arrives_after_its_thinking_is_attached_to_it() {
             message_stop(),
         ],
     );
-    // The signature is the only thing that lets a trace be replayed, so a caller watching the stream
-    // is told about it rather than having to guess when it became complete.
+    // The signature is the only thing that lets a trace be replayed, so a caller is handed the join so
+    // far rather than having to assemble the frames itself.
     let signed = shown.iter().find_map(|event| match event {
         StreamEvent::Reasoning {
             signature: Some(signature),
@@ -254,11 +254,62 @@ fn a_signature_that_arrives_after_its_thinking_is_attached_to_it() {
     });
     assert_eq!(signed, Some(("sig".to_owned(), String::new())));
 
-    let answer = assembler.into_answer().unwrap();
+    let answer = one_frame.into_answer().unwrap();
     assert!(
         matches!(&answer.message.content.0[0],
             Part::Reasoning { text, signature: Some(signature), .. }
                 if text == "weighing" && signature == "sig"),
+        "{:?}",
+        answer.message.content.0[0]
+    );
+
+    // One signature split across two frames. What a caller is shown is the join so far, because the
+    // field is documented as verbatim replay and half of a signature replays into a refusal.
+    let mut split = assembler();
+    let shown = feed(
+        &mut split,
+        [
+            message_start(),
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "thinking", "thinking": "", "signature": ""}
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "signature_delta", "signature": "sig"}
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "signature_delta", "signature": "nature"}
+            }),
+            block_stop(0),
+            message_delta("end_turn", json!({"output_tokens": 4})),
+            message_stop(),
+        ],
+    );
+    let signatures: Vec<String> = shown
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::Reasoning {
+                signature: Some(signature),
+                ..
+            } => Some(signature.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        signatures,
+        vec!["sig".to_owned(), "signature".to_owned()],
+        "the second event carries the whole signature, not the fragment that just arrived"
+    );
+
+    let answer = split.into_answer().unwrap();
+    assert!(
+        matches!(&answer.message.content.0[0],
+            Part::Reasoning { signature: Some(signature), .. } if signature == "signature"),
         "{:?}",
         answer.message.content.0[0]
     );
@@ -410,5 +461,162 @@ fn a_skipped_block_index_does_not_renumber_the_blocks_after_it() {
     assert!(
         matches!(&shown[1], StreamEvent::Text { index: 2, text } if text == "third"),
         "{shown:?}"
+    );
+}
+
+#[test]
+fn a_fragment_for_a_block_that_was_never_opened_is_refused() {
+    // A fragment with no block to land in is content this answer would lose, and the wire never sends
+    // one, so it is a malformed stream rather than a frame to ignore.
+    let mut assembler = assembler();
+    feed(&mut assembler, [message_start()]);
+    let error = assembler
+        .apply(&text_delta(3, "lost").to_string())
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("content[3]"));
+}
+
+#[test]
+fn a_block_frame_with_no_index_is_refused_rather_than_landing_on_the_first_part() {
+    // Reading an absent index as `0` would append to the first part and corrupt text that arrived
+    // correctly, so a frame that has to name a block and does not is a malformed stream.
+    for frame in [
+        json!({"type": "content_block_start", "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "x"}}),
+        json!({"type": "content_block_stop"}),
+    ] {
+        let mut assembler = assembler();
+        feed(&mut assembler, [message_start()]);
+        let error = assembler.apply(&frame.to_string()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable, "{frame}");
+        assert_eq!(error.field.as_deref(), Some("event"), "{frame}");
+    }
+}
+
+#[test]
+fn a_block_this_driver_does_not_read_refuses_the_answer_the_stream_was_assembling() {
+    // A whole call refuses this block at `content[0]`. A stream is where it would otherwise vanish,
+    // because the fragments of a block nobody reads are not an event either.
+    let mut assembler = assembler();
+    feed(
+        &mut assembler,
+        [
+            message_start(),
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "brand_new_block"}
+            }),
+            block_stop(0),
+            message_delta("end_turn", json!({"output_tokens": 1})),
+        ],
+    );
+    let error = assembler.apply(&message_stop().to_string()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("content[0]"));
+    assert!(error.message.contains("brand_new_block"), "{error:?}");
+    assert_eq!(
+        assembler.into_answer().unwrap_err().kind,
+        ErrorKind::Unusable,
+        "the stream's own answer is the failure, not a truncation"
+    );
+}
+
+#[test]
+fn a_citation_in_a_stream_reaches_the_answer_as_a_dropped_source() {
+    // This crate has no citation part, so the sources ride on the block and the answer reports the
+    // loss instead of the caller never learning there was one.
+    let mut assembler = assembler();
+    feed(
+        &mut assembler,
+        [
+            message_start(),
+            text_start(0),
+            text_delta(0, "the sky is blue"),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {
+                    "type": "citations_delta",
+                    "citation": {
+                        "type": "web_search_result_location",
+                        "url": "https://example.com",
+                        "title": "sky",
+                        "cited_text": "blue"
+                    }
+                }
+            }),
+            block_stop(0),
+            message_delta("end_turn", json!({"output_tokens": 2})),
+            message_stop(),
+        ],
+    );
+    let answer = assembler.into_answer().unwrap();
+    assert_eq!(answer.message.content.as_text(), "the sky is blue");
+    assert_eq!(answer.warnings.len(), 1);
+    assert_eq!(answer.warnings[0].code, "citations_dropped");
+    assert!(
+        answer.warnings[0].message.contains("content[0]"),
+        "the warning names the block it was dropped from: {:?}",
+        answer.warnings[0]
+    );
+}
+
+#[test]
+fn a_redacted_thinking_block_in_a_stream_is_carried_as_a_trace_and_its_blob() {
+    // The blob is the only thing that lets a conversation continue with its thinking intact, so it is
+    // carried byte for byte in the one field a replay reads.
+    let mut assembler = assembler();
+    feed(
+        &mut assembler,
+        [
+            message_start(),
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va"}
+            }),
+            block_stop(0),
+            message_delta("end_turn", json!({"output_tokens": 1})),
+            message_stop(),
+        ],
+    );
+    let answer = assembler.into_answer().unwrap();
+    assert!(
+        matches!(&answer.message.content.0[0],
+            Part::Reasoning { text, signature: Some(signature), .. }
+                if text.is_empty() && signature == "EmwKAhgBEgy3va"),
+        "{:?}",
+        answer.message.content.0[0]
+    );
+}
+
+#[test]
+fn a_later_message_delta_with_no_reason_does_not_erase_the_one_already_recorded() {
+    // The host repeats this delta, and a frame carrying no reason is not a second answer: letting it
+    // overwrite the first would fail the finish check on a call that stopped normally.
+    let mut assembler = assembler();
+    feed(
+        &mut assembler,
+        [
+            message_start(),
+            text_start(0),
+            text_delta(0, "hi"),
+            block_stop(0),
+            message_delta("end_turn", json!({"output_tokens": 1})),
+            json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": null, "stop_sequence": null},
+                "usage": {"output_tokens": 2}
+            }),
+            message_stop(),
+        ],
+    );
+    let answer = assembler.into_answer().unwrap();
+    assert_eq!(answer.finish, FinishReason::Stop);
+    assert_eq!(
+        answer.outcome.usage.output_tokens, 2,
+        "the later frame's meter still replaces the earlier one"
     );
 }

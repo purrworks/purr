@@ -411,3 +411,39 @@ fn transport(error: reqwest::Error) -> Error {
     };
     Error::new(kind, error.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "a test asserts, so a panic is how it reports the failure"
+    )]
+
+    use super::*;
+    use crate::inference::{DecisionRequest, EmbedRequest};
+
+    fn provider() -> Provider {
+        let config = Config::new(Auth::Header {
+            name: "x-api-key".to_owned(),
+            value: "sk-ant-1".to_owned(),
+        });
+        Anthropic::new(config).unwrap().provider()
+    }
+
+    #[tokio::test]
+    async fn this_host_answers_no_embedding_and_no_decision_with_unsupported() {
+        // One operation, so the door says what the vendor is rather than a stub pretending to try:
+        // a caller routes on the kind, and `Internal` or `Unavailable` would be a lie about this host.
+        let provider = provider();
+        let error = provider.embed(EmbedRequest::default()).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert!(error.message.contains("embedding"), "{error:?}");
+
+        let error = provider
+            .decide(DecisionRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert!(error.message.contains("judgment"), "{error:?}");
+    }
+}

@@ -191,8 +191,8 @@ impl Assembler {
     ///
     /// # Errors
     ///
-    /// The payload is not an event, a fragment arrives for a block that is not open, a closed tool
-    /// call's arguments are not JSON, or the frame reports a failure.
+    /// The payload is not an event, a block frame carries no index, a fragment arrives for a block
+    /// that is not open, a closed tool call's arguments are not JSON, or the frame reports a failure.
     pub(crate) fn apply(&mut self, data: &str) -> Result<Option<StreamEvent>> {
         let event: Value = serde_json::from_str(data).map_err(|error| {
             Error::new(
@@ -216,7 +216,7 @@ impl Assembler {
                 }))
             }
             "content_block_start" => {
-                let index = index_of(&event);
+                let index = index_of(&event)?;
                 let block = &event["content_block"];
                 let draft = match block["type"].as_str().unwrap_or_default() {
                     // The opening frame carries the first fragment of both fields, which is normally
@@ -257,7 +257,7 @@ impl Assembler {
                 Ok(opening)
             }
             "content_block_delta" => {
-                let index = index_of(&event);
+                let index = index_of(&event)?;
                 let delta = &event["delta"];
                 match delta["type"].as_str().unwrap_or_default() {
                     "text_delta" => {
@@ -280,7 +280,7 @@ impl Assembler {
                         Ok(Some(self.reasoning(index, fragment.to_owned(), None)))
                     }
                     "signature_delta" => {
-                        let signature = delta["signature"].as_str().unwrap_or_default();
+                        let fragment = delta["signature"].as_str().unwrap_or_default();
                         let Draft::Thinking {
                             signature: draft, ..
                         } = self.block(index)?
@@ -288,14 +288,12 @@ impl Assembler {
                             return Err(not_this_kind(index, "signature"));
                         };
                         // The signature is one string split across frames like any other fragment, so
-                        // it is joined in the draft and shown as it arrives: `Reasoning` carries a
-                        // signature, and a caller that replays a trace needs it.
-                        draft.get_or_insert_with(String::new).push_str(signature);
-                        Ok(Some(self.reasoning(
-                            index,
-                            String::new(),
-                            Some(signature.to_owned()),
-                        )))
+                        // what a caller is shown is the join so far: `Reasoning` is documented as
+                        // verbatim replay, and half a signature replays into a refusal.
+                        let accumulated = draft.get_or_insert_with(String::new);
+                        accumulated.push_str(fragment);
+                        let joined = accumulated.clone();
+                        Ok(Some(self.reasoning(index, String::new(), Some(joined))))
                     }
                     "input_json_delta" => {
                         let fragment = delta["partial_json"].as_str().unwrap_or_default();
@@ -328,11 +326,18 @@ impl Assembler {
                 }
             }
             "content_block_stop" => {
-                self.close(index_of(&event))?;
+                self.close(index_of(&event)?)?;
                 Ok(None)
             }
             "message_delta" => {
-                self.stop = event["delta"]["stop_reason"].as_str().map(str::to_owned);
+                // The host repeats this delta and a later frame may carry no reason at all, which is
+                // not a second answer: the first reason it named is the one that stopped it, and a
+                // later null replacing it would fail the finish check on a correct call.
+                if self.stop.is_none()
+                    && let Some(reason) = event["delta"]["stop_reason"].as_str()
+                {
+                    self.stop = Some(reason.to_owned());
+                }
                 self.merge_usage(&event["usage"]);
                 // Reported here rather than at the end: a caller watching a long answer wants to know
                 // what it has spent before the answer exists.
@@ -493,11 +498,20 @@ impl Assembler {
 }
 
 /// The wire's `index`, which is a small non-negative integer and already the part's position.
-fn index_of(event: &Value) -> u32 {
+///
+/// A block frame that carries none has nowhere to put what it holds, and reading the absence as `0`
+/// would append it to the first part and corrupt content that arrived correctly.
+fn index_of(event: &Value) -> Result<u32> {
     event["index"]
         .as_u64()
         .and_then(|value| u32::try_from(value).ok())
-        .unwrap_or_default()
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::Unusable,
+                "a block frame carries no index, so what it holds has nowhere to go",
+            )
+            .at("event")
+        })
 }
 
 /// A fragment of one kind that arrived for a block of another kind.

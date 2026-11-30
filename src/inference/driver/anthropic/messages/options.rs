@@ -210,11 +210,20 @@ mod tests {
     }
 
     #[test]
-    fn a_named_tool_choice_carries_the_validated_name() {
+    fn a_named_tool_choice_can_only_hold_a_name_the_wire_takes() {
+        // `ToolChoice::Tool` holds a `ToolName` rather than a `String`, so the names the wire refuses
+        // are the names this variant cannot be written with: that is what the type is here for.
+        for refused in ["", "read file", "read\tfile"] {
+            assert!(
+                ToolName::new(refused).is_err(),
+                "{refused:?} was carried into a tool choice"
+            );
+        }
+
         let choice = ToolChoice::Tool(ToolName::new("read_file").unwrap());
-        assert_eq!(
-            choice,
-            ToolChoice::Tool(ToolName::new("read_file").unwrap())
+        assert!(
+            matches!(&choice, ToolChoice::Tool(name) if name.as_str() == "read_file"),
+            "{choice:?}"
         );
     }
 

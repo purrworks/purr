@@ -14,7 +14,7 @@ use super::options::{
 };
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::anthropic::config::Config;
-use crate::inference::{CacheTtl, Field, ModelRef, ModelRequest, ProviderOptions, Warning};
+use crate::inference::{CacheTtl, Field, ModelRef, ModelRequest, Output, ProviderOptions, Warning};
 use crate::message::{MediaSource, Message, Part, Role, ToolCall, ToolDefinition};
 
 /// What `max_tokens` becomes when the caller set no ceiling.
@@ -57,6 +57,16 @@ pub fn messages_body_for_bench(request: &ModelRequest) -> Value {
 /// answer sends: a call that will not read a stream does not ask for one.
 pub(crate) fn build(request: &ModelRequest, config: &Config, streaming: bool) -> Result<Prepared> {
     let model = crate::inference::driver::anthropic::model_of(request, config)?;
+    // This route answers with prose and tool calls, so a shape it does not produce is refused before
+    // the call is spent: the alternative is a caller paying for an image and receiving a paragraph.
+    if let Some(output) = request.output
+        && output != Output::Text
+    {
+        return Err(Error::unsupported(format!(
+            "this driver answers with prose and tool calls, not with {output:?}"
+        ))
+        .at("output"));
+    }
     let options = request.options.get::<MessagesOptions>();
     let (messages, mut warnings) = conversation(&request.messages)?;
 

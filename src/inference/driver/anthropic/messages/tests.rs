@@ -19,7 +19,7 @@ use super::super::{
 use super::request::build;
 use super::response::parse;
 use crate::error::ErrorKind;
-use crate::inference::{CacheTtl, FinishReason, ModelRef, ModelRequest, ProviderOptions};
+use crate::inference::{CacheTtl, FinishReason, ModelRef, ModelRequest, Output, ProviderOptions};
 use crate::message::{
     Content, MediaSource, Message, Part, Role, ToolArguments, ToolCall, ToolName, ToolResult,
 };
@@ -622,6 +622,32 @@ fn a_call_that_names_another_vendor_is_refused_by_field() {
 }
 
 #[test]
+fn a_shape_this_driver_does_not_answer_is_refused_by_field() {
+    // This route answers with prose and tool calls and has no field for an image. A call asking for
+    // one would otherwise be built, spent, and come back as prose with nothing said about it.
+    let mut refused = 0;
+    for shape in Output::all()
+        .iter()
+        .filter(|output| output.is_generation() && **output != Output::Text)
+    {
+        let mut request = request(vec![Message::user("a cat")]);
+        request.output = Some(*shape);
+        let error = build(&request, &config(), false).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{shape:?}");
+        assert_eq!(error.field.as_deref(), Some("output"), "{shape:?}");
+        refused += 1;
+    }
+    assert_eq!(refused, 3, "the shapes are Image, Audio and Video");
+
+    // Saying nothing and saying text are the same request here, so neither is refused.
+    for accepted in [None, Some(Output::Text)] {
+        let mut request = request(vec![Message::user("hi")]);
+        request.output = accepted;
+        assert!(build(&request, &config(), false).is_ok(), "{accepted:?}");
+    }
+}
+
+#[test]
 fn a_request_naming_no_model_falls_back_to_the_configured_one() {
     let mut fallback = config();
     fallback.default_model = Some(crate::inference::ModelId::new("claude-haiku-4-5").unwrap());
@@ -930,6 +956,22 @@ fn a_reasoning_block_becomes_a_part_with_a_signature_and_its_host() {
     assert_eq!(signature.as_deref(), Some("sig_1"));
     assert_eq!(id, &None);
     assert_eq!(source.as_deref(), Some("anthropic"));
+}
+
+#[test]
+fn a_thinking_block_with_no_signature_refuses_the_whole_answer() {
+    // A trace that cannot be replayed breaks the tool round trip this crate exists for, so the answer
+    // is refused because of it rather than handed over with a part the next request would be refused
+    // for carrying.
+    let mut body = answer_body();
+    body["content"] = json!([
+        {"type": "thinking", "thinking": "let me think"},
+        {"type": "text", "text": "hello"}
+    ]);
+    let error = answer(&body).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("content[0]"));
+    assert!(error.message.contains("signature"), "{error:?}");
 }
 
 #[test]
