@@ -5,6 +5,19 @@ use std::collections::BTreeSet;
 use super::{Skill, SkillName};
 use crate::error::Result;
 
+/// Something a reader accepted, and a caller may want to know about.
+///
+/// Distinct from [`Error`](crate::Error) on purpose: this is a skill that **loaded**. A reader that
+/// turned it into a failure would refuse skills that work; a reader that dropped it without a word
+/// would make the oddity invisible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Warning {
+    /// What it is about, as a path a human can open.
+    pub about: String,
+    /// What is odd about it.
+    pub message: String,
+}
+
 /// What a caller wants back.
 ///
 /// A struct rather than a second parameter, because a store needs the **limit** to be part of the

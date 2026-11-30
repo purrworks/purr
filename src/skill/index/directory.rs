@@ -7,13 +7,20 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
-use crate::skill::{Query, Skill, SkillIndex, SkillMeta, SkillName};
+use crate::skill::index::rank::Ranker;
+use crate::skill::{Query, Skill, SkillIndex, SkillMeta, SkillName, Warning};
 
 /// The entry point every skill directory has.
 const ENTRY: &str = "SKILL.md";
 
 /// The fence that opens and closes a frontmatter block.
 const FENCE: &str = "---";
+
+/// The largest `SKILL.md` worth reading.
+///
+/// A limit rather than no limit: a skill is an instruction, and a megabyte of it is either a mistake
+/// or a binary with the wrong extension. Refusing is cheaper than parsing it and finding out.
+const MAX_BYTES: usize = 1 << 20;
 
 /// A catalogue read from a directory.
 ///
@@ -22,9 +29,11 @@ const FENCE: &str = "---";
 /// questions afterwards touches no files, which is what makes it safe to render on every turn.
 ///
 /// It is a snapshot. A skill added afterwards is not in it; open the directory again.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Directory {
     skills: Vec<Skill>,
+    ranker: Ranker,
+    warnings: Vec<Warning>,
 }
 
 impl Directory {
@@ -62,6 +71,7 @@ impl Directory {
         let entries =
             fs::read_dir(&root).map_err(|error| unreadable("the skills root", &root, error))?;
         let mut skills = Vec::new();
+        let mut warnings = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|error| unreadable("the skills root", &root, error))?;
             let path = entry.path();
@@ -72,6 +82,13 @@ impl Directory {
             }
             let source = fs::read_to_string(path.join(ENTRY))
                 .map_err(|error| unreadable("a skill", &path, error))?;
+            if source.len() > MAX_BYTES {
+                return Err(Error::invalid(format!(
+                    "{}: larger than {MAX_BYTES} bytes",
+                    path.join(ENTRY).display()
+                ))
+                .at("SKILL.md"));
+            }
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -79,14 +96,36 @@ impl Directory {
                     Error::invalid(format!("{}: a skill directory has no name", path.display()))
                         .at("directory")
                 })?;
-            skills.push(parse(name, &path, &source)?);
+            let (skill, warning) = parse(name, &path, &source)?;
+            if let Some(warning) = warning {
+                warnings.push(warning);
+            }
+            skills.push(skill);
         }
 
         // Declared order, because a prompt renders this list: two runs must not shuffle the same
         // skills, or a cached prefix of the conversation stops matching.
         skills.sort_by(|left, right| left.name.cmp(&right.name));
 
-        Ok(Self { skills })
+        // Now that a name may differ from its directory, two directories can claim one name. That is a
+        // conflict rather than a preference: `find` resolves a name to one skill, and which of the two
+        // it returned would be an accident of disk order.
+        for pair in skills.windows(2) {
+            if pair[0].name == pair[1].name {
+                return Err(Error::invalid(format!(
+                    "two skills claim the name {} (`{}` and `{}`)",
+                    pair[0].name, pair[0].directory, pair[1].directory
+                ))
+                .at("name"));
+            }
+        }
+
+        let ranker = Ranker::new(&skills);
+        Ok(Self {
+            skills,
+            ranker,
+            warnings,
+        })
     }
 
     /// The snapshot, for a caller that wants to hold it.
@@ -94,20 +133,41 @@ impl Directory {
     pub fn skills(&self) -> &[Skill] {
         &self.skills
     }
+
+    /// What was accepted with a caveat.
+    ///
+    /// A name that disagrees with its directory is a violation of the specification that real skills
+    /// commit anyway, so it is accepted rather than refused. This is where that decision is reported;
+    /// a caller that drops the list has chosen to make it silent.
+    #[must_use]
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
+    }
 }
 
 impl SkillIndex for Directory {
+    /// Ranked by relevance: a hit in the name outweighs the same hit in the description, and a term
+    /// prefix matches at a discount.
+    ///
+    /// An empty query returns everything in name order, which is the order [`SkillIndex::list`] gives:
+    /// one answer for "show me what there is", one for "find me something".
     fn search(&self, query: Query<'_>) -> Result<Vec<Skill>> {
-        let text = query.text.to_lowercase();
-        let matched = self.skills.iter().filter(|skill| {
-            text.is_empty()
-                || skill.name.as_str().contains(&text)
-                || skill.description.to_lowercase().contains(&text)
-        });
-        Ok(match query.limit {
-            Some(limit) => matched.skip(query.offset).take(limit).cloned().collect(),
-            None => matched.skip(query.offset).cloned().collect(),
-        })
+        let text = query.text.trim();
+        let ranked: Vec<&Skill> = if text.is_empty() {
+            self.skills.iter().collect()
+        } else {
+            self.ranker
+                .rank(text)
+                .into_iter()
+                .map(|index| &self.skills[index])
+                .collect()
+        };
+        Ok(ranked
+            .into_iter()
+            .skip(query.offset)
+            .take(query.limit.unwrap_or(usize::MAX))
+            .cloned()
+            .collect())
     }
 
     fn list(&self) -> Result<Vec<Skill>> {
@@ -133,8 +193,12 @@ struct Frontmatter {
 ///
 /// Separate from [`Directory::open`] so the rules are testable without a filesystem: everything below
 /// is a decision about one file, and the filesystem only decides which files to hand over.
-fn parse(directory: &str, path: &Path, source: &str) -> Result<Skill> {
-    let frontmatter = frontmatter_of(source).ok_or_else(|| {
+fn parse(directory: &str, path: &Path, source: &str) -> Result<(Skill, Option<Warning>)> {
+    // An editor writes a byte-order mark often enough that refusing the file would drop a usable
+    // skill, and the mark is invisible in every editor that writes it.
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+
+    let (frontmatter, body) = split(source).ok_or_else(|| {
         Error::invalid(format!(
             "{}: a skill opens with a `{FENCE}` frontmatter block",
             path.join(ENTRY).display()
@@ -146,16 +210,24 @@ fn parse(directory: &str, path: &Path, source: &str) -> Result<Skill> {
         Error::invalid(format!("{}: {error}", path.join(ENTRY).display())).at("frontmatter")
     })?;
 
-    // The specification requires the two to agree. If they did not, `name` would point at one place
-    // and `directory` at another, and which one a caller trusted would be luck.
-    if parsed.name != directory {
+    if body.trim().is_empty() {
         return Err(Error::invalid(format!(
-            "{}: the frontmatter says `{}` but the directory is `{directory}`",
-            path.join(ENTRY).display(),
-            parsed.name
+            "{}: a skill with no body instructs nothing",
+            path.join(ENTRY).display()
         ))
-        .at("name"));
+        .at("SKILL.md"));
     }
+
+    // The specification requires the two to agree, and third-party skills violate it often enough
+    // that refusing them would refuse skills that work. Accepted, and said out loud: `name` is what a
+    // model sees, so it has to be the one in the frontmatter.
+    let warning = (parsed.name != directory).then(|| Warning {
+        about: path.join(ENTRY).display().to_string(),
+        message: format!(
+            "the frontmatter says `{}` but the directory is `{directory}`",
+            parsed.name
+        ),
+    });
 
     let mut metadata = BTreeMap::new();
     for (key, value) in &parsed.metadata {
@@ -168,12 +240,13 @@ fn parse(directory: &str, path: &Path, source: &str) -> Result<Skill> {
         compatibility: parsed.compatibility,
         metadata,
     };
-    Skill::new(name, parsed.description, path.display().to_string(), meta)
-        .map_err(|error| located(error, path))
+    let skill = Skill::new(name, parsed.description, path.display().to_string(), meta)
+        .map_err(|error| located(error, path))?;
+    Ok((skill, warning))
 }
 
-/// The text between the fences, if the file opens with one.
-fn frontmatter_of(source: &str) -> Option<&str> {
+/// The frontmatter between the fences, and the body after them.
+fn split(source: &str) -> Option<(&str, &str)> {
     let opening = source.lines().next()?;
     if opening.trim_end() != FENCE {
         return None;
@@ -183,7 +256,8 @@ fn frontmatter_of(source: &str) -> Option<&str> {
     let mut offset = 0;
     for line in rest.split_inclusive('\n') {
         if line.trim_end() == FENCE {
-            return Some(&rest[..offset]);
+            let after = offset + line.len();
+            return Some((&rest[..offset], rest.get(after..).unwrap_or_default()));
         }
         offset += line.len();
     }
@@ -238,7 +312,11 @@ mod tests {
         format!("---\n{frontmatter}---\n\n# Body\n\nAnything here.\n")
     }
 
-    fn parse_named(name: &str, frontmatter: &str) -> Result<Skill> {
+    fn skill_of(name: &str, frontmatter: &str) -> Skill {
+        parse_named(name, frontmatter).unwrap().0
+    }
+
+    fn parse_named(name: &str, frontmatter: &str) -> Result<(Skill, Option<Warning>)> {
         parse(
             name,
             Path::new(&format!("/srv/skills/{name}")),
@@ -248,11 +326,10 @@ mod tests {
 
     #[test]
     fn the_required_fields_are_read_and_the_optional_ones_kept() {
-        let skill = parse_named(
+        let skill = skill_of(
             "pdf-tables",
             "name: pdf-tables\ndescription: Extract tables\ndescription_extra: ignored\nlicense: MIT\ncompatibility: Requires python3\nmetadata:\n  version: 2.1\n  stable: true\n",
-        )
-        .unwrap();
+        );
 
         assert_eq!(skill.name.as_str(), "pdf-tables");
         assert_eq!(skill.description, "Extract tables");
@@ -283,16 +360,58 @@ mod tests {
     }
 
     #[test]
-    fn a_name_that_disagrees_with_its_directory_is_refused() {
-        // Otherwise `name` points at one place and `directory` at another, and which one a caller
-        // trusted would be luck.
-        let error = parse_named(
+    fn a_name_that_disagrees_with_its_directory_is_accepted_with_a_warning() {
+        // Third-party skills violate this rule often enough that refusing them refuses skills that
+        // work. The name in the frontmatter is what a model sees, so it is the one kept — and the
+        // disagreement is reported rather than swallowed.
+        let (skill, warning) = parse_named(
             "pdf-tables",
             "name: pdf-table\ndescription: Extract tables\n",
         )
+        .unwrap();
+
+        assert_eq!(skill.name.as_str(), "pdf-table", "the frontmatter wins");
+        assert_eq!(skill.directory, "/srv/skills/pdf-tables");
+
+        let warning = warning.unwrap();
+        assert_eq!(warning.about, "/srv/skills/pdf-tables/SKILL.md");
+        assert!(warning.message.contains("pdf-table"), "{}", warning.message);
+        assert!(
+            warning.message.contains("pdf-tables"),
+            "{}",
+            warning.message
+        );
+    }
+
+    #[test]
+    fn an_agreeing_name_produces_no_warning() {
+        let (_, warning) =
+            parse_named("review", "name: review\ndescription: Check a diff\n").unwrap();
+        assert!(warning.is_none());
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_frontmatter() {
+        // Editors write one, and it is invisible in the editor that wrote it. Treating it as text
+        // would make the opening `---` unrecognisable and drop a perfectly good skill.
+        let source = format!(
+            "\u{feff}{}",
+            skill_md("name: review\ndescription: Check a diff\n")
+        );
+        let (skill, _) = parse("review", Path::new("/srv/skills/review"), &source).unwrap();
+        assert_eq!(skill.name.as_str(), "review");
+    }
+
+    #[test]
+    fn a_skill_with_no_body_is_refused() {
+        // A frontmatter block and nothing after it names a skill that instructs nothing.
+        let error = parse(
+            "review",
+            Path::new("/srv/skills/review"),
+            "---\nname: review\ndescription: Check a diff\n---\n\n   \n",
+        )
         .unwrap_err();
-        assert_eq!(error.field.as_deref(), Some("name"));
-        assert!(error.message.contains("pdf-table"), "{}", error.message);
+        assert_eq!(error.field.as_deref(), Some("SKILL.md"));
     }
 
     #[test]
@@ -349,11 +468,10 @@ mod tests {
 
     #[test]
     fn a_quoted_description_keeps_its_colons() {
-        let skill = parse_named(
+        let skill = skill_of(
             "review",
             "name: review\ndescription: \"Review: check a diff\"\n",
-        )
-        .unwrap();
+        );
         assert_eq!(skill.description, "Review: check a diff");
     }
 
@@ -447,6 +565,85 @@ mod tests {
         let error = Directory::open(&root.0).unwrap_err();
         assert_eq!(error.field.as_deref(), Some("name"));
         assert!(error.message.contains("review-copy"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_warning_reaches_the_caller_through_the_directory() {
+        let root = Root::new();
+        root.write(
+            "review-copy/SKILL.md",
+            &skill_md("name: review\ndescription: Check a diff\n"),
+        );
+
+        let directory = Directory::open(&root.0).unwrap();
+        assert_eq!(directory.skills().len(), 1, "it still loaded");
+        assert_eq!(directory.warnings().len(), 1, "and it said why");
+
+        let warning = &directory.warnings()[0];
+        assert!(warning.about.contains("review-copy"), "{}", warning.about);
+        assert!(warning.message.contains("review"), "{}", warning.message);
+    }
+
+    #[test]
+    fn two_skills_claiming_one_name_is_a_conflict() {
+        // Reachable only because a name may differ from its directory. `find` resolves a name to one
+        // skill, so a second claim would make which one it returned an accident of disk order.
+        let root = Root::new();
+        root.write(
+            "review/SKILL.md",
+            &skill_md("name: review\ndescription: Check a diff\n"),
+        );
+        root.write(
+            "review-copy/SKILL.md",
+            &skill_md("name: review\ndescription: Duplicate\n"),
+        );
+
+        let error = Directory::open(&root.0).unwrap_err();
+        assert_eq!(error.field.as_deref(), Some("name"));
+        assert!(error.message.contains("review"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_search_is_ranked_and_a_blank_query_is_the_whole_catalogue() {
+        let root = Root::new();
+        root.write(
+            "review/SKILL.md",
+            &skill_md("name: review\ndescription: Check a diff\n"),
+        );
+        root.write(
+            "archive/SKILL.md",
+            &skill_md("name: archive\ndescription: Keep old review notes\n"),
+        );
+
+        let directory = Directory::open(&root.0).unwrap();
+
+        // The name hit wins over the description hit.
+        let ranked: Vec<_> = directory
+            .search(Query::new("review"))
+            .unwrap()
+            .iter()
+            .map(|skill| skill.name.as_str().to_owned())
+            .collect();
+        assert_eq!(ranked, ["review", "archive"]);
+
+        // A prefix finds the longer name.
+        assert_eq!(directory.search(Query::new("arch")).unwrap().len(), 1);
+
+        // A blank query is the listing, in name order.
+        let all: Vec<_> = directory
+            .search(Query::new("  "))
+            .unwrap()
+            .iter()
+            .map(|skill| skill.name.as_str().to_owned())
+            .collect();
+        assert_eq!(all, ["archive", "review"]);
+
+        assert!(
+            directory
+                .search(Query::new("kubernetes"))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

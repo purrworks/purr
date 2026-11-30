@@ -80,7 +80,7 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
 tool         Tool · ToolMeta · Registry · Binding
              Capability · CapSet · CapView · Allow
 skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources
-             index/   Directory          a catalogue read from a directory of SKILL.md
+             index/   Directory          a catalogue read from a directory, ranked by BM25
 ```
 
 An implementation sits in the capability it serves, behind a feature:

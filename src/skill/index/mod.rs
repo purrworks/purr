@@ -7,6 +7,8 @@
 
 #[cfg(feature = "skill-directory")]
 mod directory;
+#[cfg(feature = "skill-directory")]
+mod rank;
 
 #[cfg(feature = "skill-directory")]
 pub use directory::Directory;
