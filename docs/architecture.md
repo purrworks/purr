@@ -92,11 +92,11 @@ routes it actually answers:
 
 ```text
 skill/index/         directory         a catalogue built by walking a directory
-inference/driver/    openai            a text turn (whole or streamed), an image, audio, vectors, decisions
+inference/driver/    openai            text (whole or streamed), images, speech, transcription, embeddings, decisions
 ```
 
-Two ship today. `openai` is one vendor, and its own directory grows one route at a time; the routes
-it does not carry are absent from its option types, not stubbed behind them. `sandbox/host/` stays
+Two implementations ship today. `openai` is one vendor, and its own directory grows one route at a
+time; the routes it does not carry are absent from its option types, not stubbed behind them. `sandbox/host/` stays
 named because that is where a host goes when one is written: a tree that listed `seatbelt` would
 send a reader to enable a feature that does not exist, which is the failure a document about a tree
 nobody has always causes.
