@@ -1,12 +1,37 @@
 [package]
 name = "purr-kit"
-version = "0.0.1"
+version = "0.1.0-rc.1"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
 description = "A little kit for agents with claws"
+readme = "README.md"
+homepage = "https://github.com/purrworks/purr-kit"
 repository = "https://github.com/purrworks/purr-kit"
 documentation = "https://docs.rs/purr-kit"
+keywords = ["agent", "llm", "tools", "sandbox", "async"]
+categories = ["artificial-intelligence", "asynchronous"]
+
+# The tarball is what a reader downloads and what a reviewer audits, so the repository's own rulers stay
+# behind: a `rust-toolchain.toml` inside a published crate pins a compiler for whoever unpacks it, and a
+# `Makefile` names a gate that is not in the package. `docs/` stays, because `README.md` argues from it.
+exclude = [
+    ".github/",
+    ".prettierignore",
+    ".prettierrc.json",
+    "AGENTS.md",
+    "Makefile",
+    "deny.toml",
+    "package-lock.json",
+    "package.json",
+    "rust-toolchain.toml",
+]
+
+# docs.rs builds with the feature set a reader arrives with, and the default set is empty. Without this
+# the one implementation that ships — the directory catalogue — would be missing from the documentation
+# for the crate, which is the only place a reader looks for it.
+[package.metadata.docs.rs]
+all-features = true
 
 # The core needs nothing else. An implementation is a name a caller writes down, and `dep:` keeps one that
 # is not enabled out of the dependency graph entirely — so `cargo tree` answers "what did I bring

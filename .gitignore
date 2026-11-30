@@ -59,6 +59,10 @@
 !/.prettierrc.json
 !/.prettierignore
 
+# The changelog. A release note that never reaches the repository is a release note nobody can read
+# afterwards, so the file is named here rather than left to `git add -f`.
+!/CHANGELOG.md
+
 # Denies come last because the last matching rule wins. These are never allowed, wherever they sit.
 /target/
 .env

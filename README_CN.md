@@ -18,6 +18,9 @@
 能力内部——`inference/driver/`、`sandbox/host/`、`skill/index/`——所以驱动绑的是供应商，沙箱宿主
 绑的是平台，两者互不渗漏。
 
+目前真正带着的是 `skill-directory`：从 `SKILL.md` 目录读出的一份目录册。另外那两个目录，是驱动和
+宿主写出来以后该放的地方。
+
 ## 模块
 
 | 模块        | 里面是什么                                                                              |
@@ -41,8 +44,8 @@ error ← message ← inference ← tool
 
 ## 不包含什么
 
-没有循环、没有存储、没有会话服务。某个模型供应商的驱动，是一个你开启的 feature，它的代码就在
-`inference/driver/` 里，挨着它实现的那个 trait。
+没有循环、没有存储、没有会话服务。没有模型供应商的驱动，也没有工具：驱动是一个等你有了才开启的
+feature，它的代码属于 `inference/driver/`，挨着它实现的那个 trait。
 
 ## 类型放哪
 
@@ -60,10 +63,13 @@ error ← message ← inference ← tool
 
 ## 延伸阅读
 
-完整布局与这样划分的理由见 [docs/CN/architecture.md](docs/CN/architecture.md)。
+完整布局与这样划分的理由见
+[docs/CN/architecture.md](https://github.com/purrworks/purr-kit/blob/main/docs/CN/architecture.md)，
+各版本之间的变化见 [CHANGELOG.md](https://github.com/purrworks/purr-kit/blob/main/CHANGELOG.md)。
 
 ## 状态
 
-早期开发。模块名与形状仍可能变动；在单个 crate 里移动类型只是重新导出。
+`0.1.0-rc.1`，第一个候选版本。在 `0.1.0` 之前，模块名与形状仍可能变动；在单个 crate 里移动类型
+只是重新导出。
 
 由 [purrworks](https://github.com/purrworks) 构建。
