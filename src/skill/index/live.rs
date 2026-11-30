@@ -47,9 +47,9 @@ impl Refresh {
 /// owned a thread would be owning a runtime.
 ///
 /// Refreshing is cheap enough to be a policy rather than an event: reopening a thousand skills costs
-/// about 24 ms and five thousand about 134 ms, and — because the new snapshot is built **outside** the
-/// lock and swapped in whole — a search already in progress never waits for it. What waits is the next
-/// read, for the duration of moving an `Arc`.
+/// about 12 ms and five thousand about 61 ms on an SSD, and — because the new snapshot is built
+/// **outside** the lock and swapped in whole — a search already in progress never waits for it. What
+/// waits is the next read, for the duration of moving an `Arc`.
 ///
 /// Two concurrent refreshes both rebuild and the later swap wins. Neither can leave a half-built
 /// catalogue — each swaps one `Arc` — but the order of the two returned [`Refresh`] values is not
