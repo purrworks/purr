@@ -124,8 +124,8 @@ impl Anthropic {
         let status = response.status();
         // The headers are read before the body is consumed, because they are gone afterwards and both
         // of them are facts a caller acts on.
-        let request_id = header(&response, "request-id");
-        let retry_after = header(&response, "retry-after");
+        let request_id = request_id(response.headers());
+        let retry_after = header(response.headers(), "retry-after");
         let text = response.text().await.map_err(transport)?;
 
         if !status.is_success() {
@@ -172,8 +172,8 @@ impl Anthropic {
         let status = response.status();
         // Read before the body is: they are gone once the stream is taken, and both of them are facts
         // a caller acts on.
-        let request_id = header(&response, "request-id");
-        let retry_after = header(&response, "retry-after");
+        let request_id = request_id(response.headers());
+        let retry_after = header(response.headers(), "retry-after");
         if !status.is_success() {
             let text = response.text().await.map_err(transport)?;
             let mut error = status_error(status.as_u16(), &text);
@@ -379,10 +379,18 @@ fn insert(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// The provider's request id, under either name the hosts use.
+///
+/// The vendor names it `request-id`, gateways speaking the same wire commonly send `x-request-id`.
+/// The two are different headers, not different spellings, so both are read; without the fallback a
+/// gateway deployment would report no request id at all and a log could not be joined to the host's.
+fn request_id(headers: &HeaderMap) -> Option<String> {
+    header(headers, "request-id").or_else(|| header(headers, "x-request-id"))
+}
+
 /// One response header, when it is there and readable.
-fn header(response: &reqwest::Response, name: &str) -> Option<String> {
-    response
-        .headers()
+fn header(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
         .get(name)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned)

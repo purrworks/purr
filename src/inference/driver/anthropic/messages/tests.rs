@@ -1016,6 +1016,26 @@ fn a_body_that_is_not_an_envelope_falls_back_to_the_status() {
 }
 
 #[test]
+fn the_request_id_is_read_under_either_name_the_hosts_use() {
+    // The vendor names it `request-id`; a gateway speaking the same wire commonly sends
+    // `x-request-id`. They are different headers, so both are tried — without the fallback a gateway
+    // deployment would report no request id and its logs could not be joined to the host's.
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-request-id", "gw-1".parse().unwrap());
+    assert_eq!(
+        crate::inference::driver::anthropic::request_id(&headers).as_deref(),
+        Some("gw-1")
+    );
+
+    headers.insert("request-id", "vendor-1".parse().unwrap());
+    assert_eq!(
+        crate::inference::driver::anthropic::request_id(&headers).as_deref(),
+        Some("vendor-1"),
+        "the vendor's own name wins when both are present"
+    );
+}
+
+#[test]
 fn a_retry_after_in_seconds_is_a_delay_and_a_date_is_not_a_guess() {
     assert_eq!(retry_after_millis("7"), Some(7_000));
     assert_eq!(retry_after_millis(" 0 "), Some(0));

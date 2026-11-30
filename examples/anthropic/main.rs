@@ -2,13 +2,24 @@
 //!
 //! Three calls and not seven, because this wire has one endpoint: the differences a reader needs to
 //! see — a tool result travelling inside a user message, an answer assembled out of increments — are
-//! inside `POST /v1/messages` rather than between routes. Change the model name below to what your
-//! deployment serves.
+//! inside `POST /v1/messages` rather than between routes.
+//!
+//! A gateway is three variables rather than a code change:
+//!
+//! ```text
+//! ANTHROPIC_BASE_URL=https://gateway.example/v1
+//! ANTHROPIC_API_KEY=<the gateway's token>
+//! ANTHROPIC_MODEL=claude-sonnet-4-5
+//! ```
+//!
+//! A base URL switches the credential to a bearer token, because that is what such a gateway
+//! authenticates with; against the vendor itself the default `x-api-key` is used. The model is a name
+//! this crate prefixes with the vendor half, so the same string works against either host.
 
 use std::io::Write as _;
 
 use purr_kit::inference::driver::anthropic::{
-    Anthropic, Auth, CacheControl, Config, MessagesOptions, Thinking, ThinkingDisplay, ToolChoice,
+    Anthropic, Auth, CacheControl, Config, Endpoint, MessagesOptions, Thinking, ToolChoice,
 };
 use purr_kit::inference::{GenerateResponse, ModelRef, ModelRequest, Provider, StreamEvent};
 use purr_kit::{
@@ -18,8 +29,8 @@ use serde_json::json;
 
 mod receipt;
 
-/// The model every call below asks for: change it to what your account or gateway serves.
-const MODEL: &str = "anthropic/claude-sonnet-4-5";
+/// What a deployment serves, unless `ANTHROPIC_MODEL` says otherwise.
+const DEFAULT_MODEL: &str = "claude-sonnet-4-5";
 
 type ExampleResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -35,11 +46,19 @@ async fn main() {
         }
     };
     // This host wants the credential in `x-api-key` and a version in `anthropic-version`; the driver
-    // sends the version for every caller, so only the credential is the application's to hold.
-    let config = Config::new(Auth::Header {
-        name: "x-api-key".to_owned(),
-        value: key,
-    });
+    // sends the version for every caller, so only the credential is the application's to hold. A
+    // gateway is the other shape: a base URL and a bearer token.
+    let mut config = match std::env::var("ANTHROPIC_BASE_URL") {
+        Ok(base_url) if !base_url.is_empty() => Config {
+            endpoint: Endpoint::Compatible { base_url },
+            ..Config::new(Auth::Bearer(key))
+        },
+        _ => Config::new(Auth::Header {
+            name: "x-api-key".to_owned(),
+            value: key,
+        }),
+    };
+    config.vendor = Some("anthropic".to_owned());
     let driver = match Anthropic::new(config) {
         Ok(driver) => driver,
         Err(error) => {
@@ -49,12 +68,25 @@ async fn main() {
     };
     let provider = driver.provider();
 
-    attempt("text", text_turn(&provider)).await;
-    attempt("tool", tool_round_trip(&provider)).await;
-    attempt("stream", streamed_turn(&provider)).await;
+    // The variable names the model the way a deployment names it; the reference this crate routes on
+    // is `vendor/name`, so the vendor half is added here unless the caller already wrote one.
+    let named = std::env::var("ANTHROPIC_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_owned());
+    let model = if named.contains('/') {
+        named
+    } else {
+        format!("anthropic/{named}")
+    };
+    println!(
+        "model={model} base_url_set={}",
+        std::env::var("ANTHROPIC_BASE_URL").is_ok()
+    );
+
+    attempt("text", &model, text_turn(&provider, &model)).await;
+    attempt("tool", &model, tool_round_trip(&provider, &model)).await;
+    attempt("stream", &model, streamed_turn(&provider, &model)).await;
 
     // The same driver, read for what an answer carries rather than for what it can do.
-    attempt("receipt", receipt::run(&provider)).await;
+    attempt("receipt", &model, receipt::run(&provider, &model)).await;
 }
 
 /// What one answer's identifiers and account look like, on one line.
@@ -74,16 +106,16 @@ fn account(response: &GenerateResponse) {
 }
 
 /// Report a call's failure without hiding the calls that follow it.
-async fn attempt(label: &str, call: impl std::future::Future<Output = ExampleResult>) {
+async fn attempt(label: &str, model: &str, call: impl std::future::Future<Output = ExampleResult>) {
     if let Err(error) = call.await {
-        eprintln!("{label}: model={MODEL} failed: {error}");
+        eprintln!("{label}: model={model} failed: {error}");
     }
 }
 
-async fn text_turn(provider: &Provider) -> ExampleResult {
+async fn text_turn(provider: &Provider, model: &str) -> ExampleResult {
     let response = provider
         .generate(ModelRequest {
-            model: Some(ModelRef::new(MODEL)?),
+            model: Some(ModelRef::new(model)?),
             messages: vec![Message::user(
                 "In one sentence, what can an application build with purr-kit?",
             )]
@@ -103,7 +135,7 @@ async fn text_turn(provider: &Provider) -> ExampleResult {
     Ok(())
 }
 
-async fn tool_round_trip(provider: &Provider) -> ExampleResult {
+async fn tool_round_trip(provider: &Provider, model: &str) -> ExampleResult {
     let read_file = ToolDefinition {
         name: ToolName::new("read_file")?,
         description: "Read a UTF-8 text file at the given path.".to_owned(),
@@ -121,7 +153,7 @@ async fn tool_round_trip(provider: &Provider) -> ExampleResult {
     )];
     let first = provider
         .generate(ModelRequest {
-            model: Some(ModelRef::new(MODEL)?),
+            model: Some(ModelRef::new(model)?),
             messages: conversation.clone().into(),
             tools: vec![read_file.clone()].into(),
             ..ModelRequest::default()
@@ -164,7 +196,7 @@ async fn tool_round_trip(provider: &Provider) -> ExampleResult {
     });
     let final_answer = provider
         .generate(ModelRequest {
-            model: Some(ModelRef::new(MODEL)?),
+            model: Some(ModelRef::new(model)?),
             messages: conversation.into(),
             tools: vec![read_file].into(),
             ..ModelRequest::default()
@@ -178,10 +210,10 @@ async fn tool_round_trip(provider: &Provider) -> ExampleResult {
     Ok(())
 }
 
-async fn streamed_turn(provider: &Provider) -> ExampleResult {
+async fn streamed_turn(provider: &Provider, model: &str) -> ExampleResult {
     let mut stream = provider
         .generate_stream(ModelRequest {
-            model: Some(ModelRef::new(MODEL)?),
+            model: Some(ModelRef::new(model)?),
             messages: vec![Message::user(
                 "Count from one to five, with one word per number.",
             )]
@@ -189,7 +221,7 @@ async fn streamed_turn(provider: &Provider) -> ExampleResult {
             ..ModelRequest::default()
         })
         .await?;
-    print!("stream-fragments: model={MODEL} text=");
+    print!("stream-fragments: model={model} text=");
     std::io::stdout().flush()?;
     while let Some(event) = stream.next().await {
         match event {

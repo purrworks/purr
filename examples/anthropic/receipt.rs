@@ -11,12 +11,13 @@
 //! a cache that was measured at zero are different facts, and the driver keeps them apart.
 
 use super::*;
+use purr_kit::inference::driver::anthropic::Effort;
 
-pub(crate) async fn run(provider: &Provider) -> ExampleResult {
+pub(crate) async fn run(provider: &Provider, model: &str) -> ExampleResult {
     println!("=== whole answer ===");
     dump(
         &provider
-            .generate(request("Say hello in three words.", cached())?)
+            .generate(request("Say hello in three words.", cached(), model)?)
             .await?,
     );
 
@@ -25,7 +26,7 @@ pub(crate) async fn run(provider: &Provider) -> ExampleResult {
     println!("\n=== the same request again (a cache read, if it fits) ===");
     dump(
         &provider
-            .generate(request("Say hello in three words.", cached())?)
+            .generate(request("Say hello in three words.", cached(), model)?)
             .await?,
     );
 
@@ -34,6 +35,7 @@ pub(crate) async fn run(provider: &Provider) -> ExampleResult {
         .generate_stream(request(
             "Say hello in three words.",
             MessagesOptions::default(),
+            model,
         )?)
         .await?;
     while let Some(event) = stream.next().await {
@@ -66,15 +68,17 @@ pub(crate) async fn run(provider: &Provider) -> ExampleResult {
     println!("\n=== an answer that thought first ===");
     let mut thought = request(
         "How many r's are in the word strawberry? Think it through.",
+        // A manual budget is the older shape; this model line asks for adaptive thinking instead and
+        // answers `enabled` with a refusal. Both are on the wire, and which one a deployment takes is
+        // the deployment's fact, not the driver's.
         MessagesOptions {
-            thinking: Some(Thinking::Enabled {
-                budget_tokens: 1024,
-                display: Some(ThinkingDisplay::Summarized),
-            }),
+            thinking: Some(Thinking::Adaptive),
+            effort: Some(Effort::Medium),
             ..MessagesOptions::default()
         },
+        model,
     )?;
-    // A thinking budget counts toward the answer's ceiling, so the ceiling has to be above it.
+    // A manual budget would count toward this ceiling; adaptive thinking fits inside it.
     thought.max_output_tokens = Some(4096);
     dump(&provider.generate(thought).await?);
 
@@ -82,9 +86,12 @@ pub(crate) async fn run(provider: &Provider) -> ExampleResult {
     let mut tool_call = request(
         "Read the file /etc/hostname.",
         MessagesOptions {
-            tool_choice: Some(ToolChoice::Any),
+            // `Any` and `Tool` are on this wire but not on every model line: this one refuses them,
+            // so the example asks for `Auto` and lets the prompt make a call likely.
+            tool_choice: Some(ToolChoice::Auto),
             ..MessagesOptions::default()
         },
+        model,
     )?;
     tool_call.tools = vec![read_file()?].into();
     dump(&provider.generate(tool_call).await?);
@@ -92,10 +99,13 @@ pub(crate) async fn run(provider: &Provider) -> ExampleResult {
 }
 
 /// One call, with the options a section wants and nothing else set.
-fn request(text: &str, options: MessagesOptions) -> ExampleResult<ModelRequest> {
+fn request(text: &str, options: MessagesOptions, model: &str) -> ExampleResult<ModelRequest> {
     let mut request = ModelRequest {
-        model: Some(ModelRef::new(MODEL)?),
+        model: Some(ModelRef::new(model)?),
         messages: vec![Message::user(text)].into(),
+        // Named rather than left to the driver's default, so this receipt shows a chosen ceiling
+        // instead of the warning a defaulted one produces.
+        max_output_tokens: Some(2048),
         ..ModelRequest::default()
     };
     request.options.insert(options);
