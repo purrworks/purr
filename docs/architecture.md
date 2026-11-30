@@ -87,11 +87,14 @@ skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources �
 An implementation sits in the capability it serves, behind a feature:
 
 ```text
-inference/driver/    openai            a generator over an HTTP client
-sandbox/host/        seatbelt          a host that can keep a file boundary
-                     landlock          the same, by a different mechanism
 skill/index/         directory         a catalogue built by walking a directory
 ```
+
+`skill-directory` is the one implementation that ships today. `inference/driver/` and
+`sandbox/host/` are named because that is where a driver and a host go when one is
+written, not because one is here: a tree that listed `openai` or `seatbelt` would send a
+reader to enable a feature that does not exist, which is the failure a document about a
+tree nobody has always causes.
 
 Dependencies point one way:
 

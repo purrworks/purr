@@ -21,6 +21,9 @@ graph. An implementation lives inside the capability it serves —
 `inference/driver/`, `sandbox/host/`, `skill/index/` — so a driver binds a vendor and a
 sandbox host binds a platform, and neither leaks into the other.
 
+One ships today: `skill-directory`, a catalogue read from a directory of `SKILL.md`
+files. The other two directories are where a driver and a host go once they are written.
+
 ## The modules
 
 | Module      | What it holds                                                                                              |
@@ -45,8 +48,9 @@ without it.
 
 ## Not included
 
-No loop, no store, no session service. A driver for a model provider is a feature you
-enable, and its code lives in `inference/driver/` beside the trait it implements.
+No loop, no store, no session service. No driver for a model provider and no tool:
+a driver is a feature you enable once one exists, and its code belongs in
+`inference/driver/` beside the trait it implements.
 
 ## Where a type goes
 
@@ -69,11 +73,13 @@ questions differently.
 ## Read more
 
 The full layout and the reasons behind it are in
-[docs/architecture.md](docs/architecture.md).
+[docs/architecture.md](https://github.com/purrworks/purr-kit/blob/main/docs/architecture.md),
+and the changes between releases are in
+[CHANGELOG.md](https://github.com/purrworks/purr-kit/blob/main/CHANGELOG.md).
 
 ## Status
 
-Early development. Module names and shapes may still move; moving a type between
-modules is a re-export.
+`0.1.0-rc.1`, the first release candidate. Module names and shapes may still move
+before `0.1.0`; moving a type between modules is a re-export.
 
 Built by [purrworks](https://github.com/purrworks).

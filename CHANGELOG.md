@@ -1,0 +1,48 @@
+# Changelog
+
+One section per release, newest first. What moved and why, not every commit: a change a
+caller has to act on is named with the shape it changed.
+
+## 0.1.0-rc.1
+
+The first release candidate. Everything below is new; there is no earlier version to
+differ from.
+
+The crate is published as `purr-kit`, not `purr`: the shorter name belongs to a SMILES
+parser on crates.io that has held it since 2020 and cannot be released. The module names
+inside the crate are the ones the design documents use.
+
+### Modules
+
+- `error`: one `Error { kind, field, message, retry_after_millis }`, with `ErrorKind`
+  closed so a caller can match on it.
+- `message`: `Message`, `Content`, `Part`, `ToolCall`, `ToolResult`, `ToolName`,
+  `ToolDefinition`, and the arguments a model sent, kept as the bytes it sent.
+- `inference`: model identity and capabilities, `ModelRequest` and `GenerateResponse`,
+  a `Stream` of events, embeddings, decisions, and the accounting a call returns —
+  `Usage`, `Details`, `Money`, `Outcome`, `Receipt`. `Provider` is the door an
+  application calls; `Generator`, `Embedder` and `Decider` are the doors a driver
+  implements.
+- `sandbox`: four independent boundary dimensions — files, network, environment,
+  resources — and what a backend reports it can enforce. A boundary the mechanism cannot
+  keep is `Err` where the instance is built, never a weaker boundary that runs.
+- `tool`: `Tool`, `Registry`, `Binding`, and a capability as a trait with a name.
+  A tool receives the capabilities it declared and nothing else.
+- `skill`: `Skill`, `SkillName`, `Query`, `SkillIndex`, `Sources`, and a warning when a
+  skill's name disagrees with its directory.
+
+### Features
+
+- `skill-directory`: `skill::index::Directory`, a catalogue read from a directory of
+  `SKILL.md` files and ranked with BM25 over the name and the description, and `Live`, the
+  same catalogue rebuilt outside the lock and swapped in whole.
+
+  This is the only implementation that ships. `default = []`, and the core's dependency set
+  is `serde`, `serde_json` and `async-trait`; `tests/core_dependencies.rs` holds both
+  claims.
+
+### Not here
+
+No loop, no store, no session, no provider client, and no tool. A driver for a model
+provider belongs in `inference/driver/` behind a feature, a sandbox host in
+`sandbox/host/`, and neither exists yet. An application writes the ones it needs.

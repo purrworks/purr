@@ -7,8 +7,8 @@ Nothing in this directory will call a loop inside `purr-kit`, because there is n
 in `purr-kit`. The example owns the conversation, builds each `ModelRequest`, calls a
 provider, and dispatches whatever tool calls come back.
 
-Until the crate exists this is a specification. The milestones that fill it in are
-in `docs/plans/01-foundation.md`, which is not published.
+This is still a specification, not code: `0.1.0-rc.1` ships the seams it needs — `Provider`, `Registry`,
+`Capability`, `Sandbox` — and the example itself is not written yet.
 
 ## What it has to show
 
