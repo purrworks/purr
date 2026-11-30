@@ -79,7 +79,7 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
              Backend · Sandbox
 tool         Tool · ToolMeta · Registry · Binding
              Capability · CapSet · CapView · Allow
-skill        Skill · SkillName · SkillMeta · SkillIndex
+skill        Skill · SkillName · SkillMeta · SkillSource · Sources
 ```
 
 An implementation sits in the capability it serves, behind a feature:
@@ -161,11 +161,40 @@ defines it. `purr` carries the catalogue entry — `name`, `description`, `direc
 `license`, `compatibility` and `metadata` — and computes the two paths a caller needs:
 `entry()`, and `resource(relative)` for anything bundled beside the body.
 
-It does not parse `SKILL.md` and does not read it. Parsing frontmatter would make this crate depend on
-YAML to re-read a file the scanner already read; reading bytes is the caller's job. A skill names the
-two paths a body and its resources live at, and whatever reads them — a file capability the
-application provides, a sandbox's file boundary, an object store — reads them under its own rules.
-This crate contributes the paths and the entry that resolves a resource, not the access.
+The core does not read `SKILL.md` and does not parse it: parsing frontmatter would make the three
+dependencies above include a YAML parser, for a file the caller already has. A skill names the two
+paths a body and its resources live at, and whatever reads them — a file capability the application
+provides, a sandbox's file boundary, an object store — reads them under its own rules. This crate
+contributes the paths and the entry that resolves a resource, not the access.
+
+A catalogue is a thing you ask questions of: `SkillIndex::search` takes a `Query` — the text, and how many
+to return at most, and how many to skip — and `list` is the same question with neither. The page size is
+part of the question rather than a truncation after it, because a store that ranks by similarity cannot
+stop early if it learns how many are wanted only after scoring everything.
+
+What the text _is_ stays the storage's business: one store matches a substring, another splits on spaces
+and ranks by BM25, a third embeds it and compares vectors. That is why several keywords need no parameter
+here — a query is text, and what to do with it is the thing the trait is a seam to. The query goes **into** the storage — a directory walks its files, a database
+runs its own `LIKE`, an embedding store compares vectors — because an interface that returned a slice to
+be filtered would force every store to hand over everything first, which is what a large catalogue cannot
+afford. Which of those rules applies is the storage's decision; the crate does not define one, because a
+definition would let two stores answer the same question differently while both claiming to implement the
+trait.
+
+Two things follow. A prompt renders the name and description of every skill on every turn, so a caller
+asks once and holds the answer: the per-turn path is a slice it already has, not a query. And a query
+that cannot be answered is `Err`, not an empty list — a mount that is missing and a catalogue that is
+empty are different answers, and an index that swallowed the first would present it as the second.
+
+A deployment keeps instructions in more than one place — one directory shipped with the application,
+one beside the project, one the user maintains — so `Sources` reads several in the order given and the
+first to offer a name keeps it. Order is the policy: overriding one shipped skill is a matter of
+listing a directory first, not of deleting a file, and the entry that won still carries its own
+directory, so which copy is active is answerable from the catalogue itself.
+
+An implementation of that seam parses the frontmatter, because it is the only thing that can fill in a
+`name` and a `description` from a file. That parsing lives in `skill/index/`, behind a feature, where
+the crate may name a YAML parser — the same rule as a driver naming an HTTP client.
 
 ## Dependencies
 

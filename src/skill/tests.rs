@@ -4,6 +4,7 @@
 )]
 
 use super::*;
+use crate::error::Result;
 
 fn skill(name: &str, directory: &str) -> Skill {
     Skill::new(
@@ -86,10 +87,31 @@ fn a_resource_stays_inside_the_directory() {
     }
 }
 
-struct Catalogue;
+/// A catalogue that cannot fail, which is what every in-memory one is.
+struct Fixture;
 
-impl SkillIndex for Catalogue {
-    fn list(&self) -> Vec<Skill> {
+impl SkillIndex for Fixture {
+    fn search(&self, query: Query<'_>) -> Result<Vec<Skill>> {
+        // Written out on purpose: the crate does not define what "matching" means, so a test that
+        // claims to exercise the interface writes the rule it means.
+        let text = query.text.to_lowercase();
+        let mut hits: Vec<Skill> = self
+            .entries()
+            .into_iter()
+            .filter(|skill| {
+                skill.name.as_str().contains(&text)
+                    || skill.description.to_lowercase().contains(&text)
+            })
+            .collect();
+        if let Some(limit) = query.limit {
+            hits.truncate(limit);
+        }
+        Ok(hits)
+    }
+}
+
+impl Fixture {
+    fn entries(&self) -> Vec<Skill> {
         vec![
             skill("review", "/srv/skills/review"),
             Skill::new(
@@ -104,12 +126,51 @@ impl SkillIndex for Catalogue {
 }
 
 #[test]
-fn a_catalogue_is_a_list_and_a_search_with_no_body() {
-    let index = Catalogue;
-    assert_eq!(index.list().len(), 2);
-    assert_eq!(index.search("RELEASE").len(), 1);
-    assert_eq!(index.search("house rules")[0].name.as_str(), "review");
-    assert!(index.search("nothing matches this").is_empty());
+fn a_catalogue_answers_a_query_and_lists_everything() {
+    let catalogue = Fixture.list().unwrap();
+    assert_eq!(catalogue.len(), 2);
+    assert_eq!(Fixture.search(Query::new("release")).unwrap().len(), 1);
+    assert_eq!(
+        Fixture.search(Query::new("house rules")).unwrap()[0]
+            .name
+            .as_str(),
+        "review"
+    );
+    assert!(
+        Fixture
+            .search(Query::new("nothing matches this"))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(find(&catalogue, &SkillName::new("release").unwrap()).is_some());
+}
+
+#[test]
+fn an_index_that_cannot_read_says_so_instead_of_returning_nothing() {
+    // The reason `load` is fallible. A source that swallowed the error would hand back an empty
+    // catalogue, and an agent with no skills looks exactly like an agent whose skills failed to mount
+    // — while one of those is fine and the other is broken.
+    struct Unmounted;
+
+    impl SkillIndex for Unmounted {
+        fn search(&self, _query: Query<'_>) -> Result<Vec<Skill>> {
+            Err(crate::error::Error::invalid("the skills root is not mounted").at("root"))
+        }
+    }
+
+    let error = Unmounted.list().unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("root"));
+
+    // And the empty catalogue stays representable, because it is a different fact.
+    struct Empty;
+
+    impl SkillIndex for Empty {
+        fn search(&self, _query: Query<'_>) -> Result<Vec<Skill>> {
+            Ok(Vec::new())
+        }
+    }
+
+    assert!(Empty.list().unwrap().is_empty());
 }
 
 #[test]

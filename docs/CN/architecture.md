@@ -71,7 +71,7 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
              Backend · Sandbox
 tool         Tool · ToolMeta · Registry · Binding
              Capability · CapSet · CapView · Allow
-skill        Skill · SkillName · SkillMeta · SkillIndex
+skill        Skill · SkillName · SkillMeta · SkillSource · Sources
 ```
 
 依赖只有一个方向：
@@ -133,10 +133,29 @@ error ← message ← inference ← tool
 目录条目——`name`、`description`、`directory`，以及可选的 `license`、`compatibility`、
 `metadata`——并算出调用方需要的两个路径：`entry()`，以及取同目录资源的 `resource(relative)`。
 
-它不解析、也不读取 `SKILL.md`。解析 frontmatter 会让这个 crate 依赖 YAML 去重读扫描方已经读过的
-文件；读字节是调用方的事。一个技能只给出正文与资源所在的两个路径，至于由谁去读——应用自己提供的
-文件能力、沙箱的文件边界、还是对象存储——由那一方按自己的规则决定。这个 crate 贡献的是路径和
-解析资源的入口，不是访问本身。
+核心不读取、也不解析 `SKILL.md`：解析 frontmatter 会让上面那三个依赖里多出一个 YAML 解析器，而
+文件调用方本来就有。一个技能只给出正文与资源所在的两个路径，至于由谁去读——应用自己提供的文件能
+力、沙箱的文件边界、还是对象存储——由那一方按自己的规则决定。这个 crate 贡献的是路径和解析资源的
+入口，不是访问本身。
+
+目录册是一个你可以提问的东西：`SkillIndex::search` 接受一个 `Query`——要匹配的文本，以及最多返回几条——
+还要跳过几条、最多返回几条——而 `list` 是同一个问题，三者都没有。分页是问题的一部分，而不是拿到结果后
+再截断：一个按相似度排序的存储，如果只有在算完所有分数之后才知道要几条，就没法提前停下。
+
+文本**是什么**仍然是存储的事：一个存储按子串匹配，另一个按空格切分再用 BM25 排序，第三个把文本变成向量
+比相似度。所以"多个关键词"在这里不需要参数——查询就是一段文本，怎么处理它是这个 seam 指向的东西。
+查询是**进到存储里**的——目录索引走它的文件，数据库跑自己的 `LIKE`，向量库比相似度——因为一个
+"把切片交出来再过滤"的接口，会逼每个存储先交出全部内容，而那正是大目录册负担不起的事。至于用哪
+条规则，是存储的决定；crate 不定义规则，否则两个存储可以各自回答同一个问题、却都声称实现了这个
+trait。
+
+由此有两件事。提示词每一轮都要渲染每个技能的名字和描述，所以调用方问一次、把答案留在手里：回合
+路径用的是它已经持有的切片，而不是一次查询。以及，答不出来的查询是 `Err` 而不是空列表——挂载点
+没挂上和一个空目录册是两个不同的答案，把它吞掉就等于把它伪装成另一个。
+
+这个 seam 的实现会解析 frontmatter，因为只有它能从文件里填出 `name` 和 `description`。那份解析住在
+`skill/index/` 里，藏在 feature 后面——crate 在那里可以指名 YAML 解析器，规则和驱动可以指名 HTTP
+客户端是同一条。
 
 ## 依赖
 
