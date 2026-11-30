@@ -41,6 +41,38 @@ fn add_meter_sums_meters_and_drops_the_price() {
 }
 
 #[test]
+fn add_meter_sums_the_cache_split_and_drops_the_breakdowns() {
+    // The line between `Usage` and `Details` is what `add_meter` does to each: the cache split is
+    // summed, the breakdowns are discarded. Both halves are asserted, because a change to either
+    // would leave the other looking correct.
+    let one = Usage {
+        input: InputTokenUsage {
+            cache_read_tokens: Some(40),
+            cache_write_tokens: Some(2),
+            uncached_tokens: None,
+        },
+        details: Details {
+            input_kinds: [(PartKind::Image, 11)].into_iter().collect(),
+            cache_writes: [(CacheTtl::FiveMinutes, 2)].into_iter().collect(),
+            ..Details::default()
+        },
+        ..billed(100, 0, 0)
+    };
+    let total = one.add_meter(&one);
+
+    assert_eq!(total.input.cache_read_tokens, Some(80), "a meter is summed");
+    assert_eq!(
+        total.input.uncached_tokens, None,
+        "an unreported value stays unreported"
+    );
+    assert_eq!(
+        total.details,
+        Details::default(),
+        "a breakdown is not a meter, and add_meter must not resurrect one"
+    );
+}
+
+#[test]
 fn fold_keeps_an_unreported_price_unreported() {
     let total = Usage::default().fold(&billed(20, 5, 3));
     assert!(
@@ -155,6 +187,40 @@ fn a_breakdown_may_not_exceed_its_total() {
         ..Usage::default()
     };
     assert!(usage.validate().is_err());
+}
+
+#[test]
+fn an_output_breakdown_may_not_exceed_its_total() {
+    // The input side is covered above and the output side was not, so a regression there would have
+    // had a passing neighbour. Reasoning is the natural key to test with: it is the one bucket a
+    // provider reports on the output side without it being a media part.
+    let usage = Usage {
+        output_tokens: 10,
+        details: Details {
+            output_kinds: [(PartKind::Reasoning, 11)].into_iter().collect(),
+            ..Details::default()
+        },
+        ..Usage::default()
+    };
+    let error = usage.validate().unwrap_err();
+    assert_eq!(error.kind, crate::error::ErrorKind::Invalid);
+}
+
+#[test]
+fn one_output_breakdown_does_not_bound_its_neighbours() {
+    // Buckets may overlap — reasoning sat inside text — so the check is per key, not a sum. This test
+    // is the control for the one above: without it, summing the buckets would look like a fix.
+    let usage = Usage {
+        output_tokens: 10,
+        details: Details {
+            output_kinds: [(PartKind::Text, 10), (PartKind::Reasoning, 10)]
+                .into_iter()
+                .collect(),
+            ..Details::default()
+        },
+        ..Usage::default()
+    };
+    usage.validate().unwrap();
 }
 
 #[test]

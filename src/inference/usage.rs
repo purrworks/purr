@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 
 /// What one call used.
 ///
-/// Totals are **inclusive**: the cache buckets are disjoint subsets of
-/// `input_tokens`, and a per-kind breakdown is a subset of its total. So
-/// under-reporting means the rest is unattributed, while over-reporting is a
-/// contradiction — which is what [`Usage::validate`] rejects.
+/// Totals are **inclusive**: the cache buckets are disjoint subsets of `input_tokens`, and each
+/// per-kind bucket is a subset of its side's total. Per-kind buckets may overlap with each other —
+/// reasoning can sit inside text — so [`Usage::validate`] bounds every key on its own rather than
+/// their sum. Under-reporting means the rest is unattributed; over-reporting is a contradiction,
+/// which is what `validate` rejects.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Usage {
     /// Prompt tokens. Always normalized by the driver, so it is not optional.
@@ -64,11 +65,16 @@ pub enum WorkKind {
 /// is `input_tokens + cache_read + cache_write`.
 ///
 /// Its sibling [`OutputTokenUsage`] describes the other side but lives in [`Details`]
-/// instead of here, and the two placements are one rule: [`Usage::add_meter`] sums the
-/// fields of [`Usage`] and drops everything in [`Details`]. These three buckets add up
-/// across calls; reasoning tokens do not, because whether they are already inside
-/// `output_tokens` is a per-provider fact. The split is therefore by **summability**, not
-/// by side, and a field that moves between the two has changed what it promises.
+/// instead of here. Between *these two types* the placement is **summability**: [`Usage::add_meter`]
+/// sums the fields of [`Usage`] and drops everything in [`Details`]. These three buckets add up across
+/// calls; reasoning tokens do not, because whether they are already inside `output_tokens` is a
+/// per-provider fact.
+///
+/// Summability is necessary but not sufficient for a place in [`Usage`]. `Details::cache_writes` is
+/// additive and still lives in `Details`, because a per-TTL breakdown is a breakdown — the answer to
+/// "which cache tier did this call pay for" — and a total without its tiers is what a budget
+/// accumulator needs, not what an invoice does. The rule is that a field in [`Usage`] is summed
+/// *without a decision*; a field whose summing would require one lives in `Details`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct InputTokenUsage {
     /// Read from the provider's cache.

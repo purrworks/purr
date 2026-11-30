@@ -15,17 +15,17 @@ pub enum CacheTtl {
     OneHour,
 }
 
-/// The non-summable half of one call's account.
+/// The half of one call's account that is not summed by a budget accumulator.
 ///
-/// It has no `add`: a caller that wants to accumulate a breakdown does so
-/// explicitly, because a breakdown and a price have no provider-independent sum
-/// semantics.
+/// It has no `add`: a caller that wants to accumulate a breakdown does so explicitly, because a
+/// breakdown and a price have no provider-independent sum semantics. "Breakdown" is the operative
+/// word — `cache_writes` is additive and still lives here, because summing it per TTL is a decision
+/// about which question is being answered, not a default.
 ///
 /// That is why [`OutputTokenUsage`] is a field here while its counterpart
-/// [`InputTokenUsage`] sits on [`Usage`]. The boundary is [`Usage::add_meter`]: a field in
-/// `Usage` is accumulated, a field here is discarded, and the difference has to mean
-/// something rather than be convenient. Everything below survives a `fold` only if the
-/// caller writes the fold itself.
+/// [`InputTokenUsage`] sits on [`Usage`], and why a field that moves between the two has changed
+/// what it promises. Everything below is discarded by [`Usage::add_meter`], so it survives a
+/// [`Usage::fold`] only if the caller writes the fold itself.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Details {
     /// Input tokens per content kind.
@@ -36,6 +36,11 @@ pub struct Details {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub input_kinds: BTreeMap<PartKind, u64>,
     /// Output tokens per content kind.
+    ///
+    /// Buckets may **overlap**: a reasoning bucket can sit inside the text bucket, because
+    /// [`ReasoningAccounting::IncludedInOutput`] is the common default. So [`Usage::validate`] bounds
+    /// each key against the total and not their sum — a breakdown that summed to the total would
+    /// reject a legitimate report from a provider that counts both.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub output_kinds: BTreeMap<PartKind, u64>,
     /// Cache writes per TTL.

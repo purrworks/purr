@@ -17,7 +17,7 @@ in `docs/plans/01-foundation.md`, which is not published.
 2. **Tools are the application's.** One tool reads a file through its own file capability, one
    calls a model through the `models` capability. Neither is registered anywhere
    inside `purr`.
-3. **The loop is four steps.** Build a `ModelRequest`, call `Generator::generate`,
+3. **The loop is four steps.** Build a `ModelRequest`, call `Provider::generate`,
    turn each `ToolCall` into a `ToolResult`, append both and repeat. Written once,
    in this example.
 4. **Confinement is explicit.** The command tool runs through `Sandbox` and fails

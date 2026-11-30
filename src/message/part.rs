@@ -159,6 +159,11 @@ pub enum PartKind {
 
 impl PartKind {
     /// Every kind, in declaration order.
+    ///
+    /// The derived [`Ord`] is declaration order too, which is what a `BTreeMap` keyed by this type
+    /// serializes in. That order is an implementation detail, not a wire contract: reordering the
+    /// variants changes the bytes of a serialized map without changing what it says. A caller that
+    /// hashes or signs serialized output should sort the keys itself.
     #[must_use]
     pub fn all() -> &'static [Self] {
         &[

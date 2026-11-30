@@ -56,8 +56,12 @@ pub enum Output {
     Audio,
     /// Generated video. Unary at the call even when the provider runs it as a long task.
     Video,
-    /// Answers with tool calls. It rides on generation rather than replacing it: a request that
-    /// offers tools needs this channel *and* the shape it asked for.
+    /// Answers with tool calls.
+    ///
+    /// A **declaration only**: a model that can call tools lists this in [`Capabilities::outputs`].
+    /// A request never names it, because a tool call rides on the shape that was asked for — offering
+    /// tools is `ModelRequest::tools`, and what comes back is that shape plus zero or more
+    /// [`crate::message::PartKind::ToolCall`] parts.
     ToolCall,
     /// Turns documents into vectors.
     Embed,
@@ -73,7 +77,30 @@ impl Output {
     /// an error where the request enters rather than a driver's guess.
     #[must_use]
     pub fn is_generation(self) -> bool {
-        matches!(self, Self::Text | Self::Image | Self::Audio | Self::Video)
+        // A `match` rather than `matches!` so that a new variant cannot inherit "not a shape"
+        // silently: adding one fails to compile here until someone classifies it.
+        match self {
+            Self::Text | Self::Image | Self::Audio | Self::Video => true,
+            Self::ToolCall | Self::Embed | Self::Decide => false,
+        }
+    }
+
+    /// Every output, in declaration order.
+    ///
+    /// Exists so a test can iterate the vocabulary instead of repeating it. A hand-written list in a
+    /// test silently stops covering the variant someone adds next year; `every_output_is_classified`
+    /// also asserts the length, so a forgotten entry fails rather than shrinking the loop.
+    #[must_use]
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Text,
+            Self::Image,
+            Self::Audio,
+            Self::Video,
+            Self::ToolCall,
+            Self::Embed,
+            Self::Decide,
+        ]
     }
 
     /// The part kind this output produces, when it produces parts.
@@ -191,8 +218,8 @@ pub struct Lifecycle {
 
 /// Everything a deployment declares about one model.
 ///
-/// There is no operation list: a model whose `inputs` include audio and whose
-/// modes are text *is* a transcription service, and no label says so twice.
+/// There is no separate operation list: a model whose `inputs` include audio and whose `outputs` are
+/// text *is* a transcription service, and no label says so twice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelDescriptor {
     /// The name within its vendor.
@@ -222,6 +249,24 @@ mod tests {
         assert!(capabilities.can(Output::Text));
         assert!(!capabilities.can(Output::Image));
         assert!(!capabilities.can(Output::ToolCall));
+    }
+
+    #[test]
+    fn every_output_is_classified() {
+        // Two vocabularies live on `Output`: shapes a request may ask for, and operations that only a
+        // capability declaration names. The partition is `is_generation`, and this test is what makes
+        // a new variant decide. `part_kind` must agree — a shape produces a part, an operation does
+        // not — so the two answers cannot drift.
+        let all = Output::all();
+        assert_eq!(all.len(), 7, "a variant was added without listing it");
+
+        for output in all {
+            assert_eq!(
+                output.is_generation(),
+                output.part_kind().is_some(),
+                "{output:?} is classified differently by is_generation and part_kind"
+            );
+        }
     }
 
     #[test]
