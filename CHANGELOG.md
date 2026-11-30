@@ -53,9 +53,17 @@ enum variant; every new field is `#[serde(default)]`, so stored JSON still decod
   stream that goes quiet for the idle window is `Timeout`; one that ends without a terminal event is
   `Truncated`; one that produced an error reports that error rather than the truncation behind it.
 
-Images, edits, speech, transcription, embeddings and decisions are not in this release: each route
-arrives with its own option type, and one that is absent is absent from the public surface rather than
-a stub answering `Unsupported`.
+- Two image routes: `ImagesOptions` for `POST /images/generations` and `ImageEditOptions` for
+  `POST /images/edits`, selected by the options a call carries. An edit takes its source images from
+  the message and its mask from the options, because a matte is a knob of the call while
+  `Part::Image` already means "an image to edit". Image answers are the one place a provider fills in
+  this crate's per-content-kind breakdown, and `WorkKind::ImagesGenerated` counts what came back.
+  A URL result is marked `expiring_url` rather than downloaded — fetching it here would be a second
+  network door — and a revised prompt is reported, because what was drawn is then not what was asked.
+
+Speech, transcription, embeddings and decisions are not in this release: each route arrives with its
+own option type, and one that is absent is absent from the public surface rather than a stub answering
+`Unsupported`.
 
 ## 0.1.0-rc.1
 

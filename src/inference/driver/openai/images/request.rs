@@ -1,0 +1,270 @@
+//! A prompt, and the two bodies that carry it.
+
+use serde_json::{Map, Value, json};
+
+use super::options::{
+    ImageBackground, ImageEditOptions, ImageModeration, ImageQuality, ImagesOptions, InputFidelity,
+};
+use crate::error::{Error, Result};
+use crate::inference::driver::openai::config::Config;
+use crate::inference::{ModelRef, ModelRequest};
+use crate::message::{MediaSource, Message, Part, Role};
+
+/// A request body, ready to send, and what the caller should be told about it.
+pub(crate) struct PreparedImages {
+    /// The JSON body, for `generations`.
+    pub body: Option<Value>,
+    /// The multipart body, for `edits`.
+    pub form: Option<reqwest::multipart::Form>,
+    /// The model reference the call resolved to.
+    pub model: ModelRef,
+}
+
+/// The one sentence an image endpoint takes, out of the caller's messages.
+///
+/// Exactly one user message, and only prose in it: this wire has no field for a conversation, so the
+/// alternative to refusing is inventing a flattening rule that the caller cannot see.
+fn prompt_of(messages: &[Message]) -> Result<String> {
+    let [message] = messages else {
+        return Err(Error::invalid(
+            "an image call synthesizes one string, and this one carries several messages",
+        )
+        .at("messages"));
+    };
+    if message.role != Role::User {
+        return Err(Error::invalid("an image call takes one user message").at("messages[0]"));
+    }
+    let mut prompt = String::new();
+    for (index, part) in message.content.0.iter().enumerate() {
+        match part {
+            Part::Text { text } => prompt.push_str(text),
+            other => {
+                return Err(Error::unsupported(format!(
+                    "image generation takes a prompt, not a {:?} part",
+                    other.kind()
+                ))
+                .at(format!("messages[0].content[{index}]")));
+            }
+        }
+    }
+    if prompt.is_empty() {
+        return Err(Error::invalid("an image call needs a prompt").at("messages[0]"));
+    }
+    Ok(prompt)
+}
+
+/// The images an edit takes, and the sentence beside them.
+fn edit_inputs(messages: &[Message]) -> Result<(Vec<MediaSource>, String)> {
+    let [message] = messages else {
+        return Err(Error::invalid(
+            "an edit takes one user message carrying its images and a prompt",
+        )
+        .at("messages"));
+    };
+    if message.role != Role::User {
+        return Err(Error::invalid("an edit takes one user message").at("messages[0]"));
+    }
+    let mut images = Vec::new();
+    let mut prompt: Option<String> = None;
+    for (index, part) in message.content.0.iter().enumerate() {
+        match part {
+            Part::Image { source } => images.push(source.clone()),
+            Part::Text { text } => match prompt.as_mut() {
+                Some(existing) => existing.push_str(text),
+                None => prompt = Some(text.clone()),
+            },
+            other => {
+                return Err(Error::unsupported(format!(
+                    "an edit takes images and one prompt, not a {:?} part",
+                    other.kind()
+                ))
+                .at(format!("messages[0].content[{index}]")));
+            }
+        }
+    }
+    let prompt = prompt.unwrap_or_default();
+    if images.is_empty() {
+        return Err(Error::invalid("an edit needs at least one image").at("messages[0]"));
+    }
+    if prompt.is_empty() {
+        return Err(Error::invalid("an edit needs a prompt").at("messages[0]"));
+    }
+    Ok((images, prompt))
+}
+
+/// Build the body for a generation.
+pub(crate) fn generations(
+    request: &ModelRequest,
+    config: &Config,
+    options: &ImagesOptions,
+) -> Result<PreparedImages> {
+    let model = crate::inference::driver::openai::model_of(request, config)?;
+    let prompt = prompt_of(&request.messages)?;
+    let mut body = Map::new();
+    body.insert("model".to_owned(), json!(model.name()));
+    body.insert("prompt".to_owned(), json!(prompt));
+    if let Some(count) = options.n {
+        body.insert("n".to_owned(), json!(count));
+    }
+    if let Some(size) = &options.size {
+        body.insert("size".to_owned(), json!(size));
+    }
+    if let Some(quality) = options.quality {
+        body.insert("quality".to_owned(), json!(quality_word(quality)));
+    }
+    if let Some(background) = options.background {
+        body.insert("background".to_owned(), json!(background_word(background)));
+    }
+    if let Some(format) = options.output_format {
+        body.insert("output_format".to_owned(), json!(format.wire()));
+    }
+    if let Some(compression) = options.output_compression {
+        body.insert("output_compression".to_owned(), json!(compression));
+    }
+    if let Some(moderation) = options.moderation {
+        body.insert(
+            "moderation".to_owned(),
+            json!(match moderation {
+                ImageModeration::Low => "low",
+                ImageModeration::Auto => "auto",
+            }),
+        );
+    }
+    if let Some(partial) = options.partial_images {
+        body.insert("partial_images".to_owned(), json!(partial));
+    }
+    if let Some(identifier) = &options.safety_identifier {
+        body.insert("safety_identifier".to_owned(), json!(identifier));
+    }
+    Ok(PreparedImages {
+        body: Some(Value::Object(body)),
+        form: None,
+        model,
+    })
+}
+
+/// Build the multipart body for an edit.
+pub(crate) fn edits(
+    request: &ModelRequest,
+    config: &Config,
+    options: &ImageEditOptions,
+) -> Result<PreparedImages> {
+    let model = crate::inference::driver::openai::model_of(request, config)?;
+    let (images, prompt) = edit_inputs(&request.messages)?;
+    let mut form = reqwest::multipart::Form::new()
+        .text("model", model.name().to_owned())
+        .text("prompt", prompt);
+    for (index, source) in images.iter().enumerate() {
+        let (bytes, media_type) = inline(source, index)?;
+        form = form.part(
+            "image[]",
+            reqwest::multipart::Part::bytes(bytes)
+                .file_name(file_name(index, media_type))
+                .mime_str(media_type)
+                .map_err(|_| {
+                    Error::invalid(format!("{media_type:?} is not a media type")).at("messages[0]")
+                })?,
+        );
+    }
+    if let Some(mask) = &options.mask {
+        let (bytes, media_type) = inline(mask, images.len())?;
+        form = form.part(
+            "mask",
+            reqwest::multipart::Part::bytes(bytes)
+                .file_name(format!("mask.{}", extension(media_type)))
+                .mime_str(media_type)
+                .map_err(|_| {
+                    Error::invalid(format!("{media_type:?} is not a media type")).at("options.mask")
+                })?,
+        );
+    }
+    if let Some(count) = options.n {
+        form = form.text("n", count.to_string());
+    }
+    if let Some(size) = &options.size {
+        form = form.text("size", size.clone());
+    }
+    if let Some(quality) = options.quality {
+        form = form.text("quality", quality_word(quality).to_owned());
+    }
+    if let Some(background) = options.background {
+        form = form.text("background", background_word(background).to_owned());
+    }
+    if let Some(format) = options.output_format {
+        form = form.text("output_format", format.wire().to_owned());
+    }
+    if let Some(compression) = options.output_compression {
+        form = form.text("output_compression", compression.to_string());
+    }
+    if let Some(partial) = options.partial_images {
+        form = form.text("partial_images", partial.to_string());
+    }
+    if let Some(fidelity) = options.input_fidelity {
+        form = form.text(
+            "input_fidelity",
+            match fidelity {
+                InputFidelity::High => "high",
+                InputFidelity::Low => "low",
+            }
+            .to_owned(),
+        );
+    }
+    if let Some(identifier) = &options.safety_identifier {
+        form = form.text("safety_identifier", identifier.clone());
+    }
+    Ok(PreparedImages {
+        body: None,
+        form: Some(form),
+        model,
+    })
+}
+
+/// The bytes of one inline source, or a refusal naming what an upload cannot be.
+fn inline(source: &MediaSource, index: usize) -> Result<(Vec<u8>, &str)> {
+    match source {
+        MediaSource::Inline { media_type, bytes } => Ok((bytes.clone(), media_type.as_str())),
+        MediaSource::Url { .. } => Err(Error::unsupported(
+            "an upload takes bytes; fetching a URL would be a second network door this crate does not open",
+        )
+        .at(format!("messages[0].content[{index}]"))),
+    }
+}
+
+/// A file name the wire will accept, derived from the media type.
+fn file_name(index: usize, media_type: &str) -> String {
+    format!("image{index}.{}", extension(media_type))
+}
+
+/// The extension a media type implies, for the file name a multipart part must carry.
+fn extension(media_type: &str) -> &'static str {
+    match media_type {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/svg+xml" => "svg",
+        _ => "png",
+    }
+}
+
+/// How much effort, in wire words.
+const fn quality_word(quality: ImageQuality) -> &'static str {
+    match quality {
+        ImageQuality::Auto => "auto",
+        ImageQuality::Standard => "standard",
+        ImageQuality::Low => "low",
+        ImageQuality::Medium => "medium",
+        ImageQuality::High => "high",
+        ImageQuality::Xhigh => "xhigh",
+        ImageQuality::Max => "max",
+        ImageQuality::Hd => "hd",
+    }
+}
+
+/// What sits behind the subject, in wire words.
+const fn background_word(background: ImageBackground) -> &'static str {
+    match background {
+        ImageBackground::Transparent => "transparent",
+        ImageBackground::Opaque => "opaque",
+        ImageBackground::Auto => "auto",
+    }
+}

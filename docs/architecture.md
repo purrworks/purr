@@ -92,7 +92,7 @@ routes it actually answers:
 
 ```text
 skill/index/         directory         a catalogue built by walking a directory
-inference/driver/    openai            a text turn over the OpenAI responses surface
+inference/driver/    openai            a text turn (whole or streamed) and an image
 ```
 
 Two ship today. `openai` is one endpoint of one vendor so far — `POST /responses` — and its own
@@ -145,8 +145,9 @@ An application that needs them builds them.
 implements one lives in `inference/driver/` behind a feature. What is absent is a
 client that arrives whether or not a caller asked for it, because then every build
 would carry a vendor's interface and every audit would include it. One driver exists —
-`openai` — and it answers a text turn: `POST /responses`, whole or streamed. Its other
-routes arrive as their own option types, in the same directory, one at a time.
+`openai`: a text turn over `POST /responses`, whole or streamed, and an image over
+`POST /images/generations` and `/images/edits`. Its other routes arrive as their own option
+types, in the same directory, one at a time.
 
 ## One vocabulary, and the check that replaces a type
 

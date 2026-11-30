@@ -34,7 +34,7 @@ pub(crate) struct Prepared {
 /// `streaming` sets `stream: true`; the absent spelling is the wire's default and is what a whole
 /// answer sends, so a caller who is not streaming does not ask for a stream it will not read.
 pub(crate) fn build(request: &ModelRequest, config: &Config, streaming: bool) -> Result<Prepared> {
-    let model = model_of(request, config)?;
+    let model = crate::inference::driver::openai::model_of(request, config)?;
     let options = request.options.get::<ResponsesOptions>();
     let (items, warnings) = input::items(&request.messages)?;
 
@@ -114,30 +114,6 @@ pub(crate) fn build(request: &ModelRequest, config: &Config, streaming: bool) ->
         model,
         warnings,
     })
-}
-
-/// Which model answers, refusing a name this driver cannot route.
-fn model_of(request: &ModelRequest, config: &Config) -> Result<ModelRef> {
-    let model = match &request.model {
-        Some(model) => model.clone(),
-        None => {
-            let id = config.default_model.as_ref().ok_or_else(|| {
-                Error::invalid("the request names no model, and this driver has no default")
-                    .at("model")
-            })?;
-            ModelRef::new(format!("{}/{}", config.vendor(), id.as_str()))?
-        }
-    };
-    if model.vendor() != config.vendor() {
-        // The route is wrong, and the answer is a local coordinate rather than the 404 the server
-        // would eventually give for a model it has never heard of.
-        return Err(Error::invalid(format!(
-            "this driver answers to {:?}, and the request names {model}",
-            config.vendor()
-        ))
-        .at("model"));
-    }
-    Ok(model)
 }
 
 /// One function definition, in the flat shape this surface uses.

@@ -117,8 +117,8 @@ error ← message ← inference ← tool
 
 **核心里的供应商客户端。** `inference` 定义 trait，实现它的驱动放在 `inference/driver/`，
 藏在一个 feature 后面。缺席的是那种"不管调用方要不要都会到来"的客户端，因为那样每个构建都要背着
-某个供应商的接口，每次审计也要把它算进去。今天有一个：`openai`，只答一个文本回合，走
-`POST /responses`，一次性或流式。
+某个供应商的接口，每次审计也要把它算进去。今天有一个：`openai`，答一个文本回合（走
+`POST /responses`，一次性或流式）和一张图（`/images/generations` 与 `/images/edits`）。
 
 ## 一套词汇，以及替代一个类型的那道检查
 

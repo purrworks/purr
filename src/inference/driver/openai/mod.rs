@@ -7,9 +7,11 @@
 //! | The call | Its options | Goes to |
 //! | --- | --- | --- |
 //! | a text turn | none, or [`ResponsesOptions`] | `POST /responses` |
+//! | an image | [`ImagesOptions`] | `POST /images/generations` |
+//! | an edited image | [`ImageEditOptions`] | `POST /images/edits` |
 //!
-//! The remaining routes of this driver — images, edits, speech, transcription, embeddings, decisions —
-//! arrive with their own option types, which are what selects them.
+//! The remaining routes of this driver — speech, transcription, embeddings, decisions — arrive with
+//! their own option types, which are what selects them.
 //!
 //! # Building one
 //!
@@ -36,9 +38,14 @@
 
 mod config;
 mod http;
+mod images;
 mod responses;
 
 pub use config::{Auth, Azure, Config, Endpoint};
+pub use images::{
+    ImageBackground, ImageEditOptions, ImageModeration, ImageOutputFormat, ImageQuality,
+    ImagesOptions, InputFidelity,
+};
 pub use responses::{
     HostedTool, Include, PromptCacheMode, PromptCacheTtl, PromptTemplate, ReasoningEffort,
     ReasoningMode, ReasoningSummary, ResponseFormat, ResponsesOptions, SearchContextSize,
@@ -53,7 +60,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::{
-    GenerateResponse, Generator, ModelRequest, Provider, ProviderOptions, Stream,
+    GenerateResponse, Generator, ModelRef, ModelRequest, Output, Provider, ProviderOptions, Stream,
     driver::openai::config::Resource,
 };
 
@@ -87,6 +94,63 @@ impl Driver {
     #[must_use]
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// One image call, whole: a generation or an edit.
+    async fn image(&self, request: ModelRequest, edits: bool) -> Result<GenerateResponse> {
+        let url = self.config.endpoint.url(if edits {
+            Resource::ImageEdits
+        } else {
+            Resource::Images
+        });
+        let (prepared, format) = if edits {
+            let options = request
+                .options
+                .get::<ImageEditOptions>()
+                .ok_or_else(|| Error::invalid("an image edit needs its own options").at("options"))?
+                .clone();
+            let format = options.output_format;
+            (images::edits(&request, &self.config, &options)?, format)
+        } else {
+            let options = request
+                .options
+                .get::<ImagesOptions>()
+                .cloned()
+                .unwrap_or_default();
+            let format = options.output_format;
+            (
+                images::generations(&request, &self.config, &options)?,
+                format,
+            )
+        };
+
+        let mut builder = self.agent.post(url).headers(self.header_map()?);
+        builder = match prepared.form {
+            Some(form) => builder.multipart(form),
+            None => builder.json(&prepared.body),
+        };
+        let response = builder.send().await.map_err(transport)?;
+        let status = response.status();
+        let request_id = header(&response, "x-request-id");
+        let retry_after = header(&response, "retry-after");
+        let text = response.text().await.map_err(transport)?;
+        if !status.is_success() {
+            let mut error = http::status_error(status.as_u16(), &text);
+            if let Some(delay) =
+                retry_after.and_then(|value| http::retry_after_millis(&value, now()))
+            {
+                error = error.retry_after(delay);
+            }
+            return Err(error);
+        }
+        let body: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+            Error::new(
+                ErrorKind::Unusable,
+                format!("the image answer is not JSON: {error}"),
+            )
+            .at("body")
+        })?;
+        images::parse(&body, &prepared.model, request_id, format)
     }
 
     /// The generator and the operations this driver serves, assembled into the door an application
@@ -204,16 +268,110 @@ impl Driver {
 #[async_trait]
 impl Generator for Driver {
     fn accepts(&self) -> &'static [&'static str] {
-        &[ResponsesOptions::ID]
+        ACCEPTS
     }
 
     async fn generate(&self, request: ModelRequest) -> Result<GenerateResponse> {
-        self.answer(request).await
+        match route(&request)? {
+            Route::Text => self.answer(request).await,
+            Route::Images => self.image(request, false).await,
+            Route::Edits => self.image(request, true).await,
+        }
     }
 
     async fn generate_stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>> {
-        self.stream(request).await
+        match route(&request)? {
+            Route::Text => self.stream(request).await,
+            // A partial image is a `Chunk` with a template, and the SSE dialect for it is a second
+            // parser; answering `Unsupported` is the honest half a driver can ship.
+            Route::Images | Route::Edits => Err(Error::unsupported(
+                "this driver does not stream images yet: ask for the whole answer",
+            )),
+        }
     }
+}
+
+/// Which of this driver's routes a call names.
+///
+/// The options a caller typed are what select a route; `output` is checked against them rather than
+/// read as a hint, because a call that asks for an image and carries text options cannot be honoured
+/// either way, and guessing which half to believe is how a driver spends money on the wrong model.
+fn route(request: &ModelRequest) -> Result<Route> {
+    let image = images::named(request)?;
+    let text_options = request.options.get::<ResponsesOptions>().is_some();
+    if image.is_some() && text_options {
+        return Err(
+            Error::invalid("this call names two routes: text options and image options")
+                .at("options"),
+        );
+    }
+    let is_edit = matches!(image, Some(images::Named::Edit));
+    match (request.output, image) {
+        (Some(Output::Image), Some(_)) => Ok(if is_edit { Route::Edits } else { Route::Images }),
+        (Some(Output::Image), None) => Err(Error::invalid(
+            "an image output needs image options: this driver does not pick a model for you",
+        )
+        .at("output")),
+        (Some(other), Some(_)) => Err(Error::invalid(format!(
+            "{other:?} is not what these image options produce"
+        ))
+        .at("output")),
+        // Options alone name the route: `output: None` is "the caller did not say", not "text".
+        (None, Some(_)) => Ok(if is_edit { Route::Edits } else { Route::Images }),
+        (Some(Output::Audio | Output::Video), None) => Err(Error::unsupported(format!(
+            "this driver does not answer with {}",
+            match request.output {
+                Some(Output::Audio) => "audio",
+                _ => "video",
+            }
+        ))
+        .at("output")),
+        (Some(_), None) | (None, None) => Ok(Route::Text),
+    }
+}
+
+/// The routes this driver serves.
+const ACCEPTS: &[&str] = &[
+    ResponsesOptions::ID,
+    ImagesOptions::ID,
+    ImageEditOptions::ID,
+];
+
+/// One route, chosen before dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// A text turn, over `POST /responses`.
+    Text,
+    /// A generation, over `POST /images/generations`.
+    Images,
+    /// An edit, over `POST /images/edits`.
+    Edits,
+}
+
+/// The model a call resolves to, refusing a name this driver cannot route.
+///
+/// Shared by every route: the vendor half of a `ModelRef` is what says this driver was meant at all.
+pub(crate) fn model_of(request: &ModelRequest, config: &Config) -> Result<ModelRef> {
+    let model = match &request.model {
+        Some(model) => model.clone(),
+        None => {
+            let id = config.default_model.as_ref().ok_or_else(|| {
+                Error::invalid("the request names no model, and this driver has no default")
+                    .at("model")
+            })?;
+            ModelRef::new(format!("{}/{}", config.vendor(), id.as_str()))?
+        }
+    };
+    if model.vendor() != config.vendor() {
+        // The route is wrong, and the answer is a local coordinate rather than the 404 the server
+        // would eventually give for a model it has never heard of.
+        return Err(Error::invalid(format!(
+            "this driver answers to {:?}, and the request names {model}",
+            config.vendor()
+        ))
+        .at("model"));
+    }
+    Ok(model)
 }
 
 /// One header, or the error naming which one could not be built.
@@ -314,10 +472,73 @@ mod tests {
     }
 
     #[test]
-    fn the_provider_reports_the_options_this_driver_declares() {
+    fn the_provider_reports_every_route_this_driver_declares() {
+        // An option a driver refused here would fail before dispatch, so the list is what makes the
+        // image routes reachable at all.
         let built = driver(Auth::Bearer("sk-1".to_owned())).unwrap();
         let provider = built.provider();
-        assert_eq!(provider.generator().accepts(), &[ResponsesOptions::ID]);
+        assert_eq!(
+            provider.generator().accepts(),
+            &[
+                ResponsesOptions::ID,
+                ImagesOptions::ID,
+                ImageEditOptions::ID
+            ]
+        );
+    }
+
+    #[test]
+    fn an_image_output_without_image_options_is_refused_rather_than_guessed() {
+        let request = ModelRequest {
+            model: Some(crate::inference::ModelRef::new("openai/gpt-image-1").unwrap()),
+            output: Some(crate::inference::Output::Image),
+            ..ModelRequest::default()
+        };
+        let error = route(&request).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("output"));
+    }
+
+    #[test]
+    fn image_options_alone_name_the_route_because_output_silent_is_not_output_text() {
+        let mut request = ModelRequest {
+            model: Some(crate::inference::ModelRef::new("openai/gpt-image-1").unwrap()),
+            ..ModelRequest::default()
+        };
+        request.options.insert(ImagesOptions::default());
+        assert!(matches!(route(&request), Ok(Route::Images)));
+
+        request.options.insert(ImageEditOptions::default());
+        let error = route(&request).unwrap_err();
+        assert_eq!(
+            error.field.as_deref(),
+            Some("options"),
+            "two image routes at once"
+        );
+    }
+
+    #[test]
+    fn text_options_and_image_options_in_one_call_are_refused() {
+        let mut request = ModelRequest::default();
+        request.options.insert(ResponsesOptions::default());
+        request.options.insert(ImagesOptions::default());
+        let error = route(&request).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("options"));
+    }
+
+    #[test]
+    fn a_video_output_is_refused_with_the_reason_why() {
+        // The endpoint exists in the vendor's spec and was retired; a driver that sent this call would
+        // spend a request to learn that.
+        let request = ModelRequest {
+            output: Some(crate::inference::Output::Video),
+            ..ModelRequest::default()
+        };
+        let error = route(&request).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert_eq!(error.field.as_deref(), Some("output"));
+        assert!(error.message.contains("video"), "{error:?}");
     }
 
     #[test]

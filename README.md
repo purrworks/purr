@@ -22,8 +22,8 @@ graph. An implementation lives inside the capability it serves —
 sandbox host binds a platform, and neither leaks into the other.
 
 Two ship today: `skill-directory`, a catalogue read from a directory of `SKILL.md`
-files, and `openai`, a driver that answers one text turn over the OpenAI responses
-surface. `sandbox/host/` is where a host goes once one is written.
+files, and `openai`, a driver that answers a text turn over the OpenAI responses surface
+and an image over its image endpoints. `sandbox/host/` is where a host goes once one is written.
 
 ## The modules
 

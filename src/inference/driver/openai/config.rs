@@ -20,6 +20,10 @@ use crate::inference::ModelId;
 pub(crate) enum Resource {
     /// `POST /responses`
     Responses,
+    /// `POST /images/generations`
+    Images,
+    /// `POST /images/edits`
+    ImageEdits,
 }
 
 impl Resource {
@@ -27,6 +31,8 @@ impl Resource {
     pub(crate) const fn path(self) -> &'static str {
         match self {
             Self::Responses => "responses",
+            Self::Images => "images/generations",
+            Self::ImageEdits => "images/edits",
         }
     }
 }
