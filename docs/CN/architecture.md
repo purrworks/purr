@@ -25,6 +25,8 @@ seam 真的能用。
 default = []
 skill-directory = ["dep:yaml_serde"]
 openai = ["dep:reqwest", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
+# 第二个驱动指名的是同一批 crate：它们是任何走 HTTP 的驱动都需要的，不属于某一家供应商。
+anthropic = ["dep:reqwest", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
 ```
 
 `default = []` 是让上面那句话成立的关键：核心除了 `serde`、`serde_json`、`async-trait` 什么都
@@ -81,6 +83,9 @@ inference/driver/
                       ResponsesOptions   一个文本回合，走 POST /responses
                       EmbeddingsOptions  一批文档，走 POST /embeddings
                       DecisionsOptions   一批带类型的问题，走 POST /decisions
+             anthropic
+                      Config · Endpoint
+                      MessagesOptions    一次对话，走 POST /messages：散文、工具调用、思考
 ```
 
 `Auth` 在供应商那一行之上，因为 header 的名字属于凭据，不属于收下它的 host。
@@ -122,10 +127,12 @@ error ← message ← inference ← tool
 
 **核心里的供应商客户端。** `inference` 定义 trait，实现它的驱动放在 `inference/driver/`，
 藏在一个 feature 后面。缺席的是那种"不管调用方要不要都会到来"的客户端，因为那样每个构建都要背着
-某个供应商的接口，每次审计也要把它算进去。今天有一个：`openai`，答一个文本回合（走
+某个供应商的接口，每次审计也要把它算进去。今天有两个：`openai`，答一个文本回合（走
 `POST /responses`，一次性或流式）、生成或修改一张图（`/images/generations` 与 `/images/edits`）、
 合成语音、转写一段录音（`/audio/speech` 与 `/audio/transcriptions`）、把一批文档变成向量
-（`POST /embeddings`），以及把一批带类型的问题变成判定（`POST /decisions`）。
+（`POST /embeddings`），以及把一批带类型的问题变成判定（`POST /decisions`）；以及 `anthropic`，
+走 `POST /v1/messages` 答一次对话（一次性或流式），带工具调用，也带回放所需的思考——只有一个路由，
+因为这条线上只有它是「一次对话」。
 
 ## 一套词汇，以及替代一个类型的那道检查
 
@@ -210,14 +217,14 @@ trait。
 
 实现自己的依赖单独一行，藏在 feature 后面；`dep:` 让没启用的实现根本不在依赖图里：
 
-| Feature           | Crate                | 为什么                                                                                                                                         |
-| ----------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `skill-directory` | `yaml_serde`         | `SKILL.md` 的 frontmatter 是 YAML，而目录索引是唯一必须解析它的东西。核心从不读文件，所以不启用这个 feature 的调用方不会背上一个 YAML 解析器。 |
-| `openai`          | `reqwest`            | 一个供应商的 HTTP 面。默认 features 关掉：默认那组会选 native-tls，而一个二进制链接哪套 TLS 是这个二进制的决定。                               |
-| `openai`          | `eventsource-stream` | server-sent events 是一个有边角情形的线格式（CRLF、多行 `data:`、跨读边界的分片），手写解析就是每个边角一个 bug。                              |
-| `openai`          | `futures-util`       | 在 `eventsource-stream` 产出的流上取 `.next()`。                                                                                               |
-| `openai`          | `base64`             | 内联媒体按 data URL 走，答案里的字节也是 base64 回来的。                                                                                       |
-| `openai`          | `tokio`              | `time` 模块：一个不出声的流就是超时，而自己造这座钟是生态里已经有的轮子。                                                                      |
+| Feature               | Crate                | 为什么                                                                                                                                         |
+| --------------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skill-directory`     | `yaml_serde`         | `SKILL.md` 的 frontmatter 是 YAML，而目录索引是唯一必须解析它的东西。核心从不读文件，所以不启用这个 feature 的调用方不会背上一个 YAML 解析器。 |
+| `openai`、`anthropic` | `reqwest`            | 一个供应商的 HTTP 面。默认 features 关掉：默认那组会选 native-tls，而一个二进制链接哪套 TLS 是这个二进制的决定。                               |
+| `openai`、`anthropic` | `eventsource-stream` | server-sent events 是一个有边角情形的线格式（CRLF、多行 `data:`、跨读边界的分片），手写解析就是每个边角一个 bug。                              |
+| `openai`、`anthropic` | `futures-util`       | 在 `eventsource-stream` 产出的流上取 `.next()`。                                                                                               |
+| `openai`、`anthropic` | `base64`             | 内联媒体按 data URL 走，答案里的字节也是 base64 回来的。                                                                                       |
+| `openai`、`anthropic` | `tokio`              | `time` 模块：一个不出声的流就是超时，而自己造这座钟是生态里已经有的轮子。                                                                      |
 
 `tests/core_dependencies.rs` 同时守住这两半：必需依赖就是上面那三个，而每个可选依赖都必须被某个
 feature 以 `dep:` 指名，这样就没有哪个能躺在 manifest 里无人可达。

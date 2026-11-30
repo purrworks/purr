@@ -29,6 +29,8 @@ paid with features rather than with dependencies:
 default = []
 skill-directory = ["dep:yaml_serde"]
 openai = ["dep:reqwest", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
+# A second driver names the same crates: they are what any driver over HTTP needs, not one vendor's.
+anthropic = ["dep:reqwest", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
 ```
 
 `default = []` is what makes the claim true: the core needs nothing beyond `serde`,
@@ -95,10 +97,12 @@ belongs to the credential rather than to the host that receives it:
 skill/index/         directory         a catalogue built by walking a directory
 inference/driver/    Auth              a credential shape: a bearer token, or a named header
                      openai            text (whole or streamed), images, speech, transcription, embeddings, decisions
+                     anthropic         one conversation, whole or streamed: prose, tool calls, thinking
 ```
 
-Two implementations ship today. `openai` is one vendor, and its own directory grows one route at a
-time; the routes it does not carry are absent from its option types, not stubbed behind them. `sandbox/host/` stays
+Three implementations ship today: the directory index, and two vendor drivers. `openai` and `anthropic`
+are one vendor each, and each directory grows one route at a time; the routes a driver does not carry
+are absent from its option types, not stubbed behind them. `sandbox/host/` stays
 named because that is where a host goes when one is written: a tree that listed `seatbelt` would
 send a reader to enable a feature that does not exist, which is the failure a document about a tree
 nobody has always causes.
@@ -146,11 +150,13 @@ An application that needs them builds them.
 **A provider client in the core.** `inference` defines the traits, and a driver that
 implements one lives in `inference/driver/` behind a feature. What is absent is a
 client that arrives whether or not a caller asked for it, because then every build
-would carry a vendor's interface and every audit would include it. One driver exists —
+would carry a vendor's interface and every audit would include it. Two drivers exist —
 `openai`: a text turn over `POST /responses`, whole or streamed; an image over
 `POST /images/generations` and `/images/edits`; speech and a transcript over
 `POST /audio/speech` and `/audio/transcriptions`; a batch of documents into vectors over
-`POST /embeddings`; and a batch of typed questions into verdicts over `POST /decisions`.
+`POST /embeddings`; and a batch of typed questions into verdicts over `POST /decisions`. And
+`anthropic`: one conversation over `POST /v1/messages`, whole or streamed, with tool calls and the
+thinking a replay needs — one route, because that is the one this wire is a conversation at.
 
 ## One vocabulary, and the check that replaces a type
 
@@ -259,14 +265,14 @@ Always present, and three is the whole list:
 An implementation adds its own row, behind a feature, and `dep:` keeps an implementation that is not
 enabled out of the dependency graph entirely:
 
-| Feature           | Crate                | Why                                                                                                                                                                                        |
-| ----------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `skill-directory` | `yaml_serde`         | `SKILL.md` frontmatter is YAML, and a directory index is the only thing that has to parse it. The core never reads a file, so a caller who does not enable it never carries a YAML parser. |
-| `openai`          | `reqwest`            | One vendor's HTTP surface. Default features are off: the default set selects native-tls, and which TLS stack a binary links is the binary's decision.                                      |
-| `openai`          | `eventsource-stream` | Server-sent events are a wire format with edge cases (CRLF, multi-line `data:`, a boundary that spans reads), and parsing them by hand is a bug per edge case.                             |
-| `openai`          | `futures-util`       | `.next()` over the event stream `eventsource-stream` produces.                                                                                                                             |
-| `openai`          | `base64`             | Inline media travels as a data URL, and an answer's bytes arrive base64-encoded.                                                                                                           |
-| `openai`          | `tokio`              | The `time` module: a stream that says nothing is a timeout, and hand-rolling that clock is a wheel the ecosystem already has.                                                              |
+| Feature               | Crate                | Why                                                                                                                                                                                        |
+| --------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `skill-directory`     | `yaml_serde`         | `SKILL.md` frontmatter is YAML, and a directory index is the only thing that has to parse it. The core never reads a file, so a caller who does not enable it never carries a YAML parser. |
+| `openai`, `anthropic` | `reqwest`            | A vendor's HTTP surface. Default features are off: the default set selects native-tls, and which TLS stack a binary links is the binary's decision.                                        |
+| `openai`, `anthropic` | `eventsource-stream` | Server-sent events are a wire format with edge cases (CRLF, multi-line `data:`, a boundary that spans reads), and parsing them by hand is a bug per edge case.                             |
+| `openai`, `anthropic` | `futures-util`       | `.next()` over the event stream `eventsource-stream` produces.                                                                                                                             |
+| `openai`, `anthropic` | `base64`             | Inline media travels as a data URL, and an answer's bytes arrive base64-encoded.                                                                                                           |
+| `openai`, `anthropic` | `tokio`              | The `time` module: a stream that says nothing is a timeout, and hand-rolling that clock is a wheel the ecosystem already has.                                                              |
 
 `tests/core_dependencies.rs` keeps both halves honest: the required list is exactly the three above,
 and every optional dependency must be named by a feature as `dep:`, so none can sit in the manifest

@@ -100,6 +100,38 @@ enum variant; every new field is `#[serde(default)]`, so stored JSON still decod
 This driver has no video route and no chat-completions dialect: routes it does not serve are absent
 from the public surface rather than stubs answering `Unsupported`.
 
+- `inference::driver::anthropic`, behind the `anthropic` feature: a driver that answers
+  `POST /v1/messages` — one conversation, whole or streamed, with tool calls and the thinking a replay
+  needs. `Config` takes an `Endpoint` (`Anthropic`, or any base URL that speaks the same wire), an
+  `Auth` (`x-api-key`, as a named header), the `anthropic-version` value every request sends, the
+  deadlines, and an optional default model. `MessagesOptions` carries the knobs this endpoint has at
+  the request level: temperature, top-p and top-k, stop sequences, a thinking config with its budget,
+  tool choice, a prompt-cache breakpoint, a metadata user id, service tier and speed, and output
+  effort and format.
+
+- Two facts about the Anthropic driver are the opposite of the chat surface's driver. **The answer is
+  assembled**: `message_stop` carries nothing, so a streamed call builds the answer from
+  `message_start`, the block frames and `message_delta`, and holds the half-built one until the last
+  frame arrives — where the OpenAI driver reads its answer out of one terminal object and its
+  increments are only a preview. And **`input_tokens` excludes the cache** on this wire, where the
+  OpenAI one includes it, so the inclusive total this crate promises is the wire's own count plus both
+  cache buckets, and the wire's count is what `uncached` reports. `Details::cache_writes` is filled per
+  TTL — five minutes, one hour — when the host reports the breakdown, which is the one bucket no other
+  driver here can fill; a breakdown that was not reported stays empty rather than zero.
+
+- What it refuses instead of reinterpreting: `pause_turn`, which is a server-side turn that continues
+  on the next request and would arrive as half an answer if it were read as a stop; a server-tool
+  result block, because this driver declares no server tool and flattening a structured result into
+  prose would present it as something it is not; and a `system`-role message, because this wire's
+  system prompt is a top-level field rather than a turn in the transcript. A tool result travels as a
+  `tool_result` block inside a **user** message, and every result of one assistant turn becomes blocks
+  of that same message — the opposite direction to the chat surface, where one assistant turn expands
+  into three input items.
+
+- This driver has no `Embedder` and no `Decider`. This vendor serves no embeddings endpoint and no
+  decisions endpoint, so `Provider` answers `Unsupported` for both by absence rather than through a
+  stub that always refuses.
+
 ## 0.1.0-rc.1
 
 The first release candidate. Everything below is new; there is no earlier version to

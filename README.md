@@ -21,11 +21,13 @@ graph. An implementation lives inside the capability it serves —
 `inference/driver/`, `sandbox/host/`, `skill/index/` — so a driver binds a vendor and a
 sandbox host binds a platform, and neither leaks into the other.
 
-Two ship today: `skill-directory`, a catalogue read from a directory of `SKILL.md`
-files, and `openai`, a driver that answers a text turn over the OpenAI responses surface,
+Three ship today: `skill-directory`, a catalogue read from a directory of `SKILL.md`
+files; `openai`, a driver that answers a text turn over the OpenAI responses surface,
 an image over its image endpoints, speech or a transcript over its audio ones, a batch of
 documents into vectors over its embeddings endpoint, and typed questions into verdicts over its
-decisions endpoint. `sandbox/host/` is where a host goes once one is written.
+decisions endpoint; and `anthropic`, a driver that answers one conversation over
+`POST /v1/messages`, whole or streamed, with tool calls and the thinking a replay needs.
+`sandbox/host/` is where a host goes once one is written.
 
 ## The modules
 
@@ -52,8 +54,9 @@ without it.
 ## Not included
 
 No loop, no store, no session service, and no tool: a tool is your code, and this crate
-runs one rather than shipping any. One driver ships — `openai`, behind a feature, serving several
-endpoints of one vendor — and its code lives in `inference/driver/` beside the traits it implements.
+runs one rather than shipping any. Two drivers ship — `openai`, serving several endpoints of one
+vendor, and `anthropic`, serving the one endpoint that vendor is a conversation at — each behind a
+feature, and their code lives in `inference/driver/` beside the traits they implement.
 
 ## Where a type goes
 

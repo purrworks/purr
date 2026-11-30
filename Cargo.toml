@@ -47,6 +47,14 @@ openai = [
     "dep:reqwest",
     "dep:tokio",
 ]
+# A second driver names the same crates: they are what any driver over HTTP needs, not one vendor's.
+anthropic = [
+    "dep:base64",
+    "dep:eventsource-stream",
+    "dep:futures-util",
+    "dep:reqwest",
+    "dep:tokio",
+]
 
 [dependencies]
 async-trait = "0.1"
@@ -92,10 +100,20 @@ name = "openai"
 path = "examples/openai/main.rs"
 required-features = ["openai"]
 
+[[example]]
+name = "anthropic"
+path = "examples/anthropic/main.rs"
+required-features = ["anthropic"]
+
 [[bench]]
 name = "openai"
 harness = false
 required-features = ["openai"]
+
+[[bench]]
+name = "anthropic"
+harness = false
+required-features = ["anthropic"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }
