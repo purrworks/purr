@@ -79,7 +79,8 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
              Backend · Sandbox
 tool         Tool · ToolMeta · Registry · Binding
              Capability · CapSet · CapView · Allow
-skill        Skill · SkillName · SkillMeta · SkillSource · Sources
+skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources
+             index/   Directory          a catalogue read from a directory of SKILL.md
 ```
 
 An implementation sits in the capability it serves, behind a feature:
@@ -162,7 +163,8 @@ defines it. `purr` carries the catalogue entry — `name`, `description`, `direc
 `entry()`, and `resource(relative)` for anything bundled beside the body.
 
 The core does not read `SKILL.md` and does not parse it: parsing frontmatter would make the three
-dependencies above include a YAML parser, for a file the caller already has. A skill names the two
+dependencies above include a YAML parser, for a file the caller already has. The parsing lives in
+`skill/index/`, behind `skill-directory` — the row is in the dependency table. A skill names the two
 paths a body and its resources live at, and whatever reads them — a file capability the application
 provides, a sandbox's file boundary, an object store — reads them under its own rules. This crate
 contributes the paths and the entry that resolves a resource, not the access.
@@ -205,6 +207,17 @@ Always present, and three is the whole list:
 | `serde`       | Every shape that travels has to be encodable.                                                                                                                           |
 | `serde_json`  | `ToolArguments` keeps the bytes a model sent.                                                                                                                           |
 | `async-trait` | An `async fn` in a trait is not object-safe on the pinned toolchain, and `Provider` holds a `dyn Generator`; the alternative is `Pin<Box<dyn Future>>` in every driver. |
+
+An implementation adds its own row, behind a feature, and `dep:` keeps an implementation that is not
+enabled out of the dependency graph entirely:
+
+| Feature           | Crate        | Why                                                                                                                                                                                        |
+| ----------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `skill-directory` | `yaml_serde` | `SKILL.md` frontmatter is YAML, and a directory index is the only thing that has to parse it. The core never reads a file, so a caller who does not enable it never carries a YAML parser. |
+
+`tests/core_dependencies.rs` keeps both halves honest: the required list is exactly the three above,
+and every optional dependency must be named by a feature as `dep:`, so none can sit in the manifest
+unreachable.
 
 `tokio` is a development dependency for `#[tokio::test]`. Anything else arrives with an
 implementation, is named by a feature, and is compiled only when that feature is on.

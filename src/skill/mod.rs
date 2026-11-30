@@ -11,6 +11,8 @@
 //! to the same files would be a boundary with a side entrance.
 
 mod catalogue;
+#[cfg(feature = "skill-directory")]
+pub mod index;
 mod item;
 mod name;
 #[cfg(test)]

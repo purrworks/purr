@@ -71,7 +71,8 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
              Backend · Sandbox
 tool         Tool · ToolMeta · Registry · Binding
              Capability · CapSet · CapView · Allow
-skill        Skill · SkillName · SkillMeta · SkillSource · Sources
+skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources
+             index/   Directory          从 SKILL.md 目录读出的目录册
 ```
 
 依赖只有一个方向：
@@ -134,7 +135,7 @@ error ← message ← inference ← tool
 `metadata`——并算出调用方需要的两个路径：`entry()`，以及取同目录资源的 `resource(relative)`。
 
 核心不读取、也不解析 `SKILL.md`：解析 frontmatter 会让上面那三个依赖里多出一个 YAML 解析器，而
-文件调用方本来就有。一个技能只给出正文与资源所在的两个路径，至于由谁去读——应用自己提供的文件能
+文件调用方本来就有。解析住在 `skill/index/` 里、藏在 `skill-directory` 后面（依赖表里有那一行）。一个技能只给出正文与资源所在的两个路径，至于由谁去读——应用自己提供的文件能
 力、沙箱的文件边界、还是对象存储——由那一方按自己的规则决定。这个 crate 贡献的是路径和解析资源的
 入口，不是访问本身。
 
@@ -166,6 +167,15 @@ trait。
 | `serde`       | 凡是要传输的形状都得能编码。                                                                                                                        |
 | `serde_json`  | `ToolArguments` 要保留模型发来的字节。                                                                                                              |
 | `async-trait` | 在固定的工具链上，trait 里的 `async fn` 不是对象安全的，而 `Provider` 必须持有 `dyn Generator`；替代方案是在每个驱动里手写 `Pin<Box<dyn Future>>`。 |
+
+实现自己的依赖单独一行，藏在 feature 后面；`dep:` 让没启用的实现根本不在依赖图里：
+
+| Feature           | Crate        | 为什么                                                                                                                                         |
+| ----------------- | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skill-directory` | `yaml_serde` | `SKILL.md` 的 frontmatter 是 YAML，而目录索引是唯一必须解析它的东西。核心从不读文件，所以不启用这个 feature 的调用方不会背上一个 YAML 解析器。 |
+
+`tests/core_dependencies.rs` 同时守住这两半：必需依赖就是上面那三个，而每个可选依赖都必须被某个
+feature 以 `dep:` 指名，这样就没有哪个能躺在 manifest 里无人可达。
 
 `tokio` 只是开发依赖，用于 `#[tokio::test]`。其余的依赖都随实现而来，由一个 feature 指名，
 只有开启那个 feature 时才编译。

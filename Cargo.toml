@@ -14,11 +14,16 @@ documentation = "https://docs.rs/purr"
 # suite with no features first.
 [features]
 default = []
+skill-directory = ["dep:yaml_serde"]
 
 [dependencies]
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+
+# An implementation's dependency, never the core's. `SKILL.md` frontmatter is YAML, and parsing it is
+# the one thing a directory index does that a caller cannot do for it.
+yaml_serde = { version = "0.10", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"
