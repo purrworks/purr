@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 /// What one call used.
 ///
 /// Totals are **inclusive**: the cache buckets are disjoint subsets of
-/// `input_tokens`, and a modality breakdown is a subset of its total. So
+/// `input_tokens`, and a per-kind breakdown is a subset of its total. So
 /// under-reporting means the rest is unattributed, while over-reporting is a
 /// contradiction — which is what [`Usage::validate`] rejects.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -17,8 +17,8 @@ pub struct Usage {
     /// Generated tokens.
     #[serde(default)]
     pub output_tokens: u64,
-    /// Non-token meters, keyed so a new modality is a new kind rather than
-    /// another field. This is the answer to "an image has no token bound".
+    /// Non-token meters, keyed so a new meter is a new kind rather than another
+    /// field. This is the answer to "an image has no token bound".
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub work: BTreeMap<WorkKind, u64>,
     /// The cache split of `input_tokens`.
@@ -62,6 +62,13 @@ pub enum WorkKind {
 /// `input_tokens`. A driver whose wire counts exclusively normalizes on the way
 /// in — Anthropic's `input_tokens` excludes cached tokens, so its canonical total
 /// is `input_tokens + cache_read + cache_write`.
+///
+/// Its sibling [`OutputTokenUsage`] describes the other side but lives in [`Details`]
+/// instead of here, and the two placements are one rule: [`Usage::add_meter`] sums the
+/// fields of [`Usage`] and drops everything in [`Details`]. These three buckets add up
+/// across calls; reasoning tokens do not, because whether they are already inside
+/// `output_tokens` is a per-provider fact. The split is therefore by **summability**, not
+/// by side, and a field that moves between the two has changed what it promises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct InputTokenUsage {
     /// Read from the provider's cache.
@@ -189,18 +196,18 @@ impl Usage {
                 self.input_tokens
             )));
         }
-        for (modality, count) in &self.details.input_modalities {
+        for (kind, count) in &self.details.input_kinds {
             if *count > self.input_tokens {
                 return Err(Error::invalid(format!(
-                    "{modality:?} input tokens ({count}) exceed the prompt total ({})",
+                    "{kind:?} input tokens ({count}) exceed the prompt total ({})",
                     self.input_tokens
                 )));
             }
         }
-        for (modality, count) in &self.details.output_modalities {
+        for (kind, count) in &self.details.output_kinds {
             if *count > self.output_tokens {
                 return Err(Error::invalid(format!(
-                    "{modality:?} output tokens ({count}) exceed the generated total ({})",
+                    "{kind:?} output tokens ({count}) exceed the generated total ({})",
                     self.output_tokens
                 )));
             }

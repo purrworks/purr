@@ -134,7 +134,7 @@ impl Part {
 ///
 /// One enumeration so tables that map kinds to behaviour can be pinned against
 /// it: a new kind cannot be added without deciding what it means everywhere.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PartKind {
     /// Prose.

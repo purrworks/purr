@@ -161,6 +161,7 @@ impl Provider {
     /// The request carries an option the driver does not declare, the provider failed, or the answer
     /// contradicts its own totals.
     pub async fn generate(&self, request: ModelRequest) -> Result<GenerateResponse> {
+        generation_output(&request)?;
         accept(&request.options, self.generator.accepts())?;
         let response = self.generator.generate(request).await?;
         response.validate()?;
@@ -173,6 +174,7 @@ impl Provider {
     ///
     /// The request carries an unknown option, or the provider refused to start.
     pub async fn generate_stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>> {
+        generation_output(&request)?;
         accept(&request.options, self.generator.accepts())?;
         let stream = self.generator.generate_stream(request).await?;
         Ok(Box::new(CheckedStream { inner: stream }))
@@ -240,6 +242,22 @@ impl std::fmt::Debug for Provider {
     }
 }
 
+/// Refuse a generation request that asks for an operation.
+///
+/// `Output` names both shapes and operations, so a `ModelRequest` can say `Embed`. It cannot mean
+/// anything: an embedding call has its own request type, and a driver that received this one would
+/// have to guess whether the caller wanted vectors or an answer. Guessing is what a type would have
+/// prevented, so the check is here, once, at the door.
+fn generation_output(request: &ModelRequest) -> Result<()> {
+    match request.output {
+        Some(output) if !output.is_generation() => Err(Error::invalid(format!(
+            "{output:?} is not something a generation call produces"
+        ))
+        .at("output")),
+        _ => Ok(()),
+    }
+}
+
 /// A stream whose assembled answer is checked before it is handed over.
 ///
 /// The accounting ceiling is only worth having at the door a caller passes through, and a streaming
@@ -287,7 +305,7 @@ mod tests {
     use super::*;
     use crate::Message;
     use crate::inference::{
-        FinishReason, ModelRef, Options, Outcome, Probability, ProviderOptions, Question,
+        FinishReason, ModelRef, Options, Outcome, Output, Probability, ProviderOptions, Question,
         QuestionKind, Usage, Verdict,
     };
 
@@ -698,5 +716,29 @@ mod tests {
         let mut stream = provider.generate_stream(request()).await.unwrap();
         let error = stream.next().await.unwrap().unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);
+    }
+
+    #[tokio::test]
+    async fn a_generation_call_cannot_ask_for_an_operation() {
+        // `Output` names both shapes and operations, so this request is writable and meaningless.
+        // The door refuses it rather than leaving a driver to guess.
+        let provider = Provider::new(Arc::new(Quiet));
+        for operation in [Output::Embed, Output::Decide, Output::ToolCall] {
+            let mut request = request();
+            request.output = Some(operation);
+            let error = provider.generate(request).await.unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Invalid, "{operation:?}");
+            assert_eq!(error.field.as_deref(), Some("output"), "{operation:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_generation_call_may_ask_for_any_shape() {
+        let provider = Provider::new(Arc::new(Quiet));
+        for shape in [Output::Text, Output::Image, Output::Audio, Output::Video] {
+            let mut request = request();
+            request.output = Some(shape);
+            provider.generate(request).await.unwrap();
+        }
     }
 }

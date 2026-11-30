@@ -66,7 +66,7 @@ Two rules keep the feature set from drifting:
 error        one error shape, with a coordinate in the request
 message      Message · Content · Part · ToolCall · ToolResult · Arguments
              ToolName · ToolDefinition
-inference    ModelRef · Capabilities · Limits · Mode · Output
+inference    ModelRef · Capabilities · Limits · Output
              ModelRequest · GenerateResponse · StreamEvent
              EmbedRequest · EmbedResponse
              Question · Verdict · DecisionRequest · DecisionResponse

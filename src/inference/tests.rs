@@ -4,6 +4,7 @@
 )]
 
 use super::*;
+use crate::message::PartKind;
 
 fn billed(input: u64, output: u64, micros: i64) -> Usage {
     Usage {
@@ -148,7 +149,7 @@ fn a_breakdown_may_not_exceed_its_total() {
     let usage = Usage {
         input_tokens: 10,
         details: Details {
-            input_modalities: [(Modality::Image, 11)].into_iter().collect(),
+            input_kinds: [(PartKind::Image, 11)].into_iter().collect(),
             ..Details::default()
         },
         ..Usage::default()

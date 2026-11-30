@@ -58,7 +58,7 @@ openai = ["dep:reqwest"]
 error        一种错误形状，带一个指向请求具体位置的坐标
 message      Message · Content · Part · ToolCall · ToolResult · Arguments
              ToolName · ToolDefinition
-inference    ModelRef · Capabilities · Limits · Mode · Output
+inference    ModelRef · Capabilities · Limits · Output
              ModelRequest · GenerateResponse · StreamEvent
              EmbedRequest · EmbedResponse
              Question · Verdict · DecisionRequest · DecisionResponse
