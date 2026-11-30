@@ -20,14 +20,14 @@
 
 ## 模块
 
-| 模块        | 里面是什么                                                                             |
-| ----------- | -------------------------------------------------------------------------------------- |
-| `error`     | 一种错误形状，带一个指向请求具体位置的坐标。                                           |
-| `message`   | `Message`、`Content`、`Part`、`ToolCall`、`ToolResult`、`ToolName`、`ToolDefinition`。 |
-| `inference` | 模型身份、能力与上限、调用形状、流式事件，以及随答案返回的账目。                       |
-| `sandbox`   | 边界及其四个维度、后端能enforce什么，以及它跑的那些会话。                              |
-| `tool`      | `Tool`、`Registry`、`Binding`、`CapSet`：真正执行的那一半。                            |
-| `skill`     | `Skill`、`SkillName`、`SkillMeta`、`SkillIndex`：小而可发现的说明。                    |
+| 模块        | 里面是什么                                                                              |
+| ----------- | --------------------------------------------------------------------------------------- |
+| `error`     | 一种错误形状，带一个指向请求具体位置的坐标。                                            |
+| `message`   | `Message`、`Content`、`Part`、`ToolCall`、`ToolResult`、`ToolName`、`ToolDefinition`。  |
+| `inference` | 模型身份、能力与上限、调用形状、流式事件，以及随答案返回的账目。                        |
+| `sandbox`   | 边界及其四个维度、后端能enforce什么，以及它跑的那些会话。                               |
+| `tool`      | `Tool`、`Registry`、`Binding`、`CapSet`：真正执行的那一半。                             |
+| `skill`     | `Skill`、`SkillName`、`SkillMeta`、`Query`、`SkillIndex`、`Sources`：小而可发现的说明。 |
 
 依赖只有一个方向：
 

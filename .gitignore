@@ -42,6 +42,15 @@
 !/examples/
 !/examples/**
 
+# Tests that drive the crate from outside it.
+!/tests/
+!/tests/**
+
+# Benchmarks. Named separately from `tests/` because `cargo bench` compiles them, and a benchmark that
+# is not in the repository is a benchmark CI cannot compile — which is how this rule came to be written.
+!/benches/
+!/benches/**
+
 # Formatting. The pins live in `package.json`/`package-lock.json` for the same reason the toolchain
 # lives in `rust-toolchain.toml`: an unpinned ruler moves without a commit.
 !/Makefile

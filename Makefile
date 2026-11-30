@@ -25,7 +25,7 @@ export RUSTDOCFLAGS := -D warnings
 
 .DEFAULT_GOAL := help
 
-.PHONY: help fmt fmt-check fmt-rust fmt-docs lint test doc deny ci setup
+.PHONY: help fmt fmt-check fmt-rust fmt-docs lint test bench doc deny ci setup
 
 help:
 	@echo "make fmt        write formatting (Rust, then documents)"
@@ -69,6 +69,11 @@ test:
 
 # Twice, for the same reason as the tests: a broken intra-doc link or a missing document is a property
 # of one feature set, and the core's set is the one that has to stand alone.
+# Not part of `ci`: a benchmark measures the machine it runs on, and a gate that failed on a
+# busy runner would be a gate nobody trusted. Run it when a change touches the catalogue.
+bench:
+	cargo bench --features skill-directory
+
 doc:
 	cargo doc --no-deps --no-default-features
 	cargo doc --no-deps --all-features
