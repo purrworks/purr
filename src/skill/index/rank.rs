@@ -31,21 +31,34 @@ const NAME_WEIGHT: f64 = 3.0;
 /// What a prefix match is worth against an exact one.
 const PREFIX_WEIGHT: f64 = 0.5;
 
-/// Term frequencies for one document, one map per field.
-#[derive(Debug, Default)]
-struct Doc {
-    name: HashMap<String, u32>,
-    description: HashMap<String, u32>,
-    name_terms: u32,
-    description_terms: u32,
-}
+/// A term, interned. Ids are dense and assigned in first-seen order.
+type Term = u32;
 
-/// The index. Immutable once built, so ranking needs no lock.
+/// One hit: the document and how often the term occurs in that field.
+type Posting = (u32, u32);
+
+/// The index over one catalogue.
+///
+/// Terms are interned to `u32` and stored as postings (term → documents), not as a map per document.
+/// The difference is the shape of a query: scanning every document's own vocabulary costs time
+/// proportional to the catalogue, so a five-thousand-skill deployment pays for all five thousand on a
+/// query that matches one. With postings, a query costs time proportional to its matches.
 #[derive(Debug)]
 pub(super) struct Ranker {
-    docs: Vec<Doc>,
-    /// How many documents contain a term, in either field.
-    frequency: HashMap<String, u32>,
+    /// Term text to id, for looking up what a query wrote.
+    index: HashMap<String, Term>,
+    /// Term id to text, in id order.
+    texts: Vec<String>,
+    /// Term ids sorted by text, so a prefix is a range rather than a scan over every document's terms.
+    sorted: Vec<Term>,
+    /// How many documents contain a term, in either field. Dense by id.
+    document_frequency: Vec<u32>,
+    /// Documents per term, per field.
+    name_postings: Vec<Vec<Posting>>,
+    description_postings: Vec<Vec<Posting>>,
+    /// Terms per document, per field.
+    name_lengths: Vec<u32>,
+    description_lengths: Vec<u32>,
     average_name: f64,
     average_description: f64,
 }
@@ -53,44 +66,56 @@ pub(super) struct Ranker {
 impl Ranker {
     /// Index every skill's name and description.
     pub(super) fn new(skills: &[Skill]) -> Self {
-        let mut docs = Vec::with_capacity(skills.len());
-        let mut frequency: HashMap<String, u32> = HashMap::new();
-        let mut name_total = 0_u64;
-        let mut description_total = 0_u64;
+        let mut builder = Builder::default();
+        let mut name_lengths = Vec::with_capacity(skills.len());
+        let mut description_lengths = Vec::with_capacity(skills.len());
+        let mut seen: Vec<Term> = Vec::new();
 
-        for skill in skills {
-            let (name, name_terms) = occurrences(skill.name.as_str());
-            let (description, description_terms) = occurrences(&skill.description);
+        for (document, skill) in skills.iter().enumerate() {
+            let document = document as u32;
+            let name = tokenize(skill.name.as_str());
+            let description = tokenize(&skill.description);
+            name_lengths.push(name.len() as u32);
+            description_lengths.push(description.len() as u32);
 
-            // Document frequency counts **documents**. A term in both fields of one skill is that
-            // skill once: counting it twice lets `df` exceed the number of documents, which drives the
-            // inverse document frequency negative and scores a match below zero — where the caller
-            // reads it as "no match".
-            let mut terms: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-            terms.extend(name.keys().map(String::as_str));
-            terms.extend(description.keys().map(String::as_str));
-            for term in terms {
-                *frequency.entry(term.to_owned()).or_insert(0) += 1;
+            seen.clear();
+            builder.post(&name, document, Field::Name, &mut seen);
+            builder.post(&description, document, Field::Description, &mut seen);
+
+            // Document frequency counts **documents**, so a term in both fields of one skill is that
+            // skill once. Counting it twice lets `df` exceed the number of documents, and with the
+            // `1 +` inside the log the score would still be positive — but the *ranking* would treat a
+            // common term as rarer than it is.
+            seen.sort_unstable();
+            seen.dedup();
+            for &term in &seen {
+                builder.document_frequency[term as usize] += 1;
             }
-            name_total += u64::from(name_terms);
-            description_total += u64::from(description_terms);
-            docs.push(Doc {
-                name,
-                description,
-                name_terms,
-                description_terms,
-            });
         }
 
-        let count = docs.len().max(1) as f64;
-        let average_name = (name_total as f64 / count).max(f64::MIN_POSITIVE);
-        let average_description = (description_total as f64 / count).max(f64::MIN_POSITIVE);
+        let count = skills.len().max(1) as f64;
+        let name_total: u64 = name_lengths.iter().map(|&length| u64::from(length)).sum();
+        let description_total: u64 = description_lengths
+            .iter()
+            .map(|&length| u64::from(length))
+            .sum();
+
+        let mut sorted: Vec<Term> = (0..builder.texts.len() as Term).collect();
+        sorted.sort_unstable_by(|left, right| {
+            builder.texts[*left as usize].cmp(&builder.texts[*right as usize])
+        });
 
         Self {
-            docs,
-            frequency,
-            average_name,
-            average_description,
+            index: builder.index,
+            texts: builder.texts,
+            sorted,
+            document_frequency: builder.document_frequency,
+            name_postings: builder.name_postings,
+            description_postings: builder.description_postings,
+            name_lengths,
+            description_lengths,
+            average_name: (name_total as f64 / count).max(f64::MIN_POSITIVE),
+            average_description: (description_total as f64 / count).max(f64::MIN_POSITIVE),
         }
     }
 
@@ -100,20 +125,88 @@ impl Ranker {
     /// matched" from "the best match is poor" cannot do it from a list of zero scores.
     pub(super) fn rank(&self, query: &str) -> Vec<usize> {
         let terms = tokenize(query);
-        if terms.is_empty() || self.docs.is_empty() {
+        if terms.is_empty() || self.name_lengths.is_empty() {
             return Vec::new();
         }
 
-        let mut scored: Vec<(usize, f64)> = Vec::new();
-        for (index, doc) in self.docs.iter().enumerate() {
-            let mut score = 0.0;
-            for term in &terms {
-                score += self.term_score(doc, term);
+        let mut scores = vec![0.0_f64; self.name_lengths.len()];
+        // Per document, the best hit in each field: the frequency and the term that produced it. The
+        // term is kept because it selects the inverse document frequency, and a prefix borrows a
+        // document rather than defining the question.
+        let mut best: HashMap<u32, Hits> = HashMap::new();
+
+        for term in &terms {
+            best.clear();
+            let candidates = self.candidates(term);
+            if candidates.is_empty() {
+                continue;
             }
-            if score > 0.0 {
-                scored.push((index, score));
+
+            // One candidate is the common case — a query term that is indexed as written — and it needs
+            // no bookkeeping: there is nothing to choose between, so the postings are the scores.
+            if let [(id, true)] = candidates[..] {
+                for &(document, frequency) in &self.name_postings[id as usize] {
+                    let index = document as usize;
+                    scores[index] += NAME_WEIGHT
+                        * self.saturate(
+                            f64::from(frequency),
+                            self.name_lengths[index],
+                            self.average_name,
+                            id,
+                        );
+                }
+                for &(document, frequency) in &self.description_postings[id as usize] {
+                    let index = document as usize;
+                    scores[index] += self.saturate(
+                        f64::from(frequency),
+                        self.description_lengths[index],
+                        self.average_description,
+                        id,
+                    );
+                }
+                continue;
+            }
+
+            for (id, exact) in candidates {
+                let weight = if exact { 1.0 } else { PREFIX_WEIGHT };
+                for &(document, frequency) in &self.name_postings[id as usize] {
+                    let hits = best.entry(document).or_default();
+                    self.offer(&mut hits.name, frequency, id, weight);
+                }
+                for &(document, frequency) in &self.description_postings[id as usize] {
+                    let hits = best.entry(document).or_default();
+                    self.offer(&mut hits.description, frequency, id, weight);
+                }
+            }
+
+            for (&document, hits) in &best {
+                let index = document as usize;
+                if let Some(hit) = &hits.name {
+                    scores[index] += NAME_WEIGHT
+                        * self.saturate(
+                            hit.frequency,
+                            self.name_lengths[index],
+                            self.average_name,
+                            hit.term,
+                        )
+                        * hit.weight;
+                }
+                if let Some(hit) = &hits.description {
+                    scores[index] += self.saturate(
+                        hit.frequency,
+                        self.description_lengths[index],
+                        self.average_description,
+                        hit.term,
+                    ) * hit.weight;
+                }
             }
         }
+
+        let mut scored: Vec<(usize, f64)> = scores
+            .into_iter()
+            .enumerate()
+            .filter(|(_, score)| *score > 0.0)
+            .collect();
 
         // Highest score first; equal scores fall back to document order, which the caller has already
         // made deterministic. A ranking that reorders ties between two calls would make a page of
@@ -128,41 +221,50 @@ impl Ranker {
         scored.into_iter().map(|(index, _)| index).collect()
     }
 
-    /// One query term's contribution to one document.
-    fn term_score(&self, doc: &Doc, term: &str) -> f64 {
-        let name = best_match(&doc.name, term);
-        let description = best_match(&doc.description, term);
-        if name.is_none() && description.is_none() {
-            return 0.0;
-        }
+    /// The terms a query term asks for: itself when it is indexed, otherwise every indexed term that
+    /// starts with it.
+    fn candidates(&self, term: &str) -> Vec<(Term, bool)> {
+        // The exact term *and* its extensions. Returning only the exact one would make `web` stop
+        // finding `webfetch` as soon as some skill is named `web` — the query would silently narrow,
+        // which is the opposite of what a caller typing a prefix expects.
+        let exact = self.index.get(term).copied();
+        let mut candidates: Vec<(Term, bool)> = exact.into_iter().map(|id| (id, true)).collect();
 
-        // The exact term, when there is one, is the term whose statistics the score should use: a
-        // prefix only borrowed the document, it did not define the question.
-        let exact = doc.name.contains_key(term) || doc.description.contains_key(term);
-        let indexed = if exact {
-            term
-        } else {
-            name.or(description).map_or(term, |(indexed, _, _)| indexed)
+        let start = self
+            .sorted
+            .partition_point(|&id| self.texts[id as usize].as_str() < term);
+        for &id in &self.sorted[start..] {
+            if !self.texts[id as usize].starts_with(term) {
+                break;
+            }
+            if Some(id) != exact {
+                candidates.push((id, false));
+            }
+        }
+        candidates
+    }
+
+    /// Keep the stronger hit, breaking ties on the term's text.
+    ///
+    /// The tie-break is not cosmetic: the term selects the document frequency, so choosing one of two
+    /// equal hits by hash order would make the same query rank differently in another process. The
+    /// smaller text wins, which is arbitrary but total.
+    fn offer(&self, slot: &mut Option<Hit>, frequency: u32, term: Term, weight: f64) {
+        let better = match slot {
+            None => true,
+            Some(current) => {
+                f64::from(frequency) > current.frequency
+                    || (f64::from(frequency) == current.frequency
+                        && self.texts[term as usize] < self.texts[current.term as usize])
+            }
         };
-
-        // The discount is applied to the **score**, not to the term frequency: a prefix hit is worth
-        // half an exact one whatever the counts are. Discounting the frequency instead would let a
-        // document that prefixes a term four times outrank a document that says it.
-        let mut score = 0.0;
-        if let Some((_, frequency, exact)) = name {
-            score += NAME_WEIGHT
-                * self.saturate(frequency, doc.name_terms, self.average_name, indexed)
-                * if exact { 1.0 } else { PREFIX_WEIGHT };
+        if better {
+            *slot = Some(Hit {
+                frequency: f64::from(frequency),
+                term,
+                weight,
+            });
         }
-        if let Some((_, frequency, exact)) = description {
-            score += self.saturate(
-                frequency,
-                doc.description_terms,
-                self.average_description,
-                indexed,
-            ) * if exact { 1.0 } else { PREFIX_WEIGHT };
-        }
-        score
     }
 
     /// Okapi's term-frequency half, with the length normalisation and the inverse document frequency
@@ -172,40 +274,85 @@ impl Ranker {
     /// argument is `1 + (N - df + 0.5)/(df + 0.5)`, which exceeds 1 for every `df ≥ 0`. `df ≤ N` is not
     /// enough on its own — with the bare ratio, `df = N` gives `ln(0.5 / (N + 0.5)) < 0`, which would
     /// score a match below zero and hide it from a caller. That `1 +` is load-bearing.
-    fn saturate(&self, term_frequency: f64, length: u32, average: f64, indexed: &str) -> f64 {
-        let documents = self.docs.len() as f64;
-        let document_frequency = f64::from(self.frequency.get(indexed).copied().unwrap_or(0));
+    fn saturate(&self, term_frequency: f64, length: u32, average: f64, term: Term) -> f64 {
+        let documents = self.name_lengths.len() as f64;
+        let document_frequency = f64::from(self.document_frequency[term as usize]);
         let idf = (1.0 + (documents - document_frequency + 0.5) / (document_frequency + 0.5)).ln();
         let normalised = 1.0 - B + B * (f64::from(length) / average);
         idf * (term_frequency * (K1 + 1.0)) / (term_frequency + K1 * normalised)
     }
 }
 
-/// The best match of a query term in one field: the exact term, or the highest-frequency term that
-/// starts with it. The third value says which of the two it was.
-fn best_match<'a>(field: &'a HashMap<String, u32>, term: &str) -> Option<(&'a str, f64, bool)> {
-    if let Some((indexed, frequency)) = field.get_key_value(term) {
-        return Some((indexed.as_str(), f64::from(*frequency), true));
-    }
-    field
-        .iter()
-        .filter(|(indexed, _)| indexed.starts_with(term))
-        // Equal counts are broken on the term. The winner selects the document frequency, so picking
-        // one by hash order would make the same query rank differently in another process — and a
-        // tie-break on the final sort cannot undo a score that was already different.
-        .max_by(|left, right| left.1.cmp(right.1).then_with(|| right.0.cmp(left.0)))
-        .map(|(indexed, &frequency)| (indexed.as_str(), f64::from(frequency), false))
+/// The best hit of one query term in one document, built up across the candidates of a prefix.
+#[derive(Debug, Default)]
+struct Hits {
+    name: Option<Hit>,
+    description: Option<Hit>,
 }
 
-/// Term frequencies for one field, and how many terms it held.
-fn occurrences(text: &str) -> (HashMap<String, u32>, u32) {
-    let mut frequencies: HashMap<String, u32> = HashMap::new();
-    let mut total = 0;
-    for term in tokenize(text) {
-        *frequencies.entry(term).or_insert(0) += 1;
-        total += 1;
+#[derive(Debug)]
+struct Hit {
+    frequency: f64,
+    term: Term,
+    weight: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Field {
+    Name,
+    Description,
+}
+
+/// Accumulates the index while documents are read.
+#[derive(Debug, Default)]
+struct Builder {
+    index: HashMap<String, Term>,
+    texts: Vec<String>,
+    document_frequency: Vec<u32>,
+    name_postings: Vec<Vec<Posting>>,
+    description_postings: Vec<Vec<Posting>>,
+}
+
+impl Builder {
+    /// Intern a term, allocating its slot on first sight.
+    fn term(&mut self, text: &str) -> Term {
+        if let Some(&id) = self.index.get(text) {
+            return id;
+        }
+        let id = self.texts.len() as Term;
+        self.index.insert(text.to_owned(), id);
+        self.texts.push(text.to_owned());
+        self.document_frequency.push(0);
+        self.name_postings.push(Vec::new());
+        self.description_postings.push(Vec::new());
+        id
     }
-    (frequencies, total)
+
+    /// Record one field of one document.
+    fn post(&mut self, tokens: &[String], document: u32, field: Field, seen: &mut Vec<Term>) {
+        let mut ids: Vec<Term> = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            ids.push(self.term(token));
+        }
+        ids.sort_unstable();
+
+        let mut start = 0;
+        while start < ids.len() {
+            let id = ids[start];
+            let mut end = start + 1;
+            while end < ids.len() && ids[end] == id {
+                end += 1;
+            }
+            let frequency = (end - start) as u32;
+            let postings = match field {
+                Field::Name => &mut self.name_postings[id as usize],
+                Field::Description => &mut self.description_postings[id as usize],
+            };
+            postings.push((document, frequency));
+            seen.push(id);
+            start = end;
+        }
+    }
 }
 
 /// Split text into terms: runs of letters and digits, lowercased, plus CJK characters and adjacent

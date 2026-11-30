@@ -138,6 +138,7 @@ fn main() {
             ("every skill matches (one word)", "documents"),
             ("every skill matches (two words)", "tables documents"),
             ("a tenth of the catalogue", "tables 4"),
+            ("a single skill (one exact term)", "0004"),
             ("a name prefix", "skill-04"),
             ("a miss", "kubernetes"),
             ("every skill (empty query, clone only)", ""),
