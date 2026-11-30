@@ -15,6 +15,9 @@
 //! was no implementation at all. It now separates the two lists, and checks something stronger than
 //! either alone: every optional dependency is reachable from a feature, so none of them can be sitting
 //! in the manifest where nobody can turn it on.
+//!
+//! What it deliberately does not do is count the implementations. A number here would be a second fact
+//! to update whenever one is added, in a test whose subject is the core.
 
 #![expect(
     clippy::unwrap_used,
@@ -94,12 +97,18 @@ fn the_core_depends_on_exactly_three_crates() {
     let dependencies = section(&manifest(), "[dependencies]");
     let required: Vec<&Entry> = dependencies.iter().filter(|e| !e.is_optional()).collect();
 
-    // A test that read nothing would pass for the wrong reason, so the parse is checked first: the
-    // optional implementation dependency is present and was recognised as one.
-    assert_eq!(
-        dependencies.len(),
-        EXPECTED.len() + 1,
-        "parsed {:?}",
+    // A test that read nothing would pass for the wrong reason, so the parse is checked first: some
+    // implementation dependency is present and was recognised as one. The count is `>` rather than
+    // `== n + 1` because the number of implementations is not this test's business — a fourth one
+    // would otherwise fail a test about the core, which is the wrong reason to go red.
+    assert!(
+        dependencies.len() > EXPECTED.len(),
+        "parsed no optional dependency: {:?}",
+        dependencies.iter().map(|e| &e.name).collect::<Vec<_>>()
+    );
+    assert!(
+        dependencies.iter().any(Entry::is_optional),
+        "expected an implementation dependency, parsed {:?}",
         dependencies.iter().map(|e| &e.name).collect::<Vec<_>>()
     );
     assert_eq!(required.len(), EXPECTED.len(), "required: {required:?}");

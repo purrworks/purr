@@ -157,15 +157,21 @@ impl Provider {
         self.generator.as_ref()
     }
 
-    /// One call, answered whole, with the shape, options and accounting checked.
+    /// One call, answered whole, with the conversation, shape, options and accounting checked.
+    ///
+    /// The order is the order a caller can act on: the conversation's own structure first, because it
+    /// is wrong whatever driver answers; then the shape this operation cannot honour; then the options
+    /// only this driver can judge; then the answer.
     ///
     /// # Errors
     ///
-    /// The request names an operation rather than a shape (see
+    /// The conversation is not well formed (an unanswered tool call, a part under a role that cannot
+    /// say it), the request names an operation rather than a shape (see
     /// [`crate::inference::Output::is_generation`]), carries an
     /// option the driver does not declare, the provider failed, or the answer contradicts its own
     /// totals.
     pub async fn generate(&self, request: ModelRequest) -> Result<GenerateResponse> {
+        crate::message::validate_well_formed(&request.messages)?;
         generation_output(&request)?;
         accept(&request.options, self.generator.accepts())?;
         let response = self.generator.generate(request).await?;
@@ -173,13 +179,14 @@ impl Provider {
         Ok(response)
     }
 
-    /// One call, answered incrementally, with the assembled answer checked.
+    /// One call, answered incrementally, with the conversation and the assembled answer checked.
     ///
     /// # Errors
     ///
-    /// The request names an operation rather than a shape, carries an unknown option, or the provider
-    /// refused to start.
+    /// The conversation is not well formed, the request names an operation rather than a shape, carries
+    /// an unknown option, or the provider refused to start.
     pub async fn generate_stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>> {
+        crate::message::validate_well_formed(&request.messages)?;
         generation_output(&request)?;
         accept(&request.options, self.generator.accepts())?;
         let stream = self.generator.generate_stream(request).await?;
@@ -384,7 +391,6 @@ mod tests {
     }
 
     struct WideEmbedder;
-
     #[async_trait]
     impl Embedder for WideEmbedder {
         async fn embed(&self, _request: EmbedRequest) -> Result<EmbedResponse> {
@@ -403,6 +409,71 @@ mod tests {
             messages: vec![Message::user("hi")].into(),
             ..ModelRequest::default()
         }
+    }
+
+    /// A driver that records whether it was reached at all.
+    struct Counting(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait]
+    impl Generator for Counting {
+        async fn generate(&self, _request: ModelRequest) -> Result<GenerateResponse> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(answer())
+        }
+
+        async fn generate_stream(&self, _request: ModelRequest) -> Result<Box<dyn Stream>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(Error::internal("no stream"))
+        }
+    }
+
+    /// An assistant turn that asks for a tool, with nothing answering it.
+    fn unanswered_call() -> Arc<[Message]> {
+        let call = crate::message::ToolCall {
+            id: "call_1".to_owned(),
+            name: crate::message::ToolName::new("read").unwrap(),
+            arguments: crate::message::ToolArguments::empty(),
+        };
+        vec![
+            Message::user("read the file"),
+            Message {
+                role: crate::message::Role::Assistant,
+                content: crate::message::Content::new([crate::message::Part::ToolCall { call }]),
+                metadata: None,
+            },
+        ]
+        .into()
+    }
+
+    #[tokio::test]
+    async fn a_conversation_with_an_unanswered_call_is_refused_before_dispatch() {
+        // The provider answers this with a 400 that says "invalid request", naming nothing. The check
+        // exists so the caller is told which message and which call, and so nothing is spent asking.
+        let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = Provider::new(Arc::new(Counting(Arc::clone(&reached))));
+        let mut request = request();
+        request.messages = unanswered_call();
+
+        let error = provider.generate(request).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field, None, "the path is in the message, not a field");
+        assert!(error.message.contains("call_1"), "{error:?}");
+        assert_eq!(
+            reached.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the driver must not see a conversation this malformed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_also_refuses_an_unanswered_call_before_it_opens() {
+        let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = Provider::new(Arc::new(Counting(Arc::clone(&reached))));
+        let mut request = request();
+        request.messages = unanswered_call();
+
+        assert!(provider.generate_stream(request).await.is_err());
+        assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -576,6 +647,7 @@ mod tests {
                 kind: QuestionKind::Choice,
                 text: "which kind is it?".to_owned(),
                 choices: vec!["yes".to_owned(), "no".to_owned()],
+                levels: Vec::new(),
             }],
             options: Options::new(),
         }
@@ -603,6 +675,8 @@ mod tests {
         let provider = Provider::new(Arc::new(Quiet)).with_decider(Arc::new(Judge {
             verdicts: vec![Verdict::Choice {
                 choice: "yes".to_owned(),
+                confidence: None,
+                candidates: Vec::new(),
             }],
         }));
         let response = provider.decide(one_question()).await.unwrap();
@@ -613,7 +687,7 @@ mod tests {
     async fn a_decision_request_with_an_unknown_option_is_refused_before_dispatch() {
         let provider = Provider::new(Arc::new(Quiet)).with_decider(Arc::new(Judge {
             verdicts: vec![Verdict::Refused {
-                reason: "no".to_owned(),
+                reason: Some("no".to_owned()),
             }],
         }));
         let mut request = one_question();
@@ -648,6 +722,8 @@ mod tests {
             // The question asks for a choice; a score is an answer to something else.
             verdicts: vec![Verdict::Score {
                 value: Probability::from_parts(500_000).unwrap(),
+                confidence: None,
+                candidates: Vec::new(),
             }],
         }));
         let error = provider.decide(one_question()).await.unwrap_err();
@@ -660,6 +736,8 @@ mod tests {
         let provider = Provider::new(Arc::new(Quiet)).with_decider(Arc::new(Judge {
             verdicts: vec![Verdict::Choice {
                 choice: "maybe".to_owned(),
+                confidence: None,
+                candidates: Vec::new(),
             }],
         }));
         let error = provider.decide(one_question()).await.unwrap_err();
@@ -671,7 +749,7 @@ mod tests {
     async fn a_refusal_answers_any_kind_of_question() {
         let provider = Provider::new(Arc::new(Quiet)).with_decider(Arc::new(Judge {
             verdicts: vec![Verdict::Refused {
-                reason: "not enough evidence".to_owned(),
+                reason: Some("not enough evidence".to_owned()),
             }],
         }));
         provider.decide(one_question()).await.unwrap();

@@ -3,6 +3,38 @@
 One section per release, newest first. What moved and why, not every commit: a change a
 caller has to act on is named with the shape it changed.
 
+## Unreleased
+
+### Changed
+
+- `Provider::generate` and `Provider::generate_stream` now refuse a conversation that is not well
+  formed — an assistant turn asking for tools that nothing answers, a tool result under a role that
+  cannot carry it. `message::validate_well_formed` existed, was documented as the check before a
+  conversation is forwarded, and was called by nothing; an ill-formed conversation reached the
+  provider and came back as a 400 naming neither the message nor the call. A request that used to be
+  sent and rejected upstream is now refused before dispatch, so this is a behaviour change even
+  though no signature moved. `embed` and `decide` are untouched: neither is a conversation.
+
+- `inference::Verdict`'s `choice` and `score` carry the evidence now: `confidence: Option<Probability>`
+  and `candidates: Vec<Candidate>`. A caller that routes on how close the runner-up came can read it;
+  a driver that dropped it would be reporting a confidence nobody measured.
+- `inference::Verdict::Refused.reason` is `Option<String>`. Some wires say only that the model
+  declined, and a sentence we wrote would be quoted as the model's own.
+- `inference::Question` carries `levels: Vec<String>` for `QuestionKind::Score`. The scale used to be
+  entirely the caller's interpretation, which a provider that requires an ordered list of levels
+  cannot honour.
+
+`DecisionResponse::validate` now also refuses a verdict whose `candidates` name a label the question
+never offered — for a choice against `choices`, for a score against `levels`. A question that declared
+no levels constrains nothing, the same way an empty `Capabilities::inputs` filters nothing.
+
+These are breaking changes for anyone building `Question` or `Verdict` with a struct literal or an
+enum variant; every new field is `#[serde(default)]`, so stored JSON still decodes.
+
+### Added
+
+- `inference::Candidate`: one label a model weighed, and how likely it thought it was.
+
 ## 0.1.0-rc.1
 
 The first release candidate. Everything below is new; there is no earlier version to
