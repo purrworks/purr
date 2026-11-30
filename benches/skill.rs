@@ -40,6 +40,11 @@ struct Root(PathBuf);
 
 impl Root {
     fn new(skills: usize) -> Self {
+        Self::with_body(skills, 400)
+    }
+
+    /// A root whose bodies are `body` bytes: real skills are not all five hundred bytes.
+    fn with_body(skills: usize, body: usize) -> Self {
         // The nonce keeps two concurrent runs from deleting each other's fixture mid-measurement.
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let nonce = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -52,7 +57,7 @@ impl Root {
         for index in 0..skills {
             let directory = path.join(format!("skill-{index:04}"));
             fs::create_dir_all(&directory).expect("a skill directory");
-            fs::write(directory.join("SKILL.md"), manifest(index)).expect("a SKILL.md");
+            fs::write(directory.join("SKILL.md"), manifest(index, body)).expect("a SKILL.md");
         }
         Self(path)
     }
@@ -65,11 +70,11 @@ impl Drop for Root {
 }
 
 /// A body shaped like a real one: a name, a sentence, and a few sentences of body text.
-fn manifest(index: usize) -> String {
+fn manifest(index: usize, body: usize) -> String {
     format!(
         "---\nname: skill-{index:04}\ndescription: Does thing {index} with documents and tables\n\
          metadata:\n  version: 1.{index}\n---\n\n# Skill {index}\n\n{}\n",
-        "Read the input, decide what it is, then write the output. ".repeat(8)
+        "Read the input, decide what it is, then write the output. ".repeat(body / 58 + 1)
     )
 }
 
@@ -95,6 +100,16 @@ fn report(label: &str, elapsed: Duration) {
 }
 
 fn main() {
+    // Bodies cost bytes, and bytes are what a read pays for. Comparing one size at two body lengths
+    // says whether reading only the frontmatter would buy anything.
+    for body in [400, 100_000] {
+        let root = Root::with_body(1000, body);
+        report(
+            &format!("open, 1000 skills, {body}-byte bodies"),
+            time(5, || Directory::open(&root.0).expect("open")),
+        );
+    }
+
     for size in [50, 200, 1000, 5000] {
         let root = Root::new(size);
         let path: &Path = &root.0;

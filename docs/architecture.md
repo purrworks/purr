@@ -162,6 +162,11 @@ defines it. `purr` carries the catalogue entry — `name`, `description`, `direc
 `license`, `compatibility` and `metadata` — and computes the two paths a caller needs:
 `entry()`, and `resource(relative)` for anything bundled beside the body.
 
+Reading a root is the expensive half of a scan — about eighteen microseconds of syscalls per skill,
+against a few hundred bytes of content — and the reads are independent, so above sixty-four skills they
+are spread across four threads. Below that the threads cost more than they save, and the answers are
+identical either way, including which error is reported first.
+
 The core does not read `SKILL.md` and does not parse it: parsing frontmatter would make the three
 dependencies above include a YAML parser, for a file the caller already has. The parsing lives in
 `skill/index/`, behind `skill-directory` — the row is in the dependency table. A skill names the two

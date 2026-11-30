@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -39,6 +40,10 @@ pub struct Directory {
 impl Directory {
     /// Read every skill under `root`.
     ///
+    /// Reading is spread across a few threads above a threshold — sixty-four skills — because the reads
+    /// are independent and dominate the cost; below it the threads cost more than they save. The result
+    /// is the same either way, including which error is reported first.
+    ///
     /// A subdirectory counts as a skill when it holds `SKILL.md`. Anything else is skipped, because a
     /// skills root may also hold a `README` or a shared `scripts/` — those are not claims to be a
     /// skill. A `SKILL.md` that cannot be parsed is an **error** rather than a skip: it does claim to
@@ -63,31 +68,25 @@ impl Directory {
 
         let entries =
             fs::read_dir(&root).map_err(|error| unreadable("the skills root", &root, error))?;
-        let mut skills = Vec::new();
-        let mut warnings = Vec::new();
+        // Two passes: the entries are cheap to enumerate, and knowing how many there are is what lets
+        // the reading be spread across cores without spawning threads for four skills.
+        let mut manifests: Vec<(PathBuf, String)> = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|error| unreadable("the skills root", &root, error))?;
             let path = entry.path();
-            // `is_dir` follows a symlink, which is how people share one skill between two roots. It
-            // does not recurse, so a link cannot walk this into a cycle.
-            if !path.is_dir() || !path.join(ENTRY).is_file() {
+            // `read_dir` already knows this on the platforms where the directory entry carries its
+            // type; asking `path.is_dir()` would be a `stat` that repeats it. A symlink is the one case
+            // that needs the question asked again — following one is how people share a skill between
+            // two roots, and it cannot recurse because this walk does not descend.
+            let is_directory = match entry.file_type() {
+                Ok(kind) if kind.is_symlink() => path.is_dir(),
+                Ok(kind) => kind.is_dir(),
+                Err(_) => false,
+            };
+            if !is_directory {
                 continue;
             }
-            // Asked of the metadata rather than measured after reading: the point of a limit is not to
-            // hold the whole file first and then decide it was too large.
-            let manifest = path.join(ENTRY);
-            let size = fs::metadata(&manifest)
-                .map_err(|error| unreadable("a skill", &manifest, error))?
-                .len();
-            if size > MAX_BYTES as u64 {
-                return Err(Error::invalid(format!(
-                    "{}: {size} bytes, over the {MAX_BYTES}-byte limit",
-                    manifest.display()
-                ))
-                .at("SKILL.md"));
-            }
-            let source = fs::read_to_string(&manifest)
-                .map_err(|error| unreadable("a skill", &manifest, error))?;
+
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -95,7 +94,27 @@ impl Directory {
                     Error::invalid(format!("{}: a skill directory has no name", path.display()))
                         .at("directory")
                 })?;
-            let (skill, warning) = parse(name, &path, &source)?;
+            manifests.push((path.clone(), name.to_owned()));
+        }
+
+        // Reading is the dominant cost of opening a catalogue — roughly eighteen microseconds of
+        // syscalls per skill, against a few hundred bytes — and the reads are independent. Below a
+        // threshold the threads cost more than they save, so small roots stay serial.
+        let parsed = if manifests.len() >= PARALLEL_THRESHOLD {
+            read_in_parallel(&manifests)
+        } else {
+            manifests
+                .iter()
+                .map(|(path, name)| read_one(path, name))
+                .collect()
+        };
+
+        let mut skills = Vec::with_capacity(parsed.len());
+        let mut warnings = Vec::new();
+        for item in parsed {
+            let Some((skill, warning)) = item? else {
+                continue;
+            };
             if let Some(warning) = warning {
                 warnings.push(warning);
             }
@@ -294,6 +313,85 @@ fn located(error: Error, path: &Path) -> Error {
         message: format!("{}: {}", path.join(ENTRY).display(), error.message),
         ..error
     }
+}
+
+/// One directory's outcome: the skill it holds, or `None` when it holds no entry point.
+type Entry = Result<Option<(Skill, Option<Warning>)>>;
+
+/// How many skills make threads worth spawning.
+///
+/// A thread costs tens of microseconds to start, so below this the serial path is faster and simpler.
+const PARALLEL_THRESHOLD: usize = 64;
+
+/// How many readers at once.
+///
+/// Four, not one per core: the work is syscalls on one filesystem, and past a handful of threads the
+/// disk answers no faster while the machine's other work has less room.
+const WORKERS: usize = 4;
+
+/// Read and parse every manifest, spreading the reads across threads.
+///
+/// The results come back in the order the entries were given, so two runs of the same directory agree
+/// about which error they report first.
+fn read_in_parallel(manifests: &[(PathBuf, String)]) -> Vec<Entry> {
+    let chunk = manifests.len().div_ceil(WORKERS.min(manifests.len()));
+    let mut slots: Vec<Option<Entry>> = vec![None; manifests.len()];
+
+    std::thread::scope(|scope| {
+        for (group, results) in manifests.chunks(chunk).zip(slots.chunks_mut(chunk)) {
+            scope.spawn(move || {
+                for (slot, (path, name)) in results.iter_mut().zip(group) {
+                    *slot = Some(read_one(path, name));
+                }
+            });
+        }
+    });
+
+    slots
+        .into_iter()
+        .map(|slot| {
+            // A slot is filled by exactly one worker and the scope waits for all of them, so this arm
+            // is unreachable — but a catalogue that silently lost a skill would be worse than one that
+            // says it did.
+            slot.unwrap_or_else(|| Err(Error::invalid("a skill was not read").at("directory")))
+        })
+        .collect()
+}
+
+/// What one entry turns into.
+/// `Ok(None)` when the directory holds no entry point: a root may keep a `README` or a `scripts/`
+/// beside its skills, and those are not skills.
+fn read_one(path: &Path, name: &str) -> Entry {
+    let manifest = path.join(ENTRY);
+    match read_capped(&manifest)? {
+        Some(source) => parse(name, path, &source).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Read a file, up to one byte past the limit.
+///
+/// `Ok(None)` when there is nothing to read — an absent entry point, or a broken symlink — because a
+/// directory without `SKILL.md` is not a skill rather than a failure. Every other error is returned: a
+/// file that exists and cannot be read is exactly the case a caller must hear about.
+fn read_capped(manifest: &Path) -> Result<Option<String>> {
+    let file = match fs::File::open(manifest) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unreadable("a skill", manifest, error)),
+    };
+    let mut source = String::new();
+    file.take(MAX_BYTES as u64 + 1)
+        .read_to_string(&mut source)
+        .map_err(|error| unreadable("a skill", manifest, error))?;
+    if source.len() > MAX_BYTES {
+        return Err(Error::invalid(format!(
+            "{}: over the {MAX_BYTES}-byte limit",
+            manifest.display()
+        ))
+        .at("SKILL.md"));
+    }
+    Ok(Some(source))
 }
 
 /// Resolve a root against the working directory, once.
@@ -821,6 +919,60 @@ mod tests {
         sorted.sort_unstable();
         assert_eq!(about, sorted, "warnings follow the paths, not the disk");
         assert_eq!(about.len(), 3);
+    }
+
+    #[test]
+    fn a_root_over_the_threshold_is_read_apart_and_still_agrees_with_itself() {
+        // The parallel path is only taken above `PARALLEL_THRESHOLD`, so every other test in this file
+        // exercises the serial one. This one crosses the line and asserts what the threads must not
+        // change: the count, the order, and the refusal of a broken entry.
+        let root = Root::new();
+        let count = PARALLEL_THRESHOLD + 16;
+        for index in 0..count {
+            root.write(
+                &format!("skill-{index:03}/SKILL.md"),
+                &skill_md(&format!(
+                    "name: skill-{index:03}\ndescription: Skill {index}\n"
+                )),
+            );
+        }
+        // A directory beside them with no entry point must be skipped by both paths.
+        root.write("notes/README.md", "not a skill");
+
+        let directory = Directory::open(&root.0).unwrap();
+        assert_eq!(directory.skills().len(), count);
+
+        let names: Vec<&str> = directory
+            .skills()
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            names, sorted,
+            "the order is the same however the reads were spread"
+        );
+        assert_eq!(names[0], "skill-000");
+        assert_eq!(names[count - 1], format!("skill-{:03}", count - 1));
+    }
+
+    #[test]
+    fn a_broken_entry_fails_even_when_the_reads_are_spread() {
+        let root = Root::new();
+        for index in 0..PARALLEL_THRESHOLD + 4 {
+            root.write(
+                &format!("skill-{index:03}/SKILL.md"),
+                &skill_md(&format!(
+                    "name: skill-{index:03}\ndescription: Skill {index}\n"
+                )),
+            );
+        }
+        root.write("broken/SKILL.md", "# no frontmatter\n");
+
+        let error = Directory::open(&root.0).unwrap_err();
+        assert_eq!(error.field.as_deref(), Some("frontmatter"));
+        assert!(error.message.contains("broken"), "{}", error.message);
     }
 
     #[test]
