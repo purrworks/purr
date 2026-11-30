@@ -20,7 +20,8 @@
 
 目前真正带着两个：`skill-directory`，从 `SKILL.md` 目录读出的一份目录册；以及 `openai`，走
 OpenAI responses 面回答一个文本回合、在图像端点上生成或修改一张图、在音频端点合成语音或
-转写一段录音的驱动。`sandbox/host/` 是宿主写出来以后该放的地方。
+转写一段录音、在 `POST /embeddings` 上把一批文档变成向量的驱动。`sandbox/host/` 是宿主写出来
+以后该放的地方。
 
 ## 模块
 

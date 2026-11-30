@@ -28,6 +28,8 @@ pub(crate) enum Resource {
     AudioSpeech,
     /// `POST /audio/transcriptions`
     AudioTranscriptions,
+    /// `POST /embeddings`
+    Embeddings,
 }
 
 impl Resource {
@@ -39,6 +41,7 @@ impl Resource {
             Self::ImageEdits => "images/edits",
             Self::AudioSpeech => "audio/speech",
             Self::AudioTranscriptions => "audio/transcriptions",
+            Self::Embeddings => "embeddings",
         }
     }
 }
@@ -362,6 +365,14 @@ mod tests {
         assert_eq!(
             endpoint.url(Resource::AudioTranscriptions),
             "https://api.openai.com/v1/audio/transcriptions"
+        );
+    }
+
+    #[test]
+    fn the_embedding_route_hangs_off_the_same_prefix_as_every_other_one() {
+        assert_eq!(
+            Endpoint::OpenAi.url(Resource::Embeddings),
+            "https://api.openai.com/v1/embeddings"
         );
     }
 

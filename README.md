@@ -23,8 +23,9 @@ sandbox host binds a platform, and neither leaks into the other.
 
 Two ship today: `skill-directory`, a catalogue read from a directory of `SKILL.md`
 files, and `openai`, a driver that answers a text turn over the OpenAI responses surface,
-an image over its image endpoints, and speech or a transcript over its audio ones.
-`sandbox/host/` is where a host goes once one is written.
+an image over its image endpoints, speech or a transcript over its audio ones, and a
+batch of documents into vectors over its embeddings endpoint. `sandbox/host/` is where a
+host goes once one is written.
 
 ## The modules
 

@@ -92,7 +92,7 @@ routes it actually answers:
 
 ```text
 skill/index/         directory         a catalogue built by walking a directory
-inference/driver/    openai            a text turn (whole or streamed), an image, and audio
+inference/driver/    openai            a text turn (whole or streamed), an image, audio, and vectors
 ```
 
 Two ship today. `openai` is one vendor, and its own directory grows one route at a time; the routes
@@ -146,9 +146,10 @@ implements one lives in `inference/driver/` behind a feature. What is absent is 
 client that arrives whether or not a caller asked for it, because then every build
 would carry a vendor's interface and every audit would include it. One driver exists —
 `openai`: a text turn over `POST /responses`, whole or streamed; an image over
-`POST /images/generations` and `/images/edits`; and speech and a transcript over
-`POST /audio/speech` and `/audio/transcriptions`. Its other routes arrive as their own option
-types, in the same directory, one at a time.
+`POST /images/generations` and `/images/edits`; speech and a transcript over
+`POST /audio/speech` and `/audio/transcriptions`; and a batch of documents into vectors over
+`POST /embeddings`. Its remaining route — decisions — arrives as its own option type, in the same
+directory.
 
 ## One vocabulary, and the check that replaces a type
 

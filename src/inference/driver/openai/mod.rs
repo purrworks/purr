@@ -11,9 +11,10 @@
 //! | an edited image | [`ImageEditOptions`] | `POST /images/edits` |
 //! | speech | [`AudioSpeechOptions`] | `POST /audio/speech` |
 //! | a transcript | [`AudioTranscriptionOptions`] | `POST /audio/transcriptions` |
+//! | a batch of documents | [`EmbeddingsOptions`] | `POST /embeddings`, through [`Embedder`] |
 //!
-//! The remaining routes of this driver — embeddings and decisions — arrive with their own option
-//! types, which are what selects them.
+//! The remaining route of this driver — decisions — arrives with its own option type, which is what
+//! selects it.
 //!
 //! # Building one
 //!
@@ -40,6 +41,7 @@
 
 mod audio;
 mod config;
+mod embeddings;
 mod http;
 mod images;
 mod responses;
@@ -49,6 +51,7 @@ pub use audio::{
     TranscriptionResponseFormat, Voice,
 };
 pub use config::{Auth, Azure, Config, Endpoint};
+pub use embeddings::EmbeddingsOptions;
 pub use images::{
     ImageBackground, ImageEditOptions, ImageModeration, ImageOutputFormat, ImageQuality,
     ImagesOptions, InputFidelity,
@@ -67,8 +70,8 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::{
-    GenerateResponse, Generator, ModelRef, ModelRequest, Output, Provider, ProviderOptions, Stream,
-    driver::openai::config::Resource,
+    EmbedRequest, EmbedResponse, Embedder, GenerateResponse, Generator, ModelRef, ModelRequest,
+    Output, Provider, ProviderOptions, Stream, driver::openai::config::Resource,
 };
 
 /// One endpoint, one credential, and the deadlines between them.
@@ -160,11 +163,52 @@ impl Driver {
         images::parse(&body, &prepared.model, request_id, format)
     }
 
-    /// The generator and the operations this driver serves, assembled into the door an application
+    /// The generator and the embedder this driver serves, assembled into the door an application
     /// calls.
     #[must_use]
     pub fn provider(&self) -> Provider {
-        Provider::new(Arc::new(self.clone()))
+        Provider::new(Arc::new(self.clone())).with_embedder(Arc::new(self.clone()))
+    }
+
+    /// One `POST /embeddings`, whole.
+    async fn vectors(&self, request: EmbedRequest) -> Result<EmbedResponse> {
+        let options = request
+            .options
+            .get::<EmbeddingsOptions>()
+            .cloned()
+            .unwrap_or_default();
+        let prepared = embeddings::build(&request, &self.config, &options)?;
+        let url = self.config.endpoint.url(Resource::Embeddings);
+
+        let response = self
+            .agent
+            .post(url)
+            .headers(self.header_map()?)
+            .json(&prepared.body)
+            .send()
+            .await
+            .map_err(transport)?;
+        let status = response.status();
+        let request_id = header(&response, "x-request-id");
+        let retry_after = header(&response, "retry-after");
+        let text = response.text().await.map_err(transport)?;
+        if !status.is_success() {
+            let mut error = http::status_error(status.as_u16(), &text);
+            if let Some(delay) =
+                retry_after.and_then(|value| http::retry_after_millis(&value, now()))
+            {
+                error = error.retry_after(delay);
+            }
+            return Err(error);
+        }
+        let body: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+            Error::new(
+                ErrorKind::Unusable,
+                format!("the embedding answer is not JSON: {error}"),
+            )
+            .at("body")
+        })?;
+        embeddings::parse(&body, self.config.vendor(), &prepared.model, request_id)
     }
 
     /// One `POST /audio/speech`, whole: the clip is the answer.
@@ -358,6 +402,17 @@ impl Driver {
 }
 
 #[async_trait]
+impl Embedder for Driver {
+    fn accepts(&self) -> &'static [&'static str] {
+        EMBED_ACCEPTS
+    }
+
+    async fn embed(&self, request: EmbedRequest) -> Result<EmbedResponse> {
+        self.vectors(request).await
+    }
+}
+
+#[async_trait]
 impl Generator for Driver {
     fn accepts(&self) -> &'static [&'static str] {
         ACCEPTS
@@ -463,7 +518,7 @@ fn produces(output: Option<Output>, shape: Output) -> Result<()> {
     }
 }
 
-/// The routes this driver serves.
+/// The routes this driver's generator serves.
 const ACCEPTS: &[&str] = &[
     ResponsesOptions::ID,
     ImagesOptions::ID,
@@ -471,6 +526,12 @@ const ACCEPTS: &[&str] = &[
     AudioSpeechOptions::ID,
     AudioTranscriptionOptions::ID,
 ];
+
+/// The options this driver's embedder serves.
+///
+/// Not in [`ACCEPTS`]: an embedding is not a generation call, so a request carrying these options is
+/// one the generator must still refuse.
+const EMBED_ACCEPTS: &[&str] = &[EmbeddingsOptions::ID];
 
 /// One route, chosen before dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -487,11 +548,19 @@ enum Route {
     Transcription,
 }
 
+/// The model a generation request resolves to, refusing a name this driver cannot route.
+///
+/// The conversation's wrapper around [`resolve_model`], so that every route that carries one reaches
+/// the same vendor check.
+pub(crate) fn model_of(request: &ModelRequest, config: &Config) -> Result<ModelRef> {
+    resolve_model(request.model.as_ref(), config)
+}
+
 /// The model a call resolves to, refusing a name this driver cannot route.
 ///
 /// Shared by every route: the vendor half of a `ModelRef` is what says this driver was meant at all.
-pub(crate) fn model_of(request: &ModelRequest, config: &Config) -> Result<ModelRef> {
-    let model = match &request.model {
+pub(crate) fn resolve_model(model: Option<&ModelRef>, config: &Config) -> Result<ModelRef> {
+    let model = match model {
         Some(model) => model.clone(),
         None => {
             let id = config.default_model.as_ref().ok_or_else(|| {
@@ -625,6 +694,12 @@ mod tests {
                 AudioSpeechOptions::ID,
                 AudioTranscriptionOptions::ID
             ]
+        );
+        let embedder: &dyn Embedder = &built;
+        assert_eq!(
+            embedder.accepts(),
+            &[EmbeddingsOptions::ID],
+            "the embedder declares the one route it serves, and the generator does not claim it"
         );
     }
 

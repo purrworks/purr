@@ -73,8 +73,19 @@ enum variant; every new field is `#[serde(default)]`, so stored JSON still decod
   Neither route streams: each has its own dialect to parse, so `generate_stream` says that rather
   than quietly returning the whole answer.
 
-Embeddings and decisions are not in this release: each route arrives with its own option type, and one
-that is absent is absent from the public surface rather than a stub answering `Unsupported`.
+- One embedding route: `EmbeddingsOptions` for `POST /embeddings`, served through `Embedder` rather
+  than the generator's door, because a batch of documents is not a conversation. A document is read
+  as its text parts and anything else is refused at `input[i]` — this endpoint embeds text, and
+  flattening an image into its caption would be a request the caller did not make — and an empty
+  batch is refused before dispatch, because the door compares vectors with documents and zero of each
+  agrees. The vectors are sorted by the wire's `index` before they are returned, because
+  `EmbedResponse::vectors` promises input order and the wire does not; `usage.prompt_tokens` becomes
+  `input_tokens`, with no completion tokens and no price, since this endpoint reports neither.
+  `encoding_format` is fixed to `float`: asking for `base64` would only mean decoding the same
+  floats on the way in.
+
+Decisions are not in this release: that route arrives with its own option type, and one that is
+absent is absent from the public surface rather than a stub answering `Unsupported`.
 
 ## 0.1.0-rc.1
 
