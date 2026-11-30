@@ -98,7 +98,7 @@ impl Driver {
 
     /// One `POST /responses`, whole.
     async fn answer(&self, request: ModelRequest) -> Result<GenerateResponse> {
-        let prepared = responses::request::build(&request, &self.config)?;
+        let prepared = responses::request::build(&request, &self.config, false)?;
         let url = self.config.endpoint.url(Resource::Responses);
 
         let response = self
@@ -142,6 +142,47 @@ impl Driver {
         Ok(answer)
     }
 
+    /// One `POST /responses`, as it arrives.
+    async fn stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>> {
+        let prepared = responses::request::build(&request, &self.config, true)?;
+        let url = self.config.endpoint.url(Resource::Responses);
+
+        let response = self
+            .agent
+            .post(url)
+            .headers(self.header_map()?)
+            .header("accept", "text/event-stream")
+            .json(&prepared.body)
+            .send()
+            .await
+            .map_err(transport)?;
+        let status = response.status();
+        let request_id = header(&response, "x-request-id");
+        let retry_after = header(&response, "retry-after");
+        if !status.is_success() {
+            let text = response.text().await.map_err(transport)?;
+            let mut error = http::status_error(status.as_u16(), &text);
+            if let Some(delay) =
+                retry_after.and_then(|value| http::retry_after_millis(&value, now()))
+            {
+                error = error.retry_after(delay);
+            }
+            return Err(error);
+        }
+
+        let assembler = responses::stream::Assembler::new(
+            self.config.vendor(),
+            prepared.model,
+            request_id,
+            prepared.warnings,
+        );
+        Ok(Box::new(responses::stream::ResponseStream::new(
+            assembler,
+            response,
+            self.config.stream_idle_timeout,
+        )))
+    }
+
     /// The headers every request carries.
     fn header_map(&self) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
@@ -170,10 +211,8 @@ impl Generator for Driver {
         self.answer(request).await
     }
 
-    async fn generate_stream(&self, _request: ModelRequest) -> Result<Box<dyn Stream>> {
-        Err(Error::unsupported(
-            "this driver does not stream yet: the terminal-event assembler lands next",
-        ))
+    async fn generate_stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>> {
+        self.stream(request).await
     }
 }
 

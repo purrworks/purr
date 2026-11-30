@@ -30,7 +30,10 @@ pub(crate) struct Prepared {
 }
 
 /// Build the body for one call.
-pub(crate) fn build(request: &ModelRequest, config: &Config) -> Result<Prepared> {
+///
+/// `streaming` sets `stream: true`; the absent spelling is the wire's default and is what a whole
+/// answer sends, so a caller who is not streaming does not ask for a stream it will not read.
+pub(crate) fn build(request: &ModelRequest, config: &Config, streaming: bool) -> Result<Prepared> {
     let model = model_of(request, config)?;
     let options = request.options.get::<ResponsesOptions>();
     let (items, warnings) = input::items(&request.messages)?;
@@ -86,6 +89,9 @@ pub(crate) fn build(request: &ModelRequest, config: &Config) -> Result<Prepared>
     }
 
     body.insert("store".to_owned(), json!(store));
+    if streaming {
+        body.insert("stream".to_owned(), json!(true));
+    }
     if !include.is_empty() {
         body.insert(
             "include".to_owned(),
@@ -434,7 +440,7 @@ mod tests {
     }
 
     fn body(request: &ModelRequest) -> Value {
-        build(request, &config()).unwrap().body
+        build(request, &config(), false).unwrap().body
     }
 
     #[test]
@@ -564,6 +570,7 @@ mod tests {
                 },
             ]),
             &config(),
+            false,
         )
         .unwrap();
         assert_eq!(prepared.warnings.len(), 1);
@@ -720,7 +727,7 @@ mod tests {
     fn a_model_naming_another_vendor_is_refused_by_field() {
         let mut request = request(vec![Message::user("hi")]);
         request.model = Some(ModelRef::new("anthropic/claude").unwrap());
-        let error = build(&request, &config()).unwrap_err();
+        let error = build(&request, &config(), false).unwrap_err();
         assert_eq!(error.kind, crate::ErrorKind::Invalid);
         assert_eq!(error.field.as_deref(), Some("model"));
     }
@@ -731,7 +738,7 @@ mod tests {
         fallback.default_model = Some(crate::inference::ModelId::new("gpt-5-mini").unwrap());
         let mut unnamed = request(vec![Message::user("hi")]);
         unnamed.model = None;
-        let prepared = build(&unnamed, &fallback).unwrap();
+        let prepared = build(&unnamed, &fallback, false).unwrap();
         assert_eq!(prepared.body["model"], "gpt-5-mini");
         assert_eq!(
             prepared.model.as_str(),
@@ -741,7 +748,7 @@ mod tests {
 
         let mut request = request(vec![Message::user("hi")]);
         request.model = None;
-        let error = build(&request, &config()).unwrap_err();
+        let error = build(&request, &config(), false).unwrap_err();
         assert_eq!(error.field.as_deref(), Some("model"));
     }
 
@@ -761,6 +768,7 @@ mod tests {
                 metadata: None,
             }]),
             &config(),
+            false,
         )
         .unwrap_err();
         assert_eq!(error.kind, crate::ErrorKind::Unsupported);
@@ -791,7 +799,7 @@ mod tests {
         // builder does not quietly look at a bag it was not given a type for.
         let body = body(&request(vec![Message::user("hi")]));
         assert!(body["options"].is_null());
-        let prepared = build(&request(vec![Message::user("hi")]), &config()).unwrap();
+        let prepared = build(&request(vec![Message::user("hi")]), &config(), false).unwrap();
         assert!(prepared.warnings.is_empty());
     }
 

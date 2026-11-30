@@ -46,9 +46,16 @@ enum variant; every new field is `#[serde(default)]`, so stored JSON still decod
   without both its id and its encrypted content is dropped with a warning, because replaying half of
   one is a request the provider rejects.
 
-Streaming, images, edits, speech, transcription, embeddings and decisions are not in this release:
-`generate_stream` answers `Unsupported` rather than pretending, and each route arrives with its own
-option type.
+- `generate_stream` for the same route: `Start`, `Text`, `Reasoning`, `ToolCall` and `End` as they
+  arrive, and an answer taken from the terminal event rather than assembled from the fragments — so
+  what `result()` returns is the value the non-streaming call would have returned. An event this
+  driver does not read is skipped, which is safe only because the terminal object is the answer. A
+  stream that goes quiet for the idle window is `Timeout`; one that ends without a terminal event is
+  `Truncated`; one that produced an error reports that error rather than the truncation behind it.
+
+Images, edits, speech, transcription, embeddings and decisions are not in this release: each route
+arrives with its own option type, and one that is absent is absent from the public surface rather than
+a stub answering `Unsupported`.
 
 ## 0.1.0-rc.1
 

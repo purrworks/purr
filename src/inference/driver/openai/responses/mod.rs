@@ -8,6 +8,7 @@ mod input;
 mod options;
 pub(crate) mod request;
 pub(crate) mod response;
+pub(crate) mod stream;
 
 pub use options::{
     HostedTool, Include, PromptCacheMode, PromptCacheTtl, PromptTemplate, ReasoningEffort,

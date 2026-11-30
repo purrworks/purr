@@ -145,7 +145,7 @@ An application that needs them builds them.
 implements one lives in `inference/driver/` behind a feature. What is absent is a
 client that arrives whether or not a caller asked for it, because then every build
 would carry a vendor's interface and every audit would include it. One driver exists —
-`openai` — and it answers a text turn: `POST /responses`, whole or not at all. Its other
+`openai` — and it answers a text turn: `POST /responses`, whole or streamed. Its other
 routes arrive as their own option types, in the same directory, one at a time.
 
 ## One vocabulary, and the check that replaces a type
