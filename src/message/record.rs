@@ -36,7 +36,7 @@ pub struct Message {
 
 /// Message-scoped annotation.
 ///
-/// Typed where purr has a meaning for the field, an attribute map where it does not. `purr` stores
+/// Typed where purr-kit has a meaning for the field, an attribute map where it does not. `purr-kit` stores
 /// and forwards this; it never reads inside, which is what makes an untyped map acceptable here and
 /// unacceptable in a field something branches on.
 ///

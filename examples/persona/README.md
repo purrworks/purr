@@ -1,10 +1,10 @@
 # persona
 
-The acceptance example for purr: a working persona agent written entirely on the
+The acceptance example for purr-kit: a working persona agent written entirely on the
 application side.
 
-Nothing in this directory will call a loop inside `purr`, because there is no loop
-in `purr`. The example owns the conversation, builds each `ModelRequest`, calls a
+Nothing in this directory will call a loop inside `purr-kit`, because there is no loop
+in `purr-kit`. The example owns the conversation, builds each `ModelRequest`, calls a
 provider, and dispatches whatever tool calls come back.
 
 Until the crate exists this is a specification. The milestones that fill it in are
@@ -16,7 +16,7 @@ in `docs/plans/01-foundation.md`, which is not published.
    generated for it.
 2. **Tools are the application's.** One tool reads a file through its own file capability, one
    calls a model through the `models` capability. Neither is registered anywhere
-   inside `purr`.
+   inside `purr-kit`.
 3. **The loop is four steps.** Build a `ModelRequest`, call `Provider::generate`,
    turn each `ToolCall` into a `ToolResult`, append both and repeat. Written once,
    in this example.

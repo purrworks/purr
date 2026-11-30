@@ -34,8 +34,8 @@ use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use purr::skill::index::{Directory, Live};
-use purr::skill::{Query, SkillIndex};
+use purr_kit::skill::index::{Directory, Live};
+use purr_kit::skill::{Query, SkillIndex};
 
 /// A directory that removes itself.
 struct Root(PathBuf);
@@ -51,7 +51,7 @@ impl Root {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let nonce = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "purr-bench-{}-{nonce}-{skills}",
+            "purr-kit-bench-{}-{nonce}-{skills}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&path);

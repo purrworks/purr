@@ -1,12 +1,12 @@
 [package]
-name = "purr"
+name = "purr-kit"
 version = "0.0.1"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
 description = "A little kit for agents with claws"
-repository = "https://github.com/purrworks/purr"
-documentation = "https://docs.rs/purr"
+repository = "https://github.com/purrworks/purr-kit"
+documentation = "https://docs.rs/purr-kit"
 
 # The core needs nothing else. An implementation is a name a caller writes down, and `dep:` keeps one that
 # is not enabled out of the dependency graph entirely — so `cargo tree` answers "what did I bring

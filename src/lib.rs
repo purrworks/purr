@@ -1,6 +1,6 @@
 //! A little kit for agents with claws.
 //!
-//! `purr` supplies the pieces an application needs to assemble its own agent, and nothing that
+//! `purr-kit` supplies the pieces an application needs to assemble its own agent, and nothing that
 //! assembles one for it.
 //!
 //! | Module | What it covers |

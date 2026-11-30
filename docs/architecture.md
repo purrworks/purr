@@ -5,12 +5,12 @@
   <a href="CN/architecture.md">简体中文</a>
 </p>
 
-purr is an SDK for applications that assemble their own agents. It covers four
+purr-kit is an SDK for applications that assemble their own agents. It covers four
 things: calling a model, describing and running a tool, confining what a tool may
 touch, and offering reusable instructions.
 
 There is no loop, no daemon, no storage and no session. The application owns the
-conversation and decides when to call a model or run a tool. purr supplies the
+conversation and decides when to call a model or run a tool. purr-kit supplies the
 types, the seams, and — in the features a caller enables — the implementations that
 make them usable.
 
@@ -127,7 +127,7 @@ A lower module that calls a higher one makes the higher one impossible to replac
 stop: these are application policy. Building the loop from `ModelRequest`,
 `GenerateResponse` and `ToolResult` takes a few dozen lines.
 
-**Storage.** purr keeps nothing. Where the conversation lives is the caller's
+**Storage.** purr-kit keeps nothing. Where the conversation lives is the caller's
 decision.
 
 **Sessions and permissions.** There is no tenant, principal, envelope or budget.
@@ -159,7 +159,7 @@ link between them — and a kind added to one silently went uncounted by the oth
 ## Skills
 
 A skill is a directory whose entry point is `SKILL.md`, as the published Agent Skills specification
-defines it. `purr` carries the catalogue entry — `name`, `description`, `directory`, and the optional
+defines it. `purr-kit` carries the catalogue entry — `name`, `description`, `directory`, and the optional
 `license`, `compatibility` and `metadata` — and computes the two paths a caller needs:
 `entry()`, and `resource(relative)` for anything bundled beside the body.
 
@@ -302,7 +302,7 @@ A `Session` owns one process: its output cursor, its exit, and the handle that e
 it. The `SessionManager` is the caller's own handle: the caller opens it, holds it,
 and closes it when the boundary is done. There is no tool-facing view of a manager
 yet — no narrowed handle that offers only "start" — because a narrowed handle is a
-capability, and purr does not ship one until the handle it hands out is one that
+capability, and purr-kit does not ship one until the handle it hands out is one that
 stays closed. So a tool cannot reach a process at all for now.
 
 A backend serves one confinement at a time and reports what it can enforce.
@@ -316,7 +316,7 @@ that asked and passed.
 ## Tools
 
 A capability is a name and a value. The name is what a tool declares; the value is
-the object behind it. purr ships **none**: which capabilities exist is the
+the object behind it. purr-kit ships **none**: which capabilities exist is the
 application's decision, because a capability is a handle into the application's own
 world, and a crate that listed them would be inventing an inventory it cannot see.
 An application adds one by implementing `Capability` for the trait it defines, and

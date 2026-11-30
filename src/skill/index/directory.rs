@@ -637,7 +637,7 @@ mod tests {
         fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let path = std::env::temp_dir().join(format!(
-                "purr-skills-{}-{}",
+                "purr-kit-skills-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
@@ -1028,14 +1028,14 @@ mod tests {
     fn a_missing_root_is_not_found_rather_than_invalid() {
         // A program branches on `kind`: a mount that is missing is worth retrying once the environment
         // is fixed, a malformed file is not.
-        let error = Directory::open("/nonexistent/purr/skills").unwrap_err();
+        let error = Directory::open("/nonexistent/purr-kit/skills").unwrap_err();
         assert_eq!(error.kind, crate::error::ErrorKind::NotFound);
         assert_eq!(error.field.as_deref(), Some("directory"));
     }
 
     #[test]
     fn a_missing_root_is_an_error_not_an_empty_catalogue() {
-        let error = Directory::open("/nonexistent/purr/skills").unwrap_err();
+        let error = Directory::open("/nonexistent/purr-kit/skills").unwrap_err();
         assert_eq!(error.field.as_deref(), Some("directory"));
     }
 
