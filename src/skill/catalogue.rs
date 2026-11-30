@@ -91,12 +91,12 @@ impl<'a> Query<'a> {
 /// A prompt renders the catalogue on every turn, so a caller loads it once and holds it:
 ///
 /// ```
-/// # use purr::skill::{Query, Skill, SkillIndex};
+/// # use purr_kit::skill::{Query, Skill, SkillIndex};
 /// # struct Any;
 /// # impl SkillIndex for Any {
-/// #     fn search(&self, _: Query<'_>) -> purr::Result<Vec<Skill>> { Ok(Vec::new()) }
+/// #     fn search(&self, _: Query<'_>) -> purr_kit::Result<Vec<Skill>> { Ok(Vec::new()) }
 /// # }
-/// # fn run(index: &Any) -> purr::Result<()> {
+/// # fn run(index: &Any) -> purr_kit::Result<()> {
 /// let catalogue = index.list()?;                 // once
 /// for skill in &catalogue {                      // every turn: no query, no IO
 ///     let _ = (&skill.name, &skill.description);

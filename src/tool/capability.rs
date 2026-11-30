@@ -2,7 +2,7 @@
 //!
 //! A capability is **a name and a value**. The name is what a tool declares in
 //! [`Tool::needs`](super::Tool::needs); the value is the object behind it. The name is a `const` on
-//! a trait, so a capability purr does not ship is added by implementing [`Capability`] where the
+//! a trait, so a capability purr-kit does not ship is added by implementing [`Capability`] where the
 //! object is defined, and this crate is not changed. Nothing here is an enum, which is what keeps
 //! that true.
 //!
@@ -27,7 +27,7 @@ use crate::error::{Error, ErrorKind, Result};
 ///
 /// A trait rather than an enum, and with no implementation in this crate: *which* capabilities exist
 /// is the application's decision, because a capability is a handle into the application's own world.
-/// purr supplies the mechanism — a typed slot a tool can read — and no opinion about what goes in it.
+/// purr-kit supplies the mechanism — a typed slot a tool can read — and no opinion about what goes in it.
 ///
 /// Implementing it is one line:
 ///
@@ -78,7 +78,7 @@ impl CapSet {
     /// Fill one capability, replacing whatever was under the same name.
     ///
     /// Keyed by [`Capability::NAME`], which is a literal in the crate that defines the capability, so
-    /// there is no syntax to get wrong: a name is either the one purr publishes or the one the
+    /// there is no syntax to get wrong: a name is either the one purr-kit publishes or the one the
     /// application wrote down.
     pub fn provide<T: Capability + ?Sized>(&mut self, value: Arc<T>) -> &mut Self {
         self.slots.insert(T::NAME, Arc::new(Slot(value)));
@@ -162,7 +162,7 @@ impl Allow {
 /// A borrowed, narrowed read view over a [`CapSet`].
 ///
 /// `get::<T>()` rather than one accessor per capability: the type asked for decides which slot is
-/// read, so this one shape serves the three capabilities purr ships and the ones it has never heard
+/// read, so this one shape serves the three capabilities purr-kit ships and the ones it has never heard
 /// of.
 #[derive(Clone, Copy)]
 pub struct CapView<'a> {

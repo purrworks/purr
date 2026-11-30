@@ -5,7 +5,7 @@ gate fails.
 
 ## What this repository is
 
-`purr` is a Rust library of building blocks for applications that build their own agents: messages,
+`purr-kit` is a Rust library of building blocks for applications that build their own agents: messages,
 model calls, tools, sandboxed execution and skills. It is a kit, not a runtime; the application owns
 the conversation and decides when to call a model or run a tool.
 

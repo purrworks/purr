@@ -32,7 +32,7 @@ pub struct Skill {
     /// Rooted is `has_root()`, not `is_absolute()`: the latter insists on a drive prefix and would
     /// reject `/srv/skills/review` on Windows, which names a place just as well as it does elsewhere.
     ///
-    /// `purr` never resolves it and never opens it: [`Skill::entry`] and [`Skill::resource`] join
+    /// `purr-kit` never resolves it and never opens it: [`Skill::entry`] and [`Skill::resource`] join
     /// strings, and whether a file may be read is decided by whoever provides file access.
     pub directory: String,
     /// The optional fields the specification allows.
@@ -69,7 +69,7 @@ impl TryFrom<SkillFields> for Skill {
 
 /// What the specification allows beyond a name and a description.
 ///
-/// Kept as written rather than interpreted. `purr` has no opinion about a licence or a version; it
+/// Kept as written rather than interpreted. `purr-kit` has no opinion about a licence or a version; it
 /// carries them so a caller does not have to open the file again.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SkillMeta {

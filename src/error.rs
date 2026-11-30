@@ -41,7 +41,7 @@ pub enum ErrorKind {
     Unsupported,
     /// The caller cancelled.
     Cancelled,
-    /// A bug in the caller or in `purr`, or a driver that returned something it had no business
+    /// A bug in the caller or in `purr-kit`, or a driver that returned something it had no business
     /// returning. Not retryable: the same call produces the same fault.
     Internal,
 }

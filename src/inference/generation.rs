@@ -30,7 +30,7 @@ pub struct ModelRequest {
     /// The tools to offer.
     ///
     /// Empty means none, which is the default for a model that is asked to write prose. There is no
-    /// second "whatever is configured" meaning: purr has no layer between the caller and the driver,
+    /// second "whatever is configured" meaning: purr-kit has no layer between the caller and the driver,
     /// so the caller's list is the list, and `None` here would only be a second way to spell empty.
     pub tools: Arc<[ToolDefinition]>,
     /// What to produce.

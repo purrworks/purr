@@ -1,4 +1,4 @@
-# purr
+# purr-kit
 
 <p align="center">
   <a href="README.md">English</a> ·
@@ -7,7 +7,7 @@
 
 > A little kit for agents with claws.
 
-`purr` is a Rust SDK for applications that build their own agents. It covers four
+`purr-kit` is a Rust SDK for applications that build their own agents. It covers four
 things: calling a model, describing and running a tool, confining what a tool may
 touch, and offering reusable instructions.
 

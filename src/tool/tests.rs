@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use super::*;
 use crate::message::{Content, ToolArguments, ToolName};
 
-/// A capability purr does not ship, to prove that adding one does not change this crate.
+/// A capability purr-kit does not ship, to prove that adding one does not change this crate.
 trait Ledger: Send + Sync {
     fn entries(&self) -> u32;
 }
@@ -246,8 +246,8 @@ fn a_narrowed_view_hides_what_was_not_declared() {
 }
 
 #[test]
-fn an_application_adds_a_capability_purr_does_not_ship() {
-    // The point of a trait rather than an enum: purr names no capability at all, and a tool reads this
+fn an_application_adds_a_capability_purr_kit_does_not_ship() {
+    // The point of a trait rather than an enum: purr-kit names no capability at all, and a tool reads this
     // one exactly as it would read any other.
     let mut set = CapSet::new();
     set.provide::<dyn Ledger>(Arc::new(Notebook(7)));

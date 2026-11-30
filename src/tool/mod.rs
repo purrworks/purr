@@ -5,7 +5,7 @@
 //! run: a tool that reports a failure returns content the model reads, and a caller that wants a human
 //! in the loop asks before dispatching.
 //!
-//! A capability is a trait with a name, not an enum, and purr implements none of them: which
+//! A capability is a trait with a name, not an enum, and purr-kit implements none of them: which
 //! capabilities exist is the application's decision, and this module only supplies the slot a tool
 //! reads one from.
 
