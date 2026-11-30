@@ -109,8 +109,11 @@ status codes. Adding a `kind` variant is a vocabulary change, so change the voca
   without a fallible call.
 - No `unsafe`. It is `forbid`, so this is not a discussion.
 - If a lint complains about dead code, delete the code. Do not annotate it.
-- Do not add a loop, a store, a session, a daemon or a provider client. Their absence is the design;
-  an application that needs one writes it.
+- Do not add a loop, a store, a session or a daemon. Their absence is the design; an application that
+  needs one writes it.
+- Do not add a provider client to the core. A driver belongs in `inference/driver/` behind a feature,
+  because a client that arrives whether or not a caller asked for it is a vendor interface in every
+  build and in every audit.
 - Do not create a `utils` module. Small helpers live with the type they serve.
 - Do not make the crate async where it does not need to be. The seams are async; the data is not.
 - Do not commit `.env`, keys, or anything under `docs/plans/`. `.gitignore` is a whitelist: a new

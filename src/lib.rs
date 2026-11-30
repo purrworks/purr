@@ -12,9 +12,11 @@
 //! | [`sandbox`] | Four independent boundary dimensions, and what a backend can enforce. |
 //! | [`skill`] | Instructions with a name, one line, and a path to the body. |
 //!
-//! What is absent is as deliberate as what is present. There is no loop, no storage, no session and
-//! no provider client: the application owns the conversation and decides when to call a model or run
-//! a tool. `docs/architecture.md` states the rules that decide where a type lives.
+//! What is absent is as deliberate as what is present. There is no loop, no storage and no session:
+//! the application owns the conversation and decides when to call a model or run a tool. An
+//! implementation of a seam — a driver, a sandbox host, a skill index — is a feature a caller enables,
+//! so a build that enables none of them carries no vendor interface at all. `docs/architecture.md`
+//! states the rules that decide where a type lives.
 
 pub mod error;
 pub mod inference;

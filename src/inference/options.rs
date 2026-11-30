@@ -33,7 +33,7 @@ use crate::error::{Error, Result};
 
 /// One driver's options for one of its operations.
 ///
-/// Implemented by the driver's own crate, next to the operation it configures. The id is a literal, so
+/// Implemented next to the operation it configures — in a driver, in `inference/driver/`. The id is a literal, so
 /// it cannot be assembled from user input by mistake, and it is unique in the process.
 pub trait ProviderOptions: Send + Sync + 'static {
     /// A stable name, `vendor/operation`, such as `openai/text` or `openai/image`.

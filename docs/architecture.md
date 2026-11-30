@@ -5,13 +5,60 @@
   <a href="CN/architecture.md">简体中文</a>
 </p>
 
-purr is a library of building blocks. It covers four things: calling a model,
-describing and running a tool, confining what a tool may touch, and offering
-reusable instructions.
+purr is an SDK for applications that assemble their own agents. It covers four
+things: calling a model, describing and running a tool, confining what a tool may
+touch, and offering reusable instructions.
 
 There is no loop, no daemon, no storage and no session. The application owns the
 conversation and decides when to call a model or run a tool. purr supplies the
-types and the seams, so an application does not have to invent a protocol.
+types, the seams, and — in the features a caller enables — the implementations that
+make them usable.
+
+## One crate, opt-in implementations
+
+The crate is deliberately one crate rather than a workspace. A seam and the code that
+implements it are versioned together, so a change to `Generator` cannot leave a driver
+on an older version of the same trait; pre-1.0, that is worth more than the
+independence a second crate would buy.
+
+The cost of one crate is a manifest that knows about every implementation, and it is
+paid with features rather than with dependencies:
+
+```toml
+[features]
+default = []
+openai = ["dep:reqwest"]
+```
+
+`default = []` is what makes the claim true: the core needs nothing beyond `serde`,
+`serde_json` and `async-trait`, and every implementation is a name a caller writes
+down. It starts proving something with the first optional dependency; until then the
+two runs compile the same set, and `tests/core_dependencies.rs` holds the count. `dep:` means an implementation that is not enabled is not in the dependency
+graph at all, so `cargo tree` answers "what did I bring in" without qualification.
+
+Implementations live **inside the capability they serve**, in one subdirectory each,
+because that is where a reader looks for them and because a driver and a sandbox host
+have nothing to say to each other:
+
+| Directory           | What it binds to                         | Example                               |
+| ------------------- | ---------------------------------------- | ------------------------------------- |
+| `inference/driver/` | a vendor, over a network                 | an HTTP client for one model provider |
+| `sandbox/host/`     | a platform, through the operating system | a kernel sandbox mechanism            |
+| `skill/index/`      | a place instructions are stored          | a directory of `SKILL.md` files       |
+
+`tool/` has no such directory. Tools are the application's own code — that is what a
+tool _is_ — so this crate ships the mechanism that runs one and no tool at all.
+
+Two rules keep the feature set from drifting:
+
+- **Only those three directories may name a crate that arrives behind a feature.** A
+  core module that reaches for `reqwest` is a defect, not a temporary shortcut. The
+  directory names say _why_ the code there is allowed to: it binds something outside
+  the crate. `serde`, `serde_json` and `async-trait` are not exceptions to this — they
+  are the three crates the core always has, and the rule is about the rest.
+- **The tests run twice**, once with no features and once with all of them. A gate
+  that runs only the full set cannot tell whether the core still stands alone; the
+  first run is the one that answers the claim above.
 
 ## Modules
 
@@ -30,9 +77,18 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
              SessionSpec · Resources · Files · NetPolicy · EnvPolicy
              SessionManager · Session
              Backend · Sandbox
-tool         Tool · ToolMeta · Registry · Binding · Capability
+tool         Tool · ToolMeta · Registry · Binding
              Capability · CapSet · CapView · Allow
 skill        Skill · SkillName · SkillMeta · SkillIndex
+```
+
+An implementation sits in the capability it serves, behind a feature:
+
+```text
+inference/driver/    openai            a generator over an HTTP client
+sandbox/host/        seatbelt          a host that can keep a file boundary
+                     landlock          the same, by a different mechanism
+skill/index/         directory         a catalogue built by walking a directory
 ```
 
 Dependencies point one way:
@@ -75,9 +131,10 @@ decision.
 **Sessions and permissions.** There is no tenant, principal, envelope or budget.
 An application that needs them builds them.
 
-**Provider clients.** Drivers change faster than this crate should. `inference`
-defines the traits; a driver such as `purr-openai` lives in its own crate and
-depends on this one.
+**A provider client in the core.** `inference` defines the traits, and a driver that
+implements one lives in `inference/driver/` behind a feature. What is absent is a
+client that arrives whether or not a caller asked for it, because then every build
+would carry a vendor's interface and every audit would include it.
 
 ## Skills
 
@@ -94,11 +151,21 @@ This crate contributes the paths and the entry that resolves a resource, not the
 
 ## Dependencies
 
-`serde` and `serde_json`, because every shape that travels has to be encodable and because
-`ToolArguments` keeps the bytes a model sent. `async-trait`, because an `async fn` in a trait is not
-object-safe on the pinned toolchain and `Provider` has to hold a `dyn Generator`; the alternative is
-writing `Pin<Box<dyn Future>>` in every driver. `tokio` is a development dependency for
-`#[tokio::test]`. Anything else is absent on purpose.
+Always present, and three is the whole list:
+
+| Crate         | Why                                                                                                                                                                     |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `serde`       | Every shape that travels has to be encodable.                                                                                                                           |
+| `serde_json`  | `ToolArguments` keeps the bytes a model sent.                                                                                                                           |
+| `async-trait` | An `async fn` in a trait is not object-safe on the pinned toolchain, and `Provider` holds a `dyn Generator`; the alternative is `Pin<Box<dyn Future>>` in every driver. |
+
+`tokio` is a development dependency for `#[tokio::test]`. Anything else arrives with an
+implementation, is named by a feature, and is compiled only when that feature is on.
+
+The absence of an implementation is not an oversight. A process host that cannot
+confine anything is not shipped under the name `sandbox`, because a caller who reads
+the name would believe the boundary is there; a host appears when it can enforce what
+it claims, on the platform it claims it for.
 
 **A `utils` module.** No such module exists. There is no rule for what would
 belong in it, so nothing could be kept out. Small helpers stay with the type they
