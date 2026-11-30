@@ -380,18 +380,23 @@ fn read_capped(manifest: &Path) -> Result<Option<String>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(unreadable("a skill", manifest, error)),
     };
-    let mut source = String::new();
+    // Bytes first, then the length, then UTF-8. Reading into a `String` would validate the cut: the cap
+    // lands in the middle of a multi-byte character often enough that an oversized file would be
+    // reported as "not valid UTF-8", which is a diagnosis of the reader rather than of the file.
+    let mut bytes = Vec::new();
     file.take(MAX_BYTES as u64 + 1)
-        .read_to_string(&mut source)
+        .read_to_end(&mut bytes)
         .map_err(|error| unreadable("a skill", manifest, error))?;
-    if source.len() > MAX_BYTES {
+    if bytes.len() > MAX_BYTES {
         return Err(Error::invalid(format!(
             "{}: over the {MAX_BYTES}-byte limit",
             manifest.display()
         ))
         .at("SKILL.md"));
     }
-    Ok(Some(source))
+    String::from_utf8(bytes).map(Some).map_err(|error| {
+        Error::invalid(format!("{}: not valid UTF-8: {error}", manifest.display())).at("directory")
+    })
 }
 
 /// Resolve a root against the working directory, once.
@@ -813,6 +818,7 @@ mod tests {
         let error = Directory::open(&root.0).unwrap_err();
         assert_eq!(error.field.as_deref(), Some("directory"));
         assert!(error.message.contains("broken"), "{}", error.message);
+        assert!(error.message.contains("UTF-8"), "{}", error.message);
     }
 
     #[test]
@@ -919,6 +925,25 @@ mod tests {
         sorted.sort_unstable();
         assert_eq!(about, sorted, "warnings follow the paths, not the disk");
         assert_eq!(about.len(), 3);
+    }
+
+    #[test]
+    fn a_file_over_the_limit_says_so_even_when_the_cut_splits_a_character() {
+        // The cap reads `MAX_BYTES + 1` bytes. If the last of those is half of a multi-byte character,
+        // a reader that validated before measuring would report "not valid UTF-8" about a file that is
+        // merely too large, sending the author to look for the wrong problem.
+        let root = Root::new();
+        let mut source = skill_md("name: review\ndescription: Check a diff\n");
+        while source.len() < MAX_BYTES - 1 {
+            source.push('x');
+        }
+        source.push('表');
+        assert!(source.len() > MAX_BYTES);
+        root.write("review/SKILL.md", &source);
+
+        let error = Directory::open(&root.0).unwrap_err();
+        assert_eq!(error.field.as_deref(), Some("SKILL.md"));
+        assert!(error.message.contains("limit"), "{}", error.message);
     }
 
     #[test]
