@@ -88,11 +88,13 @@ skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources �
 ```
 
 Implementations sit in the capability they serve, behind a feature, and each one names only the
-routes it actually answers:
+routes it actually answers. `Auth` is the one type above the vendor line, because a header name
+belongs to the credential rather than to the host that receives it:
 
 ```text
 skill/index/         directory         a catalogue built by walking a directory
-inference/driver/    openai            text (whole or streamed), images, speech, transcription, embeddings, decisions
+inference/driver/    Auth              a credential shape: a bearer token, or a named header
+                     openai            text (whole or streamed), images, speech, transcription, embeddings, decisions
 ```
 
 Two implementations ship today. `openai` is one vendor, and its own directory grows one route at a

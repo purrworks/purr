@@ -7,6 +7,13 @@
 //!
 //! Nothing here is a runtime. A driver answers one call; how many calls a conversation takes is the
 //! application's decision, and this crate has no loop to put them in.
+//!
+//! A credential shape lives above any one vendor, because a header name belongs to the credential
+//! rather than to the host that receives it.
+
+mod auth;
 
 #[cfg(feature = "openai")]
 pub mod openai;
+
+pub use auth::Auth;

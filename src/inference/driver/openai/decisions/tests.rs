@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::error::ErrorKind;
-use crate::inference::driver::openai::config::{Auth, Config};
+use crate::inference::driver::Auth;
+use crate::inference::driver::openai::Config;
 use crate::inference::driver::openai::{PromptCacheMode, PromptCacheTtl};
 use crate::inference::{
     Candidate, DecisionRequest, ModelRef, Probability, ProviderOptions, Question, QuestionKind,
