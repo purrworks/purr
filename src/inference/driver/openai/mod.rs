@@ -9,9 +9,11 @@
 //! | a text turn | none, or [`ResponsesOptions`] | `POST /responses` |
 //! | an image | [`ImagesOptions`] | `POST /images/generations` |
 //! | an edited image | [`ImageEditOptions`] | `POST /images/edits` |
+//! | speech | [`AudioSpeechOptions`] | `POST /audio/speech` |
+//! | a transcript | [`AudioTranscriptionOptions`] | `POST /audio/transcriptions` |
 //!
-//! The remaining routes of this driver — speech, transcription, embeddings, decisions — arrive with
-//! their own option types, which are what selects them.
+//! The remaining routes of this driver — embeddings and decisions — arrive with their own option
+//! types, which are what selects them.
 //!
 //! # Building one
 //!
@@ -36,11 +38,16 @@
 //! application's decision; a refusal that named a delay carries it in
 //! [`Error::retry_after_millis`](crate::Error::retry_after_millis) instead.
 
+mod audio;
 mod config;
 mod http;
 mod images;
 mod responses;
 
+pub use audio::{
+    AudioResponseFormat, AudioSpeechOptions, AudioTranscriptionOptions, Granularity,
+    TranscriptionResponseFormat, Voice,
+};
 pub use config::{Auth, Azure, Config, Endpoint};
 pub use images::{
     ImageBackground, ImageEditOptions, ImageModeration, ImageOutputFormat, ImageQuality,
@@ -160,6 +167,91 @@ impl Driver {
         Provider::new(Arc::new(self.clone()))
     }
 
+    /// One `POST /audio/speech`, whole: the clip is the answer.
+    async fn speech(&self, request: ModelRequest) -> Result<GenerateResponse> {
+        let options = request
+            .options
+            .get::<AudioSpeechOptions>()
+            .ok_or_else(|| Error::invalid("a speech call needs its own options").at("options"))?;
+        let prepared = audio::speech_request(&request, &self.config, options)?;
+        let url = self.config.endpoint.url(Resource::AudioSpeech);
+
+        let response = self
+            .agent
+            .post(url)
+            .headers(self.header_map()?)
+            .json(&prepared.body)
+            .send()
+            .await
+            .map_err(transport)?;
+        let status = response.status();
+        let request_id = header(&response, "x-request-id");
+        let retry_after = header(&response, "retry-after");
+        // Read as bytes rather than text, because a success is audio and `text()` would refuse
+        // bytes that are not UTF-8. A refusal is still JSON, so the status path lossily decodes.
+        let bytes = response.bytes().await.map_err(transport)?;
+        if !status.is_success() {
+            let mut error = http::status_error(status.as_u16(), &String::from_utf8_lossy(&bytes));
+            if let Some(delay) =
+                retry_after.and_then(|value| http::retry_after_millis(&value, now()))
+            {
+                error = error.retry_after(delay);
+            }
+            return Err(error);
+        }
+        // The endpoint's own default container is mp3, so a call that named none is read as one.
+        let format = options.response_format.unwrap_or(AudioResponseFormat::Mp3);
+        audio::speech(
+            &bytes,
+            format,
+            &prepared.model,
+            request_id,
+            &prepared.prompt,
+        )
+    }
+
+    /// One `POST /audio/transcriptions`, whole.
+    async fn transcribe(&self, request: ModelRequest) -> Result<GenerateResponse> {
+        let options = request
+            .options
+            .get::<AudioTranscriptionOptions>()
+            .ok_or_else(|| Error::invalid("a transcription needs its own options").at("options"))?;
+        let prepared = audio::transcription_request(&request, &self.config, options)?;
+        let url = self.config.endpoint.url(Resource::AudioTranscriptions);
+
+        let response = self
+            .agent
+            .post(url)
+            .headers(self.header_map()?)
+            .multipart(prepared.form)
+            .send()
+            .await
+            .map_err(transport)?;
+        let status = response.status();
+        let request_id = header(&response, "x-request-id");
+        let retry_after = header(&response, "retry-after");
+        let text = response.text().await.map_err(transport)?;
+        if !status.is_success() {
+            // A refusal here can arrive as `text/plain` holding a JSON envelope, which the status
+            // reader decodes as far as it can and otherwise reports as the status.
+            let mut error = http::status_error(status.as_u16(), &text);
+            if let Some(delay) =
+                retry_after.and_then(|value| http::retry_after_millis(&value, now()))
+            {
+                error = error.retry_after(delay);
+            }
+            return Err(error);
+        }
+        let body: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+            Error::new(
+                ErrorKind::Unusable,
+                format!("the transcript is not JSON: {error}"),
+            )
+            .at("body")
+        })?;
+        audio::transcription(&body, &prepared.model, request_id)
+    }
+
     /// One `POST /responses`, whole.
     async fn answer(&self, request: ModelRequest) -> Result<GenerateResponse> {
         let prepared = responses::request::build(&request, &self.config, false)?;
@@ -276,6 +368,8 @@ impl Generator for Driver {
             Route::Text => self.answer(request).await,
             Route::Images => self.image(request, false).await,
             Route::Edits => self.image(request, true).await,
+            Route::Speech => self.speech(request).await,
+            Route::Transcription => self.transcribe(request).await,
         }
     }
 
@@ -286,6 +380,16 @@ impl Generator for Driver {
             // parser; answering `Unsupported` is the honest half a driver can ship.
             Route::Images | Route::Edits => Err(Error::unsupported(
                 "this driver does not stream images yet: ask for the whole answer",
+            )),
+            // Speech's `sse` stream and a transcription's fragment stream are two more dialects to
+            // parse, and neither is the shape a caller can collect today: the whole clip and the
+            // whole transcript are what these routes answer with.
+            Route::Speech => Err(Error::unsupported(
+                "this driver does not stream speech: the bytes arrive whole, so ask for the clip",
+            )),
+            Route::Transcription => Err(Error::unsupported(
+                "this driver does not stream a transcription: the prose arrives whole, so ask for \
+                 the transcript",
             )),
         }
     }
@@ -298,35 +402,64 @@ impl Generator for Driver {
 /// either way, and guessing which half to believe is how a driver spends money on the wrong model.
 fn route(request: &ModelRequest) -> Result<Route> {
     let image = images::named(request)?;
-    let text_options = request.options.get::<ResponsesOptions>().is_some();
-    if image.is_some() && text_options {
-        return Err(
-            Error::invalid("this call names two routes: text options and image options")
-                .at("options"),
-        );
-    }
-    let is_edit = matches!(image, Some(images::Named::Edit));
-    match (request.output, image) {
-        (Some(Output::Image), Some(_)) => Ok(if is_edit { Route::Edits } else { Route::Images }),
-        (Some(Output::Image), None) => Err(Error::invalid(
-            "an image output needs image options: this driver does not pick a model for you",
+    let audio = audio::named(request)?;
+    let text = request.options.get::<ResponsesOptions>().is_some();
+    let named = usize::from(image.is_some()) + usize::from(audio.is_some()) + usize::from(text);
+    if named > 1 {
+        return Err(Error::invalid(
+            "this call names two routes: its options belong to two operations, and only one of them \
+             can run",
         )
-        .at("output")),
-        (Some(other), Some(_)) => Err(Error::invalid(format!(
-            "{other:?} is not what these image options produce"
-        ))
-        .at("output")),
+        .at("options"));
+    }
+    match (image, audio) {
+        (Some(image), _) => {
+            produces(request.output, Output::Image)?;
+            Ok(match image {
+                images::Named::Generate => Route::Images,
+                images::Named::Edit => Route::Edits,
+            })
+        }
+        (None, Some(audio)) => {
+            produces(request.output, audio.output())?;
+            Ok(match audio {
+                audio::Named::Speech => Route::Speech,
+                audio::Named::Transcription => Route::Transcription,
+            })
+        }
+        (None, None) if text => {
+            produces(request.output, Output::Text)?;
+            Ok(Route::Text)
+        }
         // Options alone name the route: `output: None` is "the caller did not say", not "text".
-        (None, Some(_)) => Ok(if is_edit { Route::Edits } else { Route::Images }),
-        (Some(Output::Audio | Output::Video), None) => Err(Error::unsupported(format!(
-            "this driver does not answer with {}",
-            match request.output {
-                Some(Output::Audio) => "audio",
-                _ => "video",
+        (None, None) => match request.output {
+            Some(Output::Image) => Err(Error::invalid(
+                "an image output needs image options: this driver does not pick a model for you",
+            )
+            .at("output")),
+            Some(Output::Audio) => Err(Error::invalid(
+                "an audio output needs speech options: this driver does not pick a voice for you",
+            )
+            .at("output")),
+            Some(Output::Video) => {
+                Err(Error::unsupported("this driver does not answer with video").at("output"))
             }
+            Some(_) | None => Ok(Route::Text),
+        },
+    }
+}
+
+/// Check what a call asked to produce against what the route it named produces.
+///
+/// `None` agrees with everything: saying nothing about the shape is not saying `Text`, and the
+/// options already said what the call is.
+fn produces(output: Option<Output>, shape: Output) -> Result<()> {
+    match output {
+        Some(named) if named != shape => Err(Error::invalid(format!(
+            "{named:?} is not what these options produce: they name the {shape:?} route"
         ))
         .at("output")),
-        (Some(_), None) | (None, None) => Ok(Route::Text),
+        Some(_) | None => Ok(()),
     }
 }
 
@@ -335,6 +468,8 @@ const ACCEPTS: &[&str] = &[
     ResponsesOptions::ID,
     ImagesOptions::ID,
     ImageEditOptions::ID,
+    AudioSpeechOptions::ID,
+    AudioTranscriptionOptions::ID,
 ];
 
 /// One route, chosen before dispatch.
@@ -346,6 +481,10 @@ enum Route {
     Images,
     /// An edit, over `POST /images/edits`.
     Edits,
+    /// Speech, over `POST /audio/speech`.
+    Speech,
+    /// A transcript, over `POST /audio/transcriptions`.
+    Transcription,
 }
 
 /// The model a call resolves to, refusing a name this driver cannot route.
@@ -474,7 +613,7 @@ mod tests {
     #[test]
     fn the_provider_reports_every_route_this_driver_declares() {
         // An option a driver refused here would fail before dispatch, so the list is what makes the
-        // image routes reachable at all.
+        // image and audio routes reachable at all.
         let built = driver(Auth::Bearer("sk-1".to_owned())).unwrap();
         let provider = built.provider();
         assert_eq!(
@@ -482,7 +621,9 @@ mod tests {
             &[
                 ResponsesOptions::ID,
                 ImagesOptions::ID,
-                ImageEditOptions::ID
+                ImageEditOptions::ID,
+                AudioSpeechOptions::ID,
+                AudioTranscriptionOptions::ID
             ]
         );
     }
@@ -539,6 +680,121 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::Unsupported);
         assert_eq!(error.field.as_deref(), Some("output"));
         assert!(error.message.contains("video"), "{error:?}");
+    }
+
+    #[test]
+    fn an_audio_output_without_audio_options_is_refused_rather_than_guessed() {
+        // There are two audio routes and they produce opposite shapes, so "give me audio" on its own
+        // names neither. Picking a voice or a model for the caller is the driver's decision to not
+        // take.
+        let request = ModelRequest {
+            output: Some(crate::inference::Output::Audio),
+            ..ModelRequest::default()
+        };
+        let error = route(&request).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("output"));
+    }
+
+    #[test]
+    fn audio_options_alone_name_the_route_because_output_silent_is_not_output_text() {
+        let mut speech = ModelRequest::default();
+        speech.options.insert(AudioSpeechOptions::new(Voice::Alloy));
+        assert_eq!(route(&speech).unwrap(), Route::Speech);
+
+        let mut transcription = ModelRequest::default();
+        transcription
+            .options
+            .insert(AudioTranscriptionOptions::default());
+        assert_eq!(route(&transcription).unwrap(), Route::Transcription);
+    }
+
+    #[test]
+    fn audio_options_with_the_other_shape_are_refused_rather_than_answered_the_wrong_way() {
+        // Asking for audio and naming the route that turns audio into text is a contradiction, and
+        // so is the reverse: one of the two halves is a mistake, and the driver cannot tell which.
+        let mut speech = ModelRequest {
+            output: Some(crate::inference::Output::Text),
+            ..ModelRequest::default()
+        };
+        speech.options.insert(AudioSpeechOptions::new(Voice::Alloy));
+        let error = route(&speech).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("output"));
+
+        let mut transcription = ModelRequest {
+            output: Some(crate::inference::Output::Audio),
+            ..ModelRequest::default()
+        };
+        transcription
+            .options
+            .insert(AudioTranscriptionOptions::default());
+        let error = route(&transcription).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("output"));
+    }
+
+    #[test]
+    fn a_call_that_names_two_audio_routes_is_refused() {
+        let mut request = ModelRequest::default();
+        request
+            .options
+            .insert(AudioSpeechOptions::new(Voice::Alloy));
+        request.options.insert(AudioTranscriptionOptions::default());
+        let error = route(&request).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert_eq!(error.field.as_deref(), Some("options"));
+    }
+
+    #[test]
+    fn two_routes_of_different_operations_in_one_call_are_refused() {
+        // Every pair, not just the two that existed when the rule was written: the check counts the
+        // option names a call carries, so a route added next year cannot slip past it.
+        let mut text_and_speech = ModelRequest::default();
+        text_and_speech.options.insert(ResponsesOptions::default());
+        text_and_speech
+            .options
+            .insert(AudioSpeechOptions::new(Voice::Alloy));
+        let error = route(&text_and_speech).unwrap_err();
+        assert_eq!(error.field.as_deref(), Some("options"));
+
+        let mut image_and_transcription = ModelRequest::default();
+        image_and_transcription
+            .options
+            .insert(ImagesOptions::default());
+        image_and_transcription
+            .options
+            .insert(AudioTranscriptionOptions::default());
+        let error = route(&image_and_transcription).unwrap_err();
+        assert_eq!(error.field.as_deref(), Some("options"));
+    }
+
+    #[tokio::test]
+    async fn a_stream_of_an_audio_route_says_that_it_does_not_stream() {
+        // Two more dialects to parse — `sse` for speech, fragments for a transcript — and neither is
+        // shipped, so the refusal names streaming rather than quietly answering whole.
+        let built = driver(Auth::Bearer("sk-1".to_owned())).unwrap();
+        let mut speech = ModelRequest {
+            model: Some(crate::inference::ModelRef::new("openai/gpt-4o-mini-tts").unwrap()),
+            messages: std::sync::Arc::from([crate::message::Message::user("hi")]),
+            ..ModelRequest::default()
+        };
+        speech.options.insert(AudioSpeechOptions::new(Voice::Alloy));
+        let error = built.generate_stream(speech).await.err().unwrap();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert!(error.message.contains("stream"), "{error:?}");
+
+        let mut transcription = ModelRequest {
+            model: Some(crate::inference::ModelRef::new("openai/whisper-1").unwrap()),
+            messages: std::sync::Arc::from([crate::message::Message::user("hi")]),
+            ..ModelRequest::default()
+        };
+        transcription
+            .options
+            .insert(AudioTranscriptionOptions::default());
+        let error = built.generate_stream(transcription).await.err().unwrap();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert!(error.message.contains("stream"), "{error:?}");
     }
 
     #[test]

@@ -24,6 +24,10 @@ pub(crate) enum Resource {
     Images,
     /// `POST /images/edits`
     ImageEdits,
+    /// `POST /audio/speech`
+    AudioSpeech,
+    /// `POST /audio/transcriptions`
+    AudioTranscriptions,
 }
 
 impl Resource {
@@ -33,6 +37,8 @@ impl Resource {
             Self::Responses => "responses",
             Self::Images => "images/generations",
             Self::ImageEdits => "images/edits",
+            Self::AudioSpeech => "audio/speech",
+            Self::AudioTranscriptions => "audio/transcriptions",
         }
     }
 }
@@ -343,6 +349,19 @@ mod tests {
         assert_eq!(
             Endpoint::OpenAi.url(Resource::Responses),
             "https://api.openai.com/v1/responses"
+        );
+    }
+
+    #[test]
+    fn the_audio_routes_hang_off_the_same_prefix_as_every_other_one() {
+        let endpoint = Endpoint::OpenAi;
+        assert_eq!(
+            endpoint.url(Resource::AudioSpeech),
+            "https://api.openai.com/v1/audio/speech"
+        );
+        assert_eq!(
+            endpoint.url(Resource::AudioTranscriptions),
+            "https://api.openai.com/v1/audio/transcriptions"
         );
     }
 

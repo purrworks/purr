@@ -61,9 +61,20 @@ enum variant; every new field is `#[serde(default)]`, so stored JSON still decod
   A URL result is marked `expiring_url` rather than downloaded — fetching it here would be a second
   network door — and a revised prompt is reported, because what was drawn is then not what was asked.
 
-Speech, transcription, embeddings and decisions are not in this release: each route arrives with its
-own option type, and one that is absent is absent from the public surface rather than a stub answering
-`Unsupported`.
+- Two audio routes: `AudioSpeechOptions` for `POST /audio/speech` and `AudioTranscriptionOptions`
+  for `POST /audio/transcriptions`, selected by the options a call carries. Speech answers the clip's
+  own bytes as one `Part::Audio`, with the media type its `response_format` implies and
+  `duration_millis: None` — a length this crate did not measure is not one it writes down — and the
+  only account it can give is `WorkKind::InputCharacters`, counted from the text that was sent. A
+  transcription uploads one inline recording, refusing a URL rather than fetching it for the same
+  reason an image result is not downloaded; `verbose_json` timestamps arrive as one `application/json`
+  `Part::Data` rather than being flattened into prose, and its usage is read as either tokens or a
+  duration in milliseconds, so a transcript that reported none stays unreported instead of zero.
+  Neither route streams: each has its own dialect to parse, so `generate_stream` says that rather
+  than quietly returning the whole answer.
+
+Embeddings and decisions are not in this release: each route arrives with its own option type, and one
+that is absent is absent from the public surface rather than a stub answering `Unsupported`.
 
 ## 0.1.0-rc.1
 

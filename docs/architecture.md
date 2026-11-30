@@ -92,14 +92,14 @@ routes it actually answers:
 
 ```text
 skill/index/         directory         a catalogue built by walking a directory
-inference/driver/    openai            a text turn (whole or streamed) and an image
+inference/driver/    openai            a text turn (whole or streamed), an image, and audio
 ```
 
-Two ship today. `openai` is one endpoint of one vendor so far — `POST /responses` — and its own
-directory grows one route at a time; the routes it does not carry are absent from its option types,
-not stubbed behind them. `sandbox/host/` stays named because that is where a host goes when one is
-written: a tree that listed `seatbelt` would send a reader to enable a feature that does not exist,
-which is the failure a document about a tree nobody has always causes.
+Two ship today. `openai` is one vendor, and its own directory grows one route at a time; the routes
+it does not carry are absent from its option types, not stubbed behind them. `sandbox/host/` stays
+named because that is where a host goes when one is written: a tree that listed `seatbelt` would
+send a reader to enable a feature that does not exist, which is the failure a document about a tree
+nobody has always causes.
 
 Dependencies point one way:
 
@@ -145,8 +145,9 @@ An application that needs them builds them.
 implements one lives in `inference/driver/` behind a feature. What is absent is a
 client that arrives whether or not a caller asked for it, because then every build
 would carry a vendor's interface and every audit would include it. One driver exists —
-`openai`: a text turn over `POST /responses`, whole or streamed, and an image over
-`POST /images/generations` and `/images/edits`. Its other routes arrive as their own option
+`openai`: a text turn over `POST /responses`, whole or streamed; an image over
+`POST /images/generations` and `/images/edits`; and speech and a transcript over
+`POST /audio/speech` and `/audio/transcriptions`. Its other routes arrive as their own option
 types, in the same directory, one at a time.
 
 ## One vocabulary, and the check that replaces a type
