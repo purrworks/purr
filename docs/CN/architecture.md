@@ -27,7 +27,8 @@ openai = ["dep:reqwest"]
 ```
 
 `default = []` 是让上面那句话成立的关键：核心除了 `serde`、`serde_json`、`async-trait` 什么都
-不需要，而每个实现都是调用方亲手写下的名字。`dep:` 意味着没启用的实现根本不在依赖图里，
+不需要，而每个实现都是调用方亲手写下的名字。它从第一个可选依赖起才开始证明什么；在那之前两遍
+编译的是同一组 cfg，数量由 `tests/core_dependencies.rs` 守住。`dep:` 意味着没启用的实现根本不在依赖图里，
 所以 `cargo tree` 回答"我引入了什么"时不需要加限定语。
 
 实现在它服务的能力**内部**，每个能力一个子目录——因为读者就是去那里找，也因为一个驱动和一个
@@ -44,9 +45,11 @@ openai = ["dep:reqwest"]
 
 两条规则防止 feature 集合漂移：
 
-- **只有这三个目录可以指名第三方 crate。** 核心模块伸手去够 `reqwest` 是缺陷，不是临时捷径。
-  目录名说明了那里的代码**为什么**被允许这么做：它在绑定 crate 之外的东西。
-- **测试跑两遍**：默认 feature 一遍，全部 feature 一遍。只跑全集的检查无法回答核心是否还能独立
+- **只有这三个目录可以指名"藏在 feature 后面的 crate"。** 核心模块伸手去够 `reqwest` 是缺陷，
+  不是临时捷径。目录名说明了那里的代码**为什么**被允许这么做：它在绑定 crate 之外的东西。
+  `serde`、`serde_json`、`async-trait` 不是这条规则的例外——它们是核心永远带着的三个 crate，
+  规则管的是其余那些。
+- **测试跑两遍**：不开任何 feature 一遍，全开一遍。只跑全集的检查无法回答核心是否还能独立
   成立；前一遍才是回答上面那句声明的那一遍。
 
 ## 模块
@@ -66,7 +69,7 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
              SessionSpec · Resources · Files · NetPolicy · EnvPolicy
              SessionManager · Session
              Backend · Sandbox
-tool         Tool · ToolMeta · Registry · Binding · Capability
+tool         Tool · ToolMeta · Registry · Binding
              Capability · CapSet · CapView · Allow
 skill        Skill · SkillName · SkillMeta · SkillIndex
 ```
@@ -106,8 +109,9 @@ error ← message ← inference ← tool
 
 **会话与权限。** 这里没有 tenant、principal、envelope、budget。需要它们的应用自己搭。
 
-**供应商客户端。** 驱动的变化速度比这个 crate 应该承受的快。`inference` 只定义 trait；
-像 `purr-openai` 这样的驱动放在独立 crate 里，依赖这一个。
+**核心里的供应商客户端。** `inference` 定义 trait，实现它的驱动放在 `inference/driver/`，
+藏在一个 feature 后面。缺席的是那种"不管调用方要不要都会到来"的客户端，因为那样每个构建都要背着
+某个供应商的接口，每次审计也要把它算进去。
 
 ## 技能
 

@@ -30,7 +30,7 @@ sandbox host binds a platform, and neither leaks into the other.
 | `inference` | Model identity, capabilities and limits, call shapes, streaming, and the accounting attached to an answer. |
 | `sandbox`   | The boundary and its four dimensions, what a backend can enforce, and the sessions it runs.                |
 | `tool`      | `Tool`, `Registry`, `Binding`, `CapSet`: the half that executes.                                           |
-| `skill`     | `Skill`, `SkillRootName`, `SkillIndex`: small, discoverable instructions.                                  |
+| `skill`     | `Skill`, `SkillName`, `SkillMeta`, `SkillIndex`: small, discoverable instructions.                         |
 
 Dependencies point one way:
 
@@ -45,8 +45,8 @@ without it.
 
 ## Not included
 
-No loop, no store, no session service and no provider client. A driver for OpenAI
-or a local model lives in its own crate and depends only on `inference`.
+No loop, no store, no session service. A driver for a model provider is a feature you
+enable, and its code lives in `inference/driver/` beside the trait it implements.
 
 ## Where a type goes
 

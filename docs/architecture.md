@@ -32,7 +32,8 @@ openai = ["dep:reqwest"]
 
 `default = []` is what makes the claim true: the core needs nothing beyond `serde`,
 `serde_json` and `async-trait`, and every implementation is a name a caller writes
-down. `dep:` means an implementation that is not enabled is not in the dependency
+down. It starts proving something with the first optional dependency; until then the
+two runs compile the same set, and `tests/core_dependencies.rs` holds the count. `dep:` means an implementation that is not enabled is not in the dependency
 graph at all, so `cargo tree` answers "what did I bring in" without qualification.
 
 Implementations live **inside the capability they serve**, in one subdirectory each,
@@ -50,12 +51,14 @@ tool _is_ — so this crate ships the mechanism that runs one and no tool at all
 
 Two rules keep the feature set from drifting:
 
-- **Only those three directories may name a third-party crate.** A core module that
-  reaches for `reqwest` is a defect, not a temporary shortcut. The directory names
-  say _why_ the code there is allowed to: it binds something outside the crate.
-- **The tests run twice**, once with default features and once with all of them. A
-  gate that runs only the full set cannot tell whether the core still stands alone;
-  the first run is the one that answers the claim above.
+- **Only those three directories may name a crate that arrives behind a feature.** A
+  core module that reaches for `reqwest` is a defect, not a temporary shortcut. The
+  directory names say _why_ the code there is allowed to: it binds something outside
+  the crate. `serde`, `serde_json` and `async-trait` are not exceptions to this — they
+  are the three crates the core always has, and the rule is about the rest.
+- **The tests run twice**, once with no features and once with all of them. A gate
+  that runs only the full set cannot tell whether the core still stands alone; the
+  first run is the one that answers the claim above.
 
 ## Modules
 
@@ -128,9 +131,10 @@ decision.
 **Sessions and permissions.** There is no tenant, principal, envelope or budget.
 An application that needs them builds them.
 
-**Provider clients.** Drivers change faster than this crate should. `inference`
-defines the traits; a driver such as `purr-openai` lives in its own crate and
-depends on this one.
+**A provider client in the core.** `inference` defines the traits, and a driver that
+implements one lives in `inference/driver/` behind a feature. What is absent is a
+client that arrives whether or not a caller asked for it, because then every build
+would carry a vendor's interface and every audit would include it.
 
 ## Skills
 

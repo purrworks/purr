@@ -8,7 +8,7 @@ description = "A little kit for agents with claws"
 repository = "https://github.com/purrworks/purr"
 documentation = "https://docs.rs/purr"
 
-# The core needs nothing else. An adapter is a name a caller writes down, and `dep:` keeps one that
+# The core needs nothing else. An implementation is a name a caller writes down, and `dep:` keeps one that
 # is not enabled out of the dependency graph entirely — so `cargo tree` answers "what did I bring
 # in" without qualification. `default = []` is what makes that claim checkable: `make test` runs the
 # suite with no features first.
