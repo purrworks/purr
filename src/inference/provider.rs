@@ -391,7 +391,6 @@ mod tests {
     }
 
     struct WideEmbedder;
-
     #[async_trait]
     impl Embedder for WideEmbedder {
         async fn embed(&self, _request: EmbedRequest) -> Result<EmbedResponse> {
@@ -648,6 +647,7 @@ mod tests {
                 kind: QuestionKind::Choice,
                 text: "which kind is it?".to_owned(),
                 choices: vec!["yes".to_owned(), "no".to_owned()],
+                levels: Vec::new(),
             }],
             options: Options::new(),
         }
@@ -675,6 +675,8 @@ mod tests {
         let provider = Provider::new(Arc::new(Quiet)).with_decider(Arc::new(Judge {
             verdicts: vec![Verdict::Choice {
                 choice: "yes".to_owned(),
+                confidence: None,
+                candidates: Vec::new(),
             }],
         }));
         let response = provider.decide(one_question()).await.unwrap();
@@ -685,7 +687,7 @@ mod tests {
     async fn a_decision_request_with_an_unknown_option_is_refused_before_dispatch() {
         let provider = Provider::new(Arc::new(Quiet)).with_decider(Arc::new(Judge {
             verdicts: vec![Verdict::Refused {
-                reason: "no".to_owned(),
+                reason: Some("no".to_owned()),
             }],
         }));
         let mut request = one_question();
@@ -720,6 +722,8 @@ mod tests {
             // The question asks for a choice; a score is an answer to something else.
             verdicts: vec![Verdict::Score {
                 value: Probability::from_parts(500_000).unwrap(),
+                confidence: None,
+                candidates: Vec::new(),
             }],
         }));
         let error = provider.decide(one_question()).await.unwrap_err();
@@ -732,6 +736,8 @@ mod tests {
         let provider = Provider::new(Arc::new(Quiet)).with_decider(Arc::new(Judge {
             verdicts: vec![Verdict::Choice {
                 choice: "maybe".to_owned(),
+                confidence: None,
+                candidates: Vec::new(),
             }],
         }));
         let error = provider.decide(one_question()).await.unwrap_err();
@@ -743,7 +749,7 @@ mod tests {
     async fn a_refusal_answers_any_kind_of_question() {
         let provider = Provider::new(Arc::new(Quiet)).with_decider(Arc::new(Judge {
             verdicts: vec![Verdict::Refused {
-                reason: "not enough evidence".to_owned(),
+                reason: Some("not enough evidence".to_owned()),
             }],
         }));
         provider.decide(one_question()).await.unwrap();

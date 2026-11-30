@@ -29,7 +29,7 @@ mod tests;
 mod usage;
 
 pub use decision::{
-    DecisionRequest, DecisionResponse, Probability, Question, QuestionKind, Verdict,
+    Candidate, DecisionRequest, DecisionResponse, Probability, Question, QuestionKind, Verdict,
 };
 pub use details::{CacheTtl, Details};
 pub use embedding::{EmbedRequest, EmbedResponse};

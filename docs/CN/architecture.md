@@ -61,7 +61,7 @@ message      Message · Content · Part · ToolCall · ToolResult · Arguments
 inference    ModelRef · Capabilities · Limits · Output
              ModelRequest · GenerateResponse · StreamEvent
              EmbedRequest · EmbedResponse
-             Question · Verdict · DecisionRequest · DecisionResponse
+             Question · Candidate · Verdict · DecisionRequest · DecisionResponse
              ProviderOptions · Options
              Usage · Outcome · Money
              Generator · Embedder · Decider · Stream · Provider
