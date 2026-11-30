@@ -191,7 +191,19 @@ A name that disagrees with its directory is a **warning**, not a failure. The sp
 match, third-party skills break it often enough that refusing them would refuse skills that work, so the
 name from the frontmatter is kept — it is the one a model sees — and `Directory::warnings` reports the
 disagreement, in the same stable order as the skills. A reader that turns it into a failure refuses
-working skills; a reader that drops it makes the oddity invisible. The query goes **into** the storage — a directory walks its files, a database
+working skills; a reader that drops it makes the oddity invisible.
+
+A running application needs its catalogue to follow the filesystem, and the schedule is the caller's:
+`Live` answers _how_ to refresh, not _when_. `refresh()` rebuilds outside the lock and swaps the snapshot
+in whole, so a search already running never waits for a disk — the next read waits for moving an `Arc`.
+It reports the added, changed and removed names, because a prompt that carries the catalogue is a cache
+key and "something changed" does not say whether the prompt is now wrong. Warnings come from the new
+snapshot rather than accumulating, so a warning about a skill that has since been fixed does not outlive
+it. A refresh that fails keeps the previous catalogue serving: an agent whose skills failed to re-read is
+degraded, one whose skills vanished because a file was half-written is broken.
+
+What is deliberately absent is the watcher. inotify, FSEvents, a signal, a timer or a check before each
+turn are policies of an application, and a library that owned the thread would be owning a runtime. The query goes **into** the storage — a directory walks its files, a database
 runs its own `LIKE`, an embedding store compares vectors — because an interface that returned a slice to
 be filtered would force every store to hand over everything first, which is what a large catalogue cannot
 afford. Which of those rules applies is the storage's decision; the crate does not define one, because a

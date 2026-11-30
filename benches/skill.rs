@@ -32,7 +32,7 @@ use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use purr::skill::index::Directory;
+use purr::skill::index::{Directory, Live};
 use purr::skill::{Query, SkillIndex};
 
 /// A directory that removes itself.
@@ -120,6 +120,17 @@ fn main() {
         report(
             &format!("Directory::open, {size} skills"),
             time(5, || Directory::open(path).expect("open")),
+        );
+
+        // A live catalogue: one rebuild plus the diff, which is what a caller pays per reload.
+        let live = Live::open(path).expect("open");
+        report(
+            &format!("Live::refresh, {size} skills"),
+            time(5, || {
+                let refresh = live.refresh().expect("refresh");
+                assert!(refresh.is_empty(), "nothing changed between rebuilds");
+                refresh
+            }),
         );
 
         let directory = Directory::open(path).expect("open");
