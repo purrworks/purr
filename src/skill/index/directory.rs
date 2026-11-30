@@ -256,7 +256,20 @@ mod tests {
 
         assert_eq!(skill.name.as_str(), "pdf-tables");
         assert_eq!(skill.description, "Extract tables");
-        assert_eq!(skill.entry(), "/srv/skills/pdf-tables/SKILL.md");
+        // The separator is the platform's, so the rule is asserted as a rule: the entry point is
+        // `SKILL.md` inside the skill's directory.
+        assert_eq!(skill.directory, "/srv/skills/pdf-tables");
+        assert!(
+            skill.entry().starts_with(&skill.directory),
+            "{}",
+            skill.entry()
+        );
+        assert_eq!(
+            Path::new(&skill.entry())
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("SKILL.md")
+        );
         assert_eq!(skill.meta.license.as_deref(), Some("MIT"));
         assert_eq!(
             skill.meta.compatibility.as_deref(),
