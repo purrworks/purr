@@ -7,7 +7,8 @@ use std::io::Write as _;
 
 use purr_kit::inference::driver::openai::{
     AudioResponseFormat, AudioSpeechOptions, AudioTranscriptionOptions, Auth, Config, Driver,
-    ImageOutputFormat, ImagesOptions, Voice,
+    ImageOutputFormat, ImagesOptions, ReasoningEffort, ReasoningSummary, ResponsesOptions,
+    ToolChoice, Voice,
 };
 use purr_kit::inference::{
     DecisionRequest, EmbedRequest, ModelRef, ModelRequest, Output, Provider, Question,
@@ -18,6 +19,8 @@ use purr_kit::{
     ToolResult,
 };
 use serde_json::json;
+
+mod receipt;
 
 const TEXT_MODEL: &str = "openai/gpt-5-mini";
 const IMAGE_MODEL: &str = "openai/gpt-image-1-mini";
@@ -59,6 +62,39 @@ async fn main() {
     .await;
     attempt("embeddings", EMBEDDING_MODEL, embeddings(&provider)).await;
     attempt("decision", DECISION_MODEL, decision(&provider)).await;
+
+    // The same driver, read for what an answer carries rather than for what it can do.
+    attempt("receipt", TEXT_MODEL, receipt::run(&provider)).await;
+}
+
+/// What one answer's identifiers and account look like, one line per route.
+fn receipt(response: &purr_kit::inference::GenerateResponse) {
+    ids(
+        &response.outcome.receipt,
+        &response.outcome.usage,
+        &response.model,
+    );
+}
+
+/// What one answer's identifiers and account look like, one line per route.
+fn ids(
+    receipt: &purr_kit::inference::Receipt,
+    usage: &purr_kit::inference::Usage,
+    model: &ModelRef,
+) {
+    println!(
+        "  {model} request_id={:?} response_id={:?} input={} output={} cache_read={:?} cache_write={:?} uncached={:?} work={:?} reasoning={:?}/{:?}",
+        receipt.request_id,
+        receipt.response_id,
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.input.cache_read_tokens,
+        usage.input.cache_write_tokens,
+        usage.input.uncached_tokens,
+        usage.work,
+        usage.details.output.reasoning_tokens,
+        usage.details.output.reasoning_accounting,
+    );
 }
 
 /// Report a route's failure without hiding the routes that this deployment does serve.
@@ -86,6 +122,7 @@ async fn text_turn(provider: &Provider) -> ExampleResult {
         response.outcome.usage.input_tokens,
         response.outcome.usage.output_tokens
     );
+    receipt(&response);
     Ok(())
 }
 
@@ -199,6 +236,7 @@ async fn streamed_turn(provider: &Provider) -> ExampleResult {
         response.outcome.usage.input_tokens,
         response.outcome.usage.output_tokens
     );
+    receipt(&response);
     Ok(())
 }
 
@@ -245,6 +283,7 @@ async fn image(provider: &Provider) -> ExampleResult {
         first_inline_bytes,
         response.outcome.usage.work_value(WorkKind::ImagesGenerated)
     );
+    receipt(&response);
     Ok(())
 }
 
@@ -288,6 +327,7 @@ async fn speech(provider: &Provider) -> ExampleResult {
         bytes,
         response.outcome.usage.work_value(WorkKind::InputCharacters)
     );
+    receipt(&response);
     Ok(())
 }
 
@@ -316,6 +356,7 @@ async fn transcription(provider: &Provider) -> ExampleResult {
         response.model,
         response.message.content.as_text()
     );
+    receipt(&response);
     Ok(())
 }
 
@@ -374,6 +415,11 @@ async fn embeddings(provider: &Provider) -> ExampleResult {
         response.vectors.len(),
         widths
     );
+    ids(
+        &response.outcome.receipt,
+        &response.outcome.usage,
+        &response.model,
+    );
     Ok(())
 }
 
@@ -427,5 +473,10 @@ async fn decision(provider: &Provider) -> ExampleResult {
             .into());
         }
     }
+    ids(
+        &response.outcome.receipt,
+        &response.outcome.usage,
+        &response.model,
+    );
     Ok(())
 }
