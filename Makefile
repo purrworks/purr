@@ -31,7 +31,7 @@ help:
 	@echo "make fmt        write formatting (Rust, then documents)"
 	@echo "make fmt-check  verify formatting without writing"
 	@echo "make lint       clippy, warnings as errors"
-	@echo "make test       the test suite"
+	@echo "make test       the test suite, with and without every feature"
 	@echo "make doc        rustdoc, warnings as errors (broken links fail)"
 	@echo "make deny       licenses, advisories, banned crates"
 	@echo "make ci         everything a pull request must pass"
@@ -54,10 +54,17 @@ fmt-rust:
 fmt-docs: $(PRETTIER)
 	@$(PRETTIER) --write $(PRETTIER_FLAGS) $(PRETTIER_GLOBS) --log-level warn
 
+# Default features first: a lint that only fires without the adapters, or only with them, is a lint
+# about the feature set rather than about the code.
 lint:
+	cargo clippy --all-targets --no-default-features -- -D warnings
 	cargo clippy --all-targets --all-features -- -D warnings
 
+# Twice, on purpose: the first run is what proves the core stands alone, and it is the run that
+# a gate over the full feature set would not make. An adapter that leaked a dependency into a core
+# module compiles with every feature on and fails here.
 test:
+	cargo test --no-default-features
 	cargo test --all-features
 
 doc:

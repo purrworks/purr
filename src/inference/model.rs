@@ -1,8 +1,7 @@
 //! What a model declares about itself.
 //!
-//! Capability is **configuration, not a probe**: a deployment says what a model
-//! can do, and an adapter that discovers otherwise fails somewhere far less
-//! obvious than its own constructor.
+//! Capability is **configuration, not a probe**: a deployment says what a model can do, and a driver
+//! that discovers otherwise fails somewhere far less obvious than its own constructor.
 //!
 //! The facts are split three ways because they answer three different questions
 //! and have three different lifetimes: what it can do (`Capabilities`), how much

@@ -7,12 +7,19 @@
 
 > A little kit for agents with claws.
 
-`purr` is a Rust library of building blocks for applications that build their own
-agents. It covers four things: calling a model, describing and running a tool,
-confining what a tool may touch, and offering reusable instructions.
+`purr` is a Rust SDK for applications that build their own agents. It covers four
+things: calling a model, describing and running a tool, confining what a tool may
+touch, and offering reusable instructions.
 
 There is no loop, no daemon, no storage and no session. The application owns the
 conversation and decides when to call a model or run a tool.
+
+One crate, with the core you always get and the implementations you opt into.
+`default = []` means the core needs three dependencies; an implementation is a
+feature name you write down, and one you do not write down is not in your dependency
+graph. An implementation lives inside the capability it serves —
+`inference/driver/`, `sandbox/host/`, `skill/index/` — so a driver binds a vendor and a
+sandbox host binds a platform, and neither leaks into the other.
 
 ## The modules
 

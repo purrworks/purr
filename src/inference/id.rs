@@ -4,8 +4,8 @@
 //! exactly one provider. A bare name would need a registry lookup whose answer could differ
 //! between two deployments that both serve `gpt-5`.
 //!
-//! The rest of the old identifier module — session ids, principals, sequence numbers — went
-//! with the layers that owned them: they are the runtime's nouns, not an adapter's.
+//! There is nothing else here: a session has no identity in this crate, because a session is the
+//! application's. A `ModelRef` is the only name a request carries.
 
 use serde::{Deserialize, Serialize};
 
