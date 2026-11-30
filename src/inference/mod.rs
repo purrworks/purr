@@ -16,6 +16,7 @@
 
 mod decision;
 mod details;
+pub mod driver;
 mod embedding;
 mod generation;
 pub mod id;

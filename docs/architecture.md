@@ -28,13 +28,16 @@ paid with features rather than with dependencies:
 [features]
 default = []
 skill-directory = ["dep:yaml_serde"]
+openai = ["dep:reqwest", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
 ```
 
 `default = []` is what makes the claim true: the core needs nothing beyond `serde`,
 `serde_json` and `async-trait`, and every implementation is a name a caller writes
-down. The first optional dependency is `skill-directory`, and it is what makes the
-two runs compile the same set, and `tests/core_dependencies.rs` holds the count. `dep:` means an implementation that is not enabled is not in the dependency
-graph at all, so `cargo tree` answers "what did I bring in" without qualification.
+down. `tests/core_dependencies.rs` holds the claim: the required list is exactly those
+three, and every optional dependency is reachable through a `dep:` entry, so none can
+sit in the manifest where nobody can turn it on. `dep:` also means an implementation
+that is not enabled is not in the dependency graph at all, so `cargo tree` answers
+"what did I bring in" without qualification.
 
 Implementations live **inside the capability they serve**, in one subdirectory each,
 because that is where a reader looks for them and because a driver and a sandbox host
@@ -84,17 +87,19 @@ skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources �
                       Live · Refresh     the same, rebuilt and swapped while it is being read
 ```
 
-An implementation sits in the capability it serves, behind a feature:
+Implementations sit in the capability they serve, behind a feature, and each one names only the
+routes it actually answers:
 
 ```text
 skill/index/         directory         a catalogue built by walking a directory
+inference/driver/    openai            text (whole or streamed), images, speech, transcription, embeddings, decisions
 ```
 
-`skill-directory` is the one implementation that ships today. `inference/driver/` and
-`sandbox/host/` are named because that is where a driver and a host go when one is
-written, not because one is here: a tree that listed `openai` or `seatbelt` would send a
-reader to enable a feature that does not exist, which is the failure a document about a
-tree nobody has always causes.
+Two implementations ship today. `openai` is one vendor, and its own directory grows one route at a
+time; the routes it does not carry are absent from its option types, not stubbed behind them. `sandbox/host/` stays
+named because that is where a host goes when one is written: a tree that listed `seatbelt` would
+send a reader to enable a feature that does not exist, which is the failure a document about a tree
+nobody has always causes.
 
 Dependencies point one way:
 
@@ -139,7 +144,11 @@ An application that needs them builds them.
 **A provider client in the core.** `inference` defines the traits, and a driver that
 implements one lives in `inference/driver/` behind a feature. What is absent is a
 client that arrives whether or not a caller asked for it, because then every build
-would carry a vendor's interface and every audit would include it.
+would carry a vendor's interface and every audit would include it. One driver exists —
+`openai`: a text turn over `POST /responses`, whole or streamed; an image over
+`POST /images/generations` and `/images/edits`; speech and a transcript over
+`POST /audio/speech` and `/audio/transcriptions`; a batch of documents into vectors over
+`POST /embeddings`; and a batch of typed questions into verdicts over `POST /decisions`.
 
 ## One vocabulary, and the check that replaces a type
 
@@ -248,15 +257,20 @@ Always present, and three is the whole list:
 An implementation adds its own row, behind a feature, and `dep:` keeps an implementation that is not
 enabled out of the dependency graph entirely:
 
-| Feature           | Crate        | Why                                                                                                                                                                                        |
-| ----------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `skill-directory` | `yaml_serde` | `SKILL.md` frontmatter is YAML, and a directory index is the only thing that has to parse it. The core never reads a file, so a caller who does not enable it never carries a YAML parser. |
+| Feature           | Crate                | Why                                                                                                                                                                                        |
+| ----------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `skill-directory` | `yaml_serde`         | `SKILL.md` frontmatter is YAML, and a directory index is the only thing that has to parse it. The core never reads a file, so a caller who does not enable it never carries a YAML parser. |
+| `openai`          | `reqwest`            | One vendor's HTTP surface. Default features are off: the default set selects native-tls, and which TLS stack a binary links is the binary's decision.                                      |
+| `openai`          | `eventsource-stream` | Server-sent events are a wire format with edge cases (CRLF, multi-line `data:`, a boundary that spans reads), and parsing them by hand is a bug per edge case.                             |
+| `openai`          | `futures-util`       | `.next()` over the event stream `eventsource-stream` produces.                                                                                                                             |
+| `openai`          | `base64`             | Inline media travels as a data URL, and an answer's bytes arrive base64-encoded.                                                                                                           |
+| `openai`          | `tokio`              | The `time` module: a stream that says nothing is a timeout, and hand-rolling that clock is a wheel the ecosystem already has.                                                              |
 
 `tests/core_dependencies.rs` keeps both halves honest: the required list is exactly the three above,
 and every optional dependency must be named by a feature as `dep:`, so none can sit in the manifest
 unreachable.
 
-`tokio` is a development dependency for `#[tokio::test]`. Anything else arrives with an
+`tokio` is also a development dependency for `#[tokio::test]`. Anything else arrives with an
 implementation, is named by a feature, and is compiled only when that feature is on.
 
 The absence of an implementation is not an oversight. A process host that cannot

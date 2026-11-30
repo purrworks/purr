@@ -34,6 +34,64 @@ enum variant; every new field is `#[serde(default)]`, so stored JSON still decod
 ### Added
 
 - `inference::Candidate`: one label a model weighed, and how likely it thought it was.
+- `inference::driver::openai`, behind the `openai` feature: a driver that answers one text turn over
+  `POST /responses`. `Config` takes an `Endpoint` (`OpenAi`, `Azure` on the v1 surface, or any base URL
+  that speaks the same wire), an `Auth` (`Bearer`, or a named header such as Azure's `api-key`), the
+  deadlines, and an optional default model. `ResponsesOptions` carries every knob that endpoint has,
+  typed: reasoning effort and summary, text format and verbosity, tool choice, truncation, service
+  tier, prompt-cache keys, hosted tools, and the `include` list.
+- The driver refuses what it cannot honour instead of degrading it: a part the wire has no field for
+  is `Unsupported` naming the message and the part, an output item it does not read is `Unusable`
+  naming the item, and a `finish_reason` this vocabulary lacks is never invented. A reasoning part
+  without both its id and its encrypted content is dropped with a warning, because replaying half of
+  one is a request the provider rejects.
+
+- `generate_stream` for the same route: `Start`, `Text`, `Reasoning`, `ToolCall` and `End` as they
+  arrive, and an answer taken from the terminal event rather than assembled from the fragments — so
+  what `result()` returns is the value the non-streaming call would have returned. An event this
+  driver does not read is skipped, which is safe only because the terminal object is the answer. A
+  stream that goes quiet for the idle window is `Timeout`; one that ends without a terminal event is
+  `Truncated`; one that produced an error reports that error rather than the truncation behind it.
+
+- Two image routes: `ImagesOptions` for `POST /images/generations` and `ImageEditOptions` for
+  `POST /images/edits`, selected by the options a call carries. An edit takes its source images from
+  the message and its mask from the options, because a matte is a knob of the call while
+  `Part::Image` already means "an image to edit". Image answers are the one place a provider fills in
+  this crate's per-content-kind breakdown, and `WorkKind::ImagesGenerated` counts what came back.
+  A URL result is marked `expiring_url` rather than downloaded — fetching it here would be a second
+  network door — and a revised prompt is reported, because what was drawn is then not what was asked.
+
+- Two audio routes: `AudioSpeechOptions` for `POST /audio/speech` and `AudioTranscriptionOptions`
+  for `POST /audio/transcriptions`, selected by the options a call carries. Speech answers the clip's
+  own bytes as one `Part::Audio`, with the media type its `response_format` implies and
+  `duration_millis: None` — a length this crate did not measure is not one it writes down — and the
+  only account it can give is `WorkKind::InputCharacters`, counted from the text that was sent. A
+  transcription uploads one inline recording, refusing a URL rather than fetching it for the same
+  reason an image result is not downloaded; `verbose_json` timestamps arrive as one `application/json`
+  `Part::Data` rather than being flattened into prose, and its usage is read as either tokens or a
+  duration in milliseconds, so a transcript that reported none stays unreported instead of zero.
+  Neither route streams: each has its own dialect to parse, so `generate_stream` says that rather
+  than quietly returning the whole answer.
+
+- One embedding route: `EmbeddingsOptions` for `POST /embeddings`, served through `Embedder` rather
+  than the generator's door, because a batch of documents is not a conversation. A document is read
+  as its text parts and anything else is refused at `input[i]` — this endpoint embeds text, and
+  flattening an image into its caption would be a request the caller did not make — and an empty
+  batch is refused before dispatch, because the door compares vectors with documents and zero of each
+  agrees. The vectors are sorted by the wire's `index` before they are returned, because
+  `EmbedResponse::vectors` promises input order and the wire does not; `usage.prompt_tokens` becomes
+  `input_tokens`, with no completion tokens and no price, since this endpoint reports neither.
+  `encoding_format` is fixed to `float`: asking for `base64` would only mean decoding the same
+  floats on the way in.
+
+- One decision route: `DecisionsOptions` for `POST /decisions`, served through `Decider`, with text
+  input and predicate, choice and score questions answered in order. Choice and score verdicts keep
+  their confidence and candidate distributions, while a refusal keeps `reason: None` because the
+  wire states no reason. A short answer, an out-of-range probability or a boolean choice is refused
+  rather than reattributed, clamped or coerced; unreported usage stays unreported.
+
+This driver has no video route and no chat-completions dialect: routes it does not serve are absent
+from the public surface rather than stubs answering `Unsupported`.
 
 ## 0.1.0-rc.1
 

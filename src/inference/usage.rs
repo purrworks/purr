@@ -49,10 +49,17 @@ pub enum WorkKind {
     /// Characters sent to a speech surface.
     #[serde(rename = "characters.input")]
     InputCharacters,
-    /// Generated audio length, in milliseconds.
+    /// Billed audio duration, in milliseconds.
+    ///
+    /// Billed, not measured: a provider charges whole seconds (and often a minimum), so a 0.3s clip
+    /// can come back as 1000. A caller that wants how long the audio actually is reads the media
+    /// itself — this field says what the call was charged for, which is what a meter is for.
     #[serde(rename = "audio.duration_ms")]
     AudioDurationMillis,
-    /// Generated video length, in milliseconds.
+    /// Billed video duration, in milliseconds.
+    ///
+    /// The same rule as [`Self::AudioDurationMillis`]: what the provider charged, not necessarily how
+    /// long the clip plays.
     #[serde(rename = "video.duration_ms")]
     VideoDurationMillis,
 }
