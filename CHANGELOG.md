@@ -7,6 +7,13 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
+- `inference::driver::Auth`: the credential shape moved out of the OpenAI driver, so a second vendor
+  reuses one `Bearer`/named-header type instead of copying its validation and redaction. It brings
+  two public methods with it — `header()` and `validate()` — because a caller sending its own request
+  to a gateway this crate has no driver for asks the same two questions. The move is not a break:
+  `inference::driver::openai::Auth` still resolves, because a moved type that keeps its old path is a
+  re-export.
+
 - `Provider::generate` and `Provider::generate_stream` now refuse a conversation that is not well
   formed — an assistant turn asking for tools that nothing answers, a tool result under a role that
   cannot carry it. `message::validate_well_formed` existed, was documented as the check before a

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::inference::ModelId;
+use crate::inference::driver::Auth;
 
 /// The route inside an endpoint, one variant per operation the driver serves.
 ///
@@ -150,84 +151,6 @@ impl Endpoint {
             .at("endpoint.base_url"));
         }
         Ok(())
-    }
-}
-
-/// How a credential travels.
-///
-/// Two shapes because two hosts want different ones: a bearer token, and a named header. Azure's v1
-/// surface accepts both — an `api-key` header, or `Authorization: Bearer` with an Entra ID token —
-/// and a gateway may want a third name. Which header is used is the endpoint's default unless the
-/// caller names one.
-#[derive(Clone, PartialEq, Eq)]
-pub enum Auth {
-    /// `Authorization: Bearer <value>`.
-    Bearer(String),
-    /// `{name}: {value}`, for a host that wants its own header.
-    Header {
-        /// The header name, without the colon.
-        name: String,
-        /// The value, sent verbatim.
-        value: String,
-    },
-}
-
-impl Auth {
-    /// The header this credential travels in, and the value to put there.
-    ///
-    /// The name belongs to the credential rather than to the host: a bearer token is
-    /// `Authorization: Bearer …` wherever it goes, including at Azure with an Entra ID token, and a
-    /// host that wants its own header says so with [`Auth::Header`].
-    pub(crate) fn header(&self) -> (&str, String) {
-        match self {
-            Self::Bearer(value) => ("authorization", format!("Bearer {value}")),
-            Self::Header { name, value } => (name.as_str(), value.clone()),
-        }
-    }
-
-    /// The value to send, without the scheme.
-    fn value(&self) -> &str {
-        match self {
-            Self::Bearer(value) | Self::Header { value, .. } => value,
-        }
-    }
-
-    /// Refuse a credential that cannot be sent.
-    fn validate(&self) -> Result<()> {
-        if self.value().is_empty() {
-            return Err(Error::invalid("a credential cannot be empty").at("auth"));
-        }
-        if let Self::Header { name, .. } = self {
-            if name.is_empty() {
-                return Err(Error::invalid("a credential header needs a name").at("auth.name"));
-            }
-            // A header name with a colon or a space does not reach the wire, and a value with a
-            // newline splits the request in two — the one place an injected newline matters.
-            if name.contains([':', ' ', '\t']) || name.chars().any(char::is_control) {
-                return Err(
-                    Error::invalid(format!("{name:?} is not a header name")).at("auth.name")
-                );
-            }
-        }
-        if self.value().chars().any(char::is_control) {
-            return Err(Error::invalid("a credential cannot carry a control character").at("auth"));
-        }
-        Ok(())
-    }
-}
-
-impl std::fmt::Debug for Auth {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The one thing this type must never do is print what it holds. Redaction lives here rather
-        // than in `Config`'s `Debug` so that a credential cannot leak through a second path.
-        match self {
-            Self::Bearer(_) => formatter.debug_tuple("Bearer").field(&"***").finish(),
-            Self::Header { name, .. } => formatter
-                .debug_struct("Header")
-                .field("name", name)
-                .field("value", &"***")
-                .finish(),
-        }
     }
 }
 
@@ -436,24 +359,6 @@ mod tests {
     }
 
     #[test]
-    fn the_header_belongs_to_the_credential_rather_than_to_the_host() {
-        // Azure's api-key and its Entra ID token are two different headers, so a host-derived default
-        // would be wrong for one of them. The credential says which, and a bearer keeps its scheme.
-        let bearer = Auth::Bearer("sk-1".to_owned());
-        let (name, value) = bearer.header();
-        assert_eq!(name, "authorization");
-        assert_eq!(value, "Bearer sk-1");
-
-        let key = Auth::Header {
-            name: "api-key".to_owned(),
-            value: "k".to_owned(),
-        };
-        let (name, value) = key.header();
-        assert_eq!(name, "api-key");
-        assert_eq!(value, "k");
-    }
-
-    #[test]
     fn an_azure_endpoint_answers_to_its_own_vendor_by_default() {
         // A deployment that routes on the vendor half of a `ModelRef` can hold both at once.
         let config = Config {
@@ -487,14 +392,6 @@ mod tests {
         assert!(printed.contains("***"), "{printed}");
         // The name is safe and useful; only the value is not.
         assert!(printed.contains("x-gateway-key"), "{printed}");
-
-        let header = Auth::Header {
-            name: "api-key".to_owned(),
-            value: "still-a-secret".to_owned(),
-        };
-        let printed = format!("{header:?}");
-        assert!(!printed.contains("still-a-secret"), "{printed}");
-        assert!(printed.contains("api-key"), "{printed}");
     }
 
     #[test]

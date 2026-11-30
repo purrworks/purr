@@ -49,7 +49,7 @@ pub use audio::{
     AudioResponseFormat, AudioSpeechOptions, AudioTranscriptionOptions, Granularity,
     TranscriptionResponseFormat, Voice,
 };
-pub use config::{Auth, Azure, Config, Endpoint};
+pub use config::{Azure, Config, Endpoint};
 pub use decisions::DecisionsOptions;
 pub use embeddings::EmbeddingsOptions;
 pub use images::{
@@ -67,6 +67,8 @@ pub use responses::{
     ReasoningMode, ReasoningSummary, ResponseFormat, ResponsesOptions, SearchContextSize,
     ServiceTier, ToolChoice, Truncation, Verbosity,
 };
+
+pub use crate::inference::driver::Auth;
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};

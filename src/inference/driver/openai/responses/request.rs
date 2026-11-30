@@ -34,7 +34,7 @@ pub(crate) struct Prepared {
 #[must_use]
 pub fn responses_body_for_bench(request: &ModelRequest) -> Value {
     let config = crate::inference::driver::openai::config::Config::new(
-        crate::inference::driver::openai::config::Auth::Bearer("bench".to_owned()),
+        crate::inference::driver::Auth::Bearer("bench".to_owned()),
     );
     build(request, &config, false)
         .map(|prepared| prepared.body)
@@ -408,9 +408,7 @@ mod tests {
     use crate::message::{Content, Message, Part, ToolArguments, ToolCall, ToolName};
 
     fn config() -> Config {
-        Config::new(crate::inference::driver::openai::config::Auth::Bearer(
-            "k".to_owned(),
-        ))
+        Config::new(crate::inference::driver::Auth::Bearer("k".to_owned()))
     }
 
     fn request(messages: Vec<Message>) -> ModelRequest {

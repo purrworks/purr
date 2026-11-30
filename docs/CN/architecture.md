@@ -76,11 +76,14 @@ skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources �
              index/   Directory          从 SKILL.md 目录读出的目录册，BM25 排序
                       Live · Refresh     同一份目录册，在读取过程中重建并整体替换
 inference/driver/
-             openai   Driver · Config · Endpoint · Auth
+             Auth     凭据的形状：一个 bearer token，或一个指名的 header
+             openai   Driver · Config · Endpoint
                       ResponsesOptions   一个文本回合，走 POST /responses
                       EmbeddingsOptions  一批文档，走 POST /embeddings
                       DecisionsOptions   一批带类型的问题，走 POST /decisions
 ```
+
+`Auth` 在供应商那一行之上，因为 header 的名字属于凭据，不属于收下它的 host。
 
 依赖只有一个方向：
 

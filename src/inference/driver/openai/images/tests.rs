@@ -19,9 +19,7 @@ use crate::message::{Content, MediaSource, Message, Part, Role};
 use crate::message::ToolArguments;
 
 fn config() -> Config {
-    Config::new(crate::inference::driver::openai::config::Auth::Bearer(
-        "k".to_owned(),
-    ))
+    Config::new(crate::inference::driver::Auth::Bearer("k".to_owned()))
 }
 
 fn request(messages: Vec<Message>) -> ModelRequest {
