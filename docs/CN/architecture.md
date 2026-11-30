@@ -23,7 +23,7 @@ seam 真的能用。
 ```toml
 [features]
 default = []
-openai = ["dep:reqwest"]
+skill-directory = ["dep:yaml_serde"]
 ```
 
 `default = []` 是让上面那句话成立的关键：核心除了 `serde`、`serde_json`、`async-trait` 什么都
@@ -71,8 +71,9 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
              Backend · Sandbox
 tool         Tool · ToolMeta · Registry · Binding
              Capability · CapSet · CapView · Allow
-skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources
+skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources · Warning
              index/   Directory          从 SKILL.md 目录读出的目录册，BM25 排序
+                      Live · Refresh     同一份目录册，在读取过程中重建并整体替换
 ```
 
 依赖只有一个方向：
@@ -153,7 +154,8 @@ error ← message ← inference ← tool
 目录索引会排序：Okapi BM25，两个字段，名字权重是描述的三倍——技能是靠名字被找到的，描述是第二眼才读的
 东西。词的前缀以半权重命中，且每个字段只取一次最佳命中，所以精确命中压过前缀，一个文档也无法靠同时前缀
 命中多个索引词项往上爬。CJK 按单字加相邻双字索引：这些文字没有空格，双字是不依赖分词词典的最小有意义
-单位。这里没有可调参数；想要别的排序，就该是另一个索引。
+单位。匹配不到的文档是缺席而不是排在最后，同分则保持目录册顺序，所以同一个问题问两次不会把一页结果重排。
+这里没有可调参数；想要别的排序，就该是另一个索引。
 
 一次部署会把指令放在不止一个地方——应用自带的一份、项目旁边的一份、用户自己维护的一份——所以
 `Sources` 按给定顺序读多个来源，**先到先得**。顺序就是策略：覆盖掉自带的一条技能，是把某个目录排在

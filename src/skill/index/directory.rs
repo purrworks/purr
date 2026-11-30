@@ -97,6 +97,11 @@ impl Directory {
             manifests.push((path.clone(), name.to_owned()));
         }
 
+        // Sorted because the entries come back in disk order, and the *first* error reported would
+        // otherwise differ between two machines with the same broken catalogue. The cost is nothing
+        // next to the reads.
+        manifests.sort_by(|left, right| left.0.cmp(&right.0));
+
         // Reading is the dominant cost of opening a catalogue — roughly eighteen microseconds of
         // syscalls per skill, against a few hundred bytes — and the reads are independent. Below a
         // threshold the threads cost more than they save, so small roots stay serial.
@@ -296,8 +301,13 @@ fn scalar(value: &yaml_serde::Value, path: &Path, key: &str) -> Result<String> {
         yaml_serde::Value::String(text) => Ok(text.clone()),
         yaml_serde::Value::Number(number) => Ok(number.to_string()),
         yaml_serde::Value::Bool(flag) => Ok(flag.to_string()),
+        yaml_serde::Value::Null => Err(Error::invalid(format!(
+            "{}: metadata `{key}` is empty; the specification allows strings, numbers and booleans",
+            path.join(ENTRY).display()
+        ))
+        .at("metadata")),
         _ => Err(Error::invalid(format!(
-            "{}: metadata `{key}` is a nested structure; the specification allows scalars",
+            "{}: metadata `{key}` is a list or a map; the specification allows scalars",
             path.join(ENTRY).display()
         ))
         .at("metadata")),
@@ -335,27 +345,21 @@ const WORKERS: usize = 4;
 /// about which error they report first.
 fn read_in_parallel(manifests: &[(PathBuf, String)]) -> Vec<Entry> {
     let chunk = manifests.len().div_ceil(WORKERS.min(manifests.len()));
-    let mut slots: Vec<Option<Entry>> = vec![None; manifests.len()];
+    // Every slot is written once and the scope waits for every worker, so the initial value is never
+    // read; a panicking worker unwinds the whole call rather than leaving a gap.
+    let mut slots: Vec<Entry> = vec![Ok(None); manifests.len()];
 
     std::thread::scope(|scope| {
         for (group, results) in manifests.chunks(chunk).zip(slots.chunks_mut(chunk)) {
             scope.spawn(move || {
                 for (slot, (path, name)) in results.iter_mut().zip(group) {
-                    *slot = Some(read_one(path, name));
+                    *slot = read_one(path, name);
                 }
             });
         }
     });
 
     slots
-        .into_iter()
-        .map(|slot| {
-            // A slot is filled by exactly one worker and the scope waits for all of them, so this arm
-            // is unreachable — but a catalogue that silently lost a skill would be worse than one that
-            // says it did.
-            slot.unwrap_or_else(|| Err(Error::invalid("a skill was not read").at("directory")))
-        })
-        .collect()
 }
 
 /// What one entry turns into.
@@ -874,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn a_skill_over_the_size_limit_is_refused_before_it_is_read() {
+    fn a_skill_over_the_size_limit_is_refused_after_one_byte_past_it() {
         let root = Root::new();
         // Valid frontmatter, then padding: the limit is about the file, not about the parse.
         let mut source = skill_md("name: review\ndescription: Check a diff\n");
@@ -1049,6 +1053,25 @@ mod tests {
         let page = directory.search(Query::all().offset(1).limit(1)).unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].name.as_str(), "beta");
+
+        // The boundaries the fixture in `catalogue.rs` cannot check: paging is applied by this type, not
+        // by the trait's default methods.
+        assert!(
+            directory.search(Query::all().limit(0)).unwrap().is_empty(),
+            "zero asks for none of them"
+        );
+        assert!(
+            directory
+                .search(Query::all().offset(99))
+                .unwrap()
+                .is_empty(),
+            "past the end is empty, not an error"
+        );
+        assert_eq!(
+            directory.search(Query::new("GAMMA")).unwrap().len(),
+            1,
+            "the query is case-insensitive"
+        );
 
         assert_eq!(directory.list().unwrap().len(), 3);
         assert_eq!(

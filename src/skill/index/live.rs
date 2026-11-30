@@ -51,6 +51,11 @@ impl Refresh {
 /// lock and swapped in whole — a search already in progress never waits for it. What waits is the next
 /// read, for the duration of moving an `Arc`.
 ///
+/// Two concurrent refreshes both rebuild and the later swap wins. Neither can leave a half-built
+/// catalogue — each swaps one `Arc` — but the order of the two returned [`Refresh`] values is not
+/// something a caller can rely on: each was computed against the snapshot that was being served when it
+/// started.
+///
 /// A refresh that fails keeps the previous snapshot serving. An agent whose skills failed to re-read is
 /// degraded; an agent whose skills vanished because a file was half-written is broken.
 pub struct Live {
@@ -280,6 +285,21 @@ mod tests {
             ["review"]
         );
         assert!(refresh.added.is_empty() && refresh.removed.is_empty());
+    }
+
+    #[test]
+    fn a_warning_alone_does_not_make_a_refresh_look_like_a_change() {
+        // "May I keep the prompt I built" is about the catalogue's text, not about diagnostics. A
+        // warning cannot appear without an entry appearing, changing or going away — which is why this
+        // has to be asserted rather than reached through a directory.
+        let refresh = Refresh {
+            warnings: vec![Warning {
+                about: "/srv/skills/a/SKILL.md".to_owned(),
+                message: "name disagrees with the directory".to_owned(),
+            }],
+            ..Refresh::default()
+        };
+        assert!(refresh.is_empty());
     }
 
     #[test]

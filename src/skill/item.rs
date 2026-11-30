@@ -41,10 +41,10 @@ pub struct Skill {
 
 /// The wire shape of a [`Skill`].
 ///
-/// Deserialization goes through [`Skill::new`] rather than through the fields above, because a type that
-/// can be built two ways with two sets of rules is a type whose rules are optional. A catalogue read
-/// from a configuration file therefore rejects a relative directory and an empty description for the
-/// same reason a directory scan does.
+/// Deserialization goes through [`Skill::new`] rather than assigning the fields above, so a catalogue
+/// read from a configuration file rejects a relative directory and an empty description for the same
+/// reason a directory scan does. The fields stay `pub`, so a value built by hand can still bypass both
+/// rules — this closes the door a caller is most likely to walk through, not every door.
 #[derive(Deserialize)]
 struct SkillFields {
     name: SkillName,

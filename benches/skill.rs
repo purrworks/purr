@@ -6,21 +6,23 @@
 //!
 //! Run with `cargo bench --features skill-directory`.
 //!
-//! Three of the rows are subtractions rather than measurements, which is where the interesting content
-//! is:
+//! Most of these rows are not measurements of one thing, and the interesting content is in the
+//! subtractions:
 //!
-//! - `open` covers `read_dir`, `metadata`, `read_to_string`, the YAML parse, the sort **and** building
-//!   the ranker, so it is one number for four costs. The row above it is the floor — reading every file
-//!   and discarding it — and the difference is parsing plus indexing. At 5000 skills that difference is
-//!   about 40 ms of 134 ms, which is why the ranker stays eager: making it lazy would buy a third of
-//!   that at the cost of interior mutability, for a cost paid once per process.
+//! - `open` covers `read_dir`, the read itself, the YAML parse, the sort and building the ranker. Above
+//!   sixty-four skills the reads run on four threads, so it is also a mixed serial/parallel number.
+//! - the row above it is a **serial** `is_dir` + `read_to_string` loop and nothing else, so
+//!   `open − floor` is parsing plus indexing **plus the parallel win**. It is not a parse-only number,
+//!   and it can be negative when the threads more than pay for the parse.
 //! - `every skill (empty query)` ranks nothing: it is the clone of the whole catalogue.
 //! - `one word − empty` is therefore rank plus sort, and `one word − limit(5)` is the clone of the
-//!   matches only. `limit` does **not** make ranking cheaper — every document is still scored; it only
-//!   caps what is cloned.
+//!   matches only. `limit` does **not** make ranking cheaper — every skill is scored and the whole set
+//!   is sorted; it only caps what is cloned.
 //!
-//! The fixture's descriptions all contain `documents` and `tables`, so those two queries match every
-//! skill (`df = N`): the worst case for ranking, not the typical one. `tables 4` matches a tenth.
+//! Selectivity is exercised at both ends and in the middle: `documents` and `tables` are in every
+//! description (`df = N`, the worst case), a category word is in an eighth of them, and `0004` names a
+//! single skill. Read the unlimited rows against `empty` to see what the clone costs, and the
+//! `limit(5)` rows to see what ranking alone costs.
 
 #![expect(
     clippy::expect_used,
@@ -72,11 +74,17 @@ impl Drop for Root {
 /// A body shaped like a real one: a name, a sentence, and a few sentences of body text.
 fn manifest(index: usize, body: usize) -> String {
     format!(
-        "---\nname: skill-{index:04}\ndescription: Does thing {index} with documents and tables\n\
+        "---\nname: skill-{index:04}\ndescription: Does thing {index} with documents and tables for {}\n\
          metadata:\n  version: 1.{index}\n---\n\n# Skill {index}\n\n{}\n",
+        CATEGORIES[index % CATEGORIES.len()],
         "Read the input, decide what it is, then write the output. ".repeat(body / 58 + 1)
     )
 }
+
+/// Eight words, one per skill by index, so a query can select a fraction of the catalogue.
+const CATEGORIES: [&str; 8] = [
+    "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
+];
 
 /// The median of a few runs: a single sample on a shared machine measures the machine.
 fn median(mut samples: Vec<Duration>) -> Duration {
@@ -152,7 +160,7 @@ fn main() {
         for (label, query) in [
             ("every skill matches (one word)", "documents"),
             ("every skill matches (two words)", "tables documents"),
-            ("a tenth of the catalogue", "tables 4"),
+            ("an eighth of the catalogue", "alpha"),
             ("a single skill (one exact term)", "0004"),
             ("a name prefix", "skill-04"),
             ("a miss", "kubernetes"),
@@ -163,6 +171,16 @@ fn main() {
                 time(50, || directory.search(Query::new(query)).expect("search")),
             );
         }
+        // The same query twice: the unlimited row pays for cloning every match, this one only for
+        // cloning five. The difference is what selectivity is worth on the ranking path.
+        report(
+            &format!("search an eighth, limit(5), {size} skills"),
+            time(50, || {
+                directory
+                    .search(Query::new("alpha").limit(5))
+                    .expect("search")
+            }),
+        );
         report(
             &format!("search with limit(5), {size} skills"),
             time(50, || {

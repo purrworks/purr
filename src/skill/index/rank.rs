@@ -31,6 +31,12 @@ const NAME_WEIGHT: f64 = 3.0;
 /// What a prefix match is worth against an exact one.
 const PREFIX_WEIGHT: f64 = 0.5;
 
+// How often the single-candidate fast path ran, so a test can prove it is reachable.
+#[cfg(test)]
+thread_local! {
+    static FAST_PATH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A term, interned. Ids are dense and assigned in first-seen order.
 type Term = u32;
 
@@ -145,6 +151,8 @@ impl Ranker {
             // One candidate is the common case — a query term that is indexed as written — and it needs
             // no bookkeeping: there is nothing to choose between, so the postings are the scores.
             if let [(id, true)] = candidates[..] {
+                #[cfg(test)]
+                FAST_PATH.with(|hits| hits.set(hits.get() + 1));
                 for &(document, frequency) in &self.name_postings[id as usize] {
                     let index = document as usize;
                     scores[index] += NAME_WEIGHT
@@ -553,7 +561,9 @@ mod tests {
 
     #[test]
     fn a_chinese_fragment_matches_without_a_dictionary() {
-        // `表格` is indexed as 表, 格 and 表格; a two-character query finds it with no segmentation.
+        // `表格` is indexed as 表, 格 and 表格. The pair is what `tokens_keep_chinese_characters_and_pairs`
+        // pins; what this checks is the query side — `表` matches the indexed 表格 as a prefix, so a
+        // fragment finds the word without a segmentation dictionary.
         assert_eq!(ranked("表格"), ["cjk"]);
     }
 
@@ -874,9 +884,6 @@ mod differential {
         for _ in 0..400 {
             let size = rng.next() % 13;
             let skills = catalogue(&mut rng, size);
-            if skills.is_empty() {
-                continue;
-            }
             let ranker = Ranker::new(&skills);
             for query in queries(&mut rng) {
                 let expected = reference(&skills, &query);
@@ -918,15 +925,19 @@ mod differential {
             }
         }
 
-        assert!(compared > 1000, "only {compared} comparisons ran");
+        assert!(compared > 3500, "only {compared} comparisons ran");
     }
 
     #[test]
     fn a_single_exact_term_takes_the_shortcut_and_says_the_same_thing() {
         // The fast path exists for the common query, and it is the one place where the postings *are*
-        // the answer instead of being folded through per-document bookkeeping.
+        // the answer instead of being folded through per-document bookkeeping. Both halves are
+        // asserted: the page is the rules' page, and the shortcut actually ran — without the second,
+        // deleting the branch would leave this test green.
         let skills = catalogue(&mut Rng(7), 6);
         let ranker = Ranker::new(&skills);
+
+        let before = FAST_PATH.with(std::cell::Cell::get);
         for query in ["web", "data", "hook"] {
             let expected: Vec<usize> = reference(&skills, query)
                 .into_iter()
@@ -934,5 +945,7 @@ mod differential {
                 .collect();
             assert_eq!(ranker.rank(query), expected, "query {query:?}");
         }
+        let after = FAST_PATH.with(std::cell::Cell::get);
+        assert!(after > before, "the shortcut never ran");
     }
 }

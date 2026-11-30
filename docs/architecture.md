@@ -27,12 +27,12 @@ paid with features rather than with dependencies:
 ```toml
 [features]
 default = []
-openai = ["dep:reqwest"]
+skill-directory = ["dep:yaml_serde"]
 ```
 
 `default = []` is what makes the claim true: the core needs nothing beyond `serde`,
 `serde_json` and `async-trait`, and every implementation is a name a caller writes
-down. It starts proving something with the first optional dependency; until then the
+down. The first optional dependency is `skill-directory`, and it is what makes the
 two runs compile the same set, and `tests/core_dependencies.rs` holds the count. `dep:` means an implementation that is not enabled is not in the dependency
 graph at all, so `cargo tree` answers "what did I bring in" without qualification.
 
@@ -79,8 +79,9 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
              Backend · Sandbox
 tool         Tool · ToolMeta · Registry · Binding
              Capability · CapSet · CapView · Allow
-skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources
+skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources · Warning
              index/   Directory          a catalogue read from a directory, ranked by BM25
+                      Live · Refresh     the same, rebuilt and swapped while it is being read
 ```
 
 An implementation sits in the capability it serves, behind a feature:
@@ -195,7 +196,8 @@ a caller wanting a different ranking wants a different index.
 A name that disagrees with its directory is a **warning**, not a failure. The specification says they
 match, third-party skills break it often enough that refusing them would refuse skills that work, so the
 name from the frontmatter is kept — it is the one a model sees — and `Directory::warnings` reports the
-disagreement, in the same stable order as the skills. A reader that turns it into a failure refuses
+disagreement, in a stable order of its own — sorted by path, which is not the same order the skills
+come in, because a warning exists precisely when a name and a directory disagree. A reader that turns it into a failure refuses
 working skills; a reader that drops it makes the oddity invisible.
 
 A running application needs its catalogue to follow the filesystem, and the schedule is the caller's:

@@ -30,7 +30,7 @@ sandbox host binds a platform, and neither leaks into the other.
 | `inference` | Model identity, capabilities and limits, call shapes, streaming, and the accounting attached to an answer. |
 | `sandbox`   | The boundary and its four dimensions, what a backend can enforce, and the sessions it runs.                |
 | `tool`      | `Tool`, `Registry`, `Binding`, `CapSet`: the half that executes.                                           |
-| `skill`     | `Skill`, `SkillName`, `SkillMeta`, `Query`, `SkillIndex`: small, discoverable instructions.                |
+| `skill`     | `Skill`, `SkillName`, `SkillMeta`, `Query`, `SkillIndex`, `Sources`: small, discoverable instructions.     |
 
 Dependencies point one way:
 
