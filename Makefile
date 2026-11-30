@@ -25,7 +25,7 @@ export RUSTDOCFLAGS := -D warnings
 
 .DEFAULT_GOAL := help
 
-.PHONY: help fmt fmt-check fmt-rust fmt-docs lint test bench doc deny ci setup
+.PHONY: help fmt fmt-check fmt-rust fmt-docs lint test bench doc deny package msrv msrv-toolchain ci setup
 
 help:
 	@echo "make fmt        write formatting (Rust, then documents)"
@@ -34,11 +34,13 @@ help:
 	@echo "make test       the test suite, with and without every feature"
 	@echo "make doc        rustdoc, warnings as errors (broken links fail)"
 	@echo "make deny       licenses, advisories, banned crates"
+	@echo "make package    the tarball a registry would receive, built and verified"
+	@echo "make msrv       the suite on the compiler `rust-version` promises"
 	@echo "make ci         everything a pull request must pass"
 	@echo "make setup      install the tools these rules need"
 
 # Everything a pull request must pass.
-ci: fmt-check lint test doc deny
+ci: fmt-check lint test doc deny package msrv
 
 # Format everything: sources, then documents.
 fmt: fmt-rust fmt-docs
@@ -85,10 +87,34 @@ deny:
 		echo "cargo-deny is not installed. Run: make setup"; exit 1; }
 	cargo deny check
 
+# The tarball a registry would receive, packaged and compiled. `--allow-dirty` on purpose: what is being
+# checked is the package, not the state of the working tree, and a gate that fails because a file is
+# uncommitted is a gate about git rather than about the crate.
+package:
+	cargo publish --dry-run --locked --allow-dirty
+
+# `rust-version` is a promise to anyone on an older compiler, and nothing else in this file checks it: a
+# gate that only ever runs the pinned toolchain cannot tell whether the promise still holds. The number is
+# read from the manifest so it exists once.
+MSRV := $(shell sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+
+msrv:
+	@test -n "$(MSRV)" || { echo "Cargo.toml names no rust-version"; exit 1; }
+	@rustup toolchain list | grep -q "^$(MSRV)" || { \
+		echo "the $(MSRV) toolchain is not installed. Run: make setup"; exit 1; }
+	cargo +$(MSRV) test --no-default-features
+	cargo +$(MSRV) test --all-features
+
+# The compiler the rule above needs, installed. Idempotent, so a workflow can call it unconditionally.
+msrv-toolchain:
+	@test -n "$(MSRV)" || { echo "Cargo.toml names no rust-version"; exit 1; }
+	rustup toolchain install $(MSRV) --profile minimal
+
 # The tools the rules above need. `npm ci` installs exactly the lockfile and never edits it,
 # which is what a gate wants; `--locked` keeps cargo-deny's own dependency resolution fixed.
 setup: $(PRETTIER)
 	@command -v cargo-deny >/dev/null || cargo install cargo-deny --locked
+	@$(MAKE) --no-print-directory msrv-toolchain
 
 $(PRETTIER): package.json package-lock.json
 	@echo "installing prettier from package-lock.json (npm ci)…"
