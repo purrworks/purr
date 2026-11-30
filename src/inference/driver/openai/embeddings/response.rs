@@ -47,11 +47,33 @@ pub(crate) fn parse(
                 )
                 .at(format!("data[{position}].embedding[{coordinate}]"))
             })?;
-            vector.push(number as f32);
+            let narrowed = number as f32;
+            if !narrowed.is_finite() {
+                // A number the vector's own type cannot hold arrives as an infinity, and an
+                // infinity poisons every distance computed from it without ever failing.
+                return Err(Error::new(
+                    ErrorKind::Unusable,
+                    format!("embedding {position} has a coordinate beyond what f32 can hold"),
+                )
+                .at(format!("data[{position}].embedding[{coordinate}]")));
+            }
+            vector.push(narrowed);
         }
         indexed.push((index, vector));
     }
     indexed.sort_by_key(|(index, _)| *index);
+    // A count that agrees is not a permutation: the door compares how many vectors came back with
+    // how many documents were sent, so two vectors under one index would pass it while a document
+    // silently received another's vector. One place per document is what this answer must be.
+    for (position, (index, _)) in indexed.iter().enumerate() {
+        if *index != position as u64 {
+            return Err(Error::new(
+                ErrorKind::Unusable,
+                format!("an embedding is indexed {index} where document {position} was expected"),
+            )
+            .at("data"));
+        }
+    }
 
     let model = match body["model"].as_str() {
         Some(answered) => ModelRef::new(format!("{vendor}/{answered}"))?,

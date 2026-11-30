@@ -142,6 +142,43 @@ fn an_embedding_without_an_index_is_refused_rather_than_placed_by_position() {
 }
 
 #[test]
+fn a_repeated_index_is_refused_because_a_count_that_agrees_is_not_a_permutation() {
+    let repeated = json!({
+        "data": [
+            {"index": 0, "embedding": [0.5, 0.25]},
+            {"index": 0, "embedding": [-0.75, 1.5]},
+        ],
+    });
+    let error = parse(&repeated, "openai", &model(), None).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("data"));
+    assert!(error.message.contains("indexed 0"), "{error:?}");
+}
+
+#[test]
+fn an_index_past_the_last_document_is_refused_by_the_index_it_names() {
+    let past_the_end = json!({"data": [{"index": 5, "embedding": [0.5]}]});
+    let error = parse(&past_the_end, "openai", &model(), None).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unusable);
+    assert_eq!(error.field.as_deref(), Some("data"));
+    assert!(error.message.contains("indexed 5"), "{error:?}");
+}
+
+#[test]
+fn a_coordinate_beyond_what_f32_holds_is_refused_rather_than_becoming_an_infinity() {
+    for value in [3.5e38_f64, -3.5e38_f64] {
+        let body = json!({"data": [{"index": 0, "embedding": [value]}]});
+        let error = parse(&body, "openai", &model(), None).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unusable, "{value}");
+        assert_eq!(
+            error.field.as_deref(),
+            Some("data[0].embedding[0]"),
+            "{value}"
+        );
+    }
+}
+
+#[test]
 fn a_response_with_fewer_vectors_than_documents_is_left_to_the_door() {
     let short = json!({
         "model": "text-embedding-3-small",
