@@ -1,11 +1,14 @@
 //! The HTTP rules every vendor driver shares.
 //!
-//! The client, its per-call deadline, response headers and transport failures belong above any one
-//! vendor: a gateway speaks the same transport even when its error codes have a vendor's vocabulary.
+//! The client, its per-call deadline, request and response headers, a `Retry-After` and transport
+//! failures belong above any one vendor: a gateway speaks the same transport even when its error
+//! codes have a vendor's vocabulary. A header that cannot cross the wire and a delay a host asked for
+//! are facts about HTTP, not about a host — so they are decided once here rather than once per driver,
+//! where the weaker of two copies would quietly become the rule.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::error::{Error, ErrorKind, Result};
 
@@ -72,6 +75,103 @@ pub(crate) fn header(headers: &HeaderMap, name: &str) -> Option<String> {
 /// fallback a log from a gateway deployment could not be joined to the host's log.
 pub(crate) fn request_id(headers: &HeaderMap) -> Option<String> {
     header(headers, "request-id").or_else(|| header(headers, "x-request-id"))
+}
+
+/// One header, or the error naming which one could not be built.
+///
+/// A header that does not fit is refused where the request is assembled rather than dropped: a
+/// request that reached a gateway without it would fail as the wrong kind of call, not as the typing
+/// mistake it is.
+pub(crate) fn insert(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
+    let name = HeaderName::try_from(name)
+        .map_err(|_| Error::invalid(format!("{name:?} is not a header name")).at("headers"))?;
+    let value = HeaderValue::try_from(value).map_err(|_| {
+        Error::invalid(format!("the value for {name} cannot be sent")).at("headers")
+    })?;
+    headers.insert(name, value);
+    Ok(())
+}
+
+/// How long a `Retry-After` asks for, in milliseconds, against a clock the caller supplies.
+///
+/// Two forms are legal on the wire and both appear in practice: a number of seconds, and an HTTP
+/// date. The clock is a parameter rather than a read so that the function is a fact about the header
+/// and not about when the test ran.
+pub(crate) fn retry_after_millis(value: &str, now_epoch_millis: u64) -> Option<u64> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(seconds.saturating_mul(1_000));
+    }
+    let at = http_date_epoch_millis(value)?;
+    Some(at.saturating_sub(now_epoch_millis))
+}
+
+/// Milliseconds since the epoch, for turning a date-shaped `Retry-After` into a delay.
+pub(crate) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
+}
+
+/// An IMF-fixdate, as Unix milliseconds.
+///
+/// `Sun, 06 Nov 1994 08:49:37 GMT`. The two obsolete forms RFC 7231 still permits are not parsed: a
+/// header that arrives in one of them is a header this crate does not understand, and inventing a
+/// delay is worse than reporting none.
+fn http_date_epoch_millis(value: &str) -> Option<u64> {
+    let mut parts = value.split_whitespace();
+    let _weekday = parts.next()?;
+    let day = parts.next()?.parse::<i64>().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = parts.next()?.parse::<i64>().ok()?;
+    let mut clock = parts.next()?.split(':');
+    let hour = clock.next()?.parse::<i64>().ok()?;
+    let minute = clock.next()?.parse::<i64>().ok()?;
+    let second = clock.next()?.parse::<i64>().ok()?;
+    if clock.next().is_some() || parts.next() != Some("GMT") || parts.next().is_some() {
+        return None;
+    }
+    if !(1..=31).contains(&day) || !(0..24).contains(&hour) || !(0..60).contains(&minute) {
+        return None;
+    }
+    if !(0..61).contains(&second) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    u64::try_from(seconds).ok().map(|seconds| seconds * 1_000)
+}
+
+/// Days since 1970-01-01 for a civil date, by way of a 400-year era.
+///
+/// The arithmetic is Howard Hinnant's, which is the shortest version that is right for every date
+/// rather than only for the ones a test happened to pick.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = (month + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 /// A transport failure, as one of this crate's kinds.
@@ -227,5 +327,51 @@ mod tests {
         assert!(error.is_timeout());
         assert_eq!(transport(error).kind, ErrorKind::Timeout);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_retry_after_in_seconds_is_a_delay() {
+        assert_eq!(retry_after_millis("7", 0), Some(7_000));
+        assert_eq!(retry_after_millis(" 0 ", 12_345), Some(0));
+    }
+
+    #[test]
+    fn a_retry_after_as_a_date_is_the_difference_from_the_clock_it_was_given() {
+        // The example date from RFC 7231, 784111777 seconds after the epoch. A date-shaped header is
+        // as legal as a number of seconds, so reading only one form would turn a host's delay into
+        // "no delay" and let a caller retry on its own schedule.
+        let now = 784_111_777_000;
+        assert_eq!(
+            retry_after_millis("Sun, 06 Nov 1994 08:49:37 GMT", now - 5_000),
+            Some(5_000)
+        );
+        // A date already past is a delay of nothing, not an error and not a negative number.
+        assert_eq!(
+            retry_after_millis("Sun, 06 Nov 1994 08:49:37 GMT", now + 60_000),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_header_this_crate_does_not_understand_reports_no_delay_rather_than_zero() {
+        // Zero would read as "retry now", which is a claim; `None` is the absence of one.
+        for value in [
+            "",
+            "soon",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun 06 Nov 1994",
+        ] {
+            assert_eq!(retry_after_millis(value, 0), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn the_date_arithmetic_agrees_with_dates_before_the_epoch() {
+        // A negative second count exercises the era branch, which is where a hand-written calendar
+        // usually goes wrong.
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(1969, 12, 31), -1);
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+        assert_eq!(days_from_civil(1600, 1, 1), -135_140);
     }
 }

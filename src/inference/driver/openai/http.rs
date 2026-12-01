@@ -1,9 +1,10 @@
-//! What went wrong, read from the wire.
+//! What went wrong, read from the wire, in this vendor's words.
 //!
-//! Three translations live here and nothing else does, because they are the only three facts a
-//! transport has that a caller can act on: a status becomes an [`ErrorKind`], an `error` envelope
-//! becomes a message and a coordinate, and a `Retry-After` becomes a delay field rather than a
-//! number somebody parses out of prose.
+//! Two translations live here and nothing else does: a status and an `error` envelope become an
+//! [`ErrorKind`], a message and a coordinate. The table is this vendor's — `model_not_found` is a
+//! name to change rather than a missing route — so it stays here rather than in the shared transport,
+//! where it would be the wrong answer for the next host. How long a refusal asked a caller to wait is
+//! the same rule for every host, and lives in `transport`.
 
 use serde::Deserialize;
 
@@ -103,80 +104,6 @@ fn kind_of_status(status: u16) -> ErrorKind {
     }
 }
 
-/// How long a `Retry-After` asks for, in milliseconds, against a clock the caller supplies.
-///
-/// Two forms are legal on the wire and both appear in practice: a number of seconds, and an HTTP
-/// date. The clock is a parameter rather than a read so that the function is a fact about the header
-/// and not about when the test ran.
-pub(crate) fn retry_after_millis(value: &str, now_epoch_millis: u64) -> Option<u64> {
-    let value = value.trim();
-    if value.is_empty() {
-        return None;
-    }
-    if let Ok(seconds) = value.parse::<u64>() {
-        return Some(seconds.saturating_mul(1_000));
-    }
-    let at = http_date_epoch_millis(value)?;
-    Some(at.saturating_sub(now_epoch_millis))
-}
-
-/// An IMF-fixdate, as Unix milliseconds.
-///
-/// `Sun, 06 Nov 1994 08:49:37 GMT`. The two obsolete forms RFC 7231 still permits are not parsed: a
-/// header that arrives in one of them is a header this crate does not understand, and inventing a
-/// delay is worse than reporting none.
-fn http_date_epoch_millis(value: &str) -> Option<u64> {
-    let mut parts = value.split_whitespace();
-    let _weekday = parts.next()?;
-    let day = parts.next()?.parse::<i64>().ok()?;
-    let month = match parts.next()? {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let year = parts.next()?.parse::<i64>().ok()?;
-    let mut clock = parts.next()?.split(':');
-    let hour = clock.next()?.parse::<i64>().ok()?;
-    let minute = clock.next()?.parse::<i64>().ok()?;
-    let second = clock.next()?.parse::<i64>().ok()?;
-    if clock.next().is_some() || parts.next() != Some("GMT") || parts.next().is_some() {
-        return None;
-    }
-    if !(1..=31).contains(&day) || !(0..24).contains(&hour) || !(0..60).contains(&minute) {
-        return None;
-    }
-    if !(0..61).contains(&second) {
-        return None;
-    }
-    let days = days_from_civil(year, month, day);
-    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
-    u64::try_from(seconds).ok().map(|seconds| seconds * 1_000)
-}
-
-/// Days since 1970-01-01 for a civil date, by way of a 400-year era.
-///
-/// The arithmetic is Howard Hinnant's, which is the shortest version that is right for every date
-/// rather than only for the ones a test happened to pick.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let month_prime = (month + 9) % 12;
-    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,49 +154,5 @@ mod tests {
             let body = format!(r#"{{"error":{{"code":"{code}","message":"nope"}}}}"#);
             assert_eq!(status_error(404, &body).kind, ErrorKind::UnknownModel);
         }
-    }
-
-    #[test]
-    fn a_retry_after_in_seconds_is_a_delay() {
-        assert_eq!(retry_after_millis("7", 0), Some(7_000));
-        assert_eq!(retry_after_millis(" 0 ", 12_345), Some(0));
-    }
-
-    #[test]
-    fn a_retry_after_as_a_date_is_the_difference_from_the_clock_it_was_given() {
-        // The example date from RFC 7231, 784111777 seconds after the epoch.
-        let now = 784_111_777_000;
-        assert_eq!(
-            retry_after_millis("Sun, 06 Nov 1994 08:49:37 GMT", now - 5_000),
-            Some(5_000)
-        );
-        // A date already past is a delay of nothing, not an error and not a negative number.
-        assert_eq!(
-            retry_after_millis("Sun, 06 Nov 1994 08:49:37 GMT", now + 60_000),
-            Some(0)
-        );
-    }
-
-    #[test]
-    fn a_header_this_crate_does_not_understand_reports_no_delay_rather_than_zero() {
-        // Zero would read as "retry now", which is a claim; `None` is the absence of one.
-        for value in [
-            "",
-            "soon",
-            "Sunday, 06-Nov-94 08:49:37 GMT",
-            "Sun 06 Nov 1994",
-        ] {
-            assert_eq!(retry_after_millis(value, 0), None, "{value:?}");
-        }
-    }
-
-    #[test]
-    fn the_date_arithmetic_agrees_with_dates_before_the_epoch() {
-        // A negative second count exercises the era branch, which is where a hand-written calendar
-        // usually goes wrong.
-        assert_eq!(days_from_civil(1970, 1, 1), 0);
-        assert_eq!(days_from_civil(1969, 12, 31), -1);
-        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
-        assert_eq!(days_from_civil(1600, 1, 1), -135_140);
     }
 }

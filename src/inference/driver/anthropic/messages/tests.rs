@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::super::{
     Anthropic, Auth, CacheControl, Config, Effort, MessagesOptions, OutputFormat, ServiceTier,
-    Speed, Thinking, ThinkingDisplay, ToolChoice, retry_after_millis, status_error,
+    Speed, Thinking, ThinkingDisplay, ToolChoice, status_error,
 };
 use super::request::build;
 use super::response::parse;
@@ -1058,13 +1058,4 @@ fn a_body_that_is_not_an_envelope_falls_back_to_the_status() {
         error.message.contains("brand_new_error"),
         "the host's own word is kept: {error:?}"
     );
-}
-
-#[test]
-fn a_retry_after_in_seconds_is_a_delay_and_a_date_is_not_a_guess() {
-    assert_eq!(retry_after_millis("7"), Some(7_000));
-    assert_eq!(retry_after_millis(" 0 "), Some(0));
-    for value in ["", "soon", "Sun, 06 Nov 1994 08:49:37 GMT"] {
-        assert_eq!(retry_after_millis(value), None, "{value:?}");
-    }
 }
