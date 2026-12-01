@@ -18,9 +18,8 @@
 //! the application owns the conversation and decides when to call a model or run a tool. An
 //! implementation of a seam — a driver, a sandbox host, a skill index — is a feature a caller enables,
 //! so a build that enables none of them carries no vendor interface at all. `openai` and `anthropic`
-//! are such features, and each carries the routes its own vendor serves. `sandbox::host::local` is the
-//! one exception, and it is an exception because it costs nothing: it needs no crate, so every build
-//! has it, and a feature for code that arrives for free would be a name to write down for no answer.
+//! are such features, and each carries the routes its own vendor serves; `sandbox-local` is one too,
+//! because a host binds a runtime and a caller who does not want a process host should not compile one.
 //! `docs/architecture.md` states the rules that decide where a type lives.
 
 pub mod error;

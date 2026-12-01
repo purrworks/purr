@@ -7,8 +7,8 @@ caller has to act on is named with the shape it changed.
 
 ### Added
 
-- `sandbox::host::local`: the first sandbox host, and the one every build has. `Local` implements
-  `Backend` over `std::process`, so a session is a real OS process: `LocalManager::start` builds the
+- `sandbox::host::local`: the first sandbox host. `Local` implements `Backend` over `tokio::process`,
+  so a session is a real OS process: `LocalManager::start` builds the
   command from `SessionSpec.argv`, sets its working directory and an environment that is only the
   `EnvPolicy` allow-list plus `EnvPolicy.inject`, and opens the three pipes. `LocalSession` reads the
   two output streams by cursor, writes and closes its input, terminates the process, and maps an exit
@@ -22,9 +22,14 @@ caller has to act on is named with the shape it changed.
   a kernel allocation rather than a flag on a pipe — and a session that asks for one is refused with
   `Unsupported` at `tty`.
 
-  This is the one implementation **not** behind a feature: it needs no crate, so `default = []` still
-  runs a command, and `cargo tree` gains no entry. It blocks the calling thread, which is the price of
-  reaching for nothing outside the standard library: a session is driven from a blocking task.
+  It is behind the feature `sandbox-local`, and that is what a caller has to do about it: enable the
+  feature, and be on a tokio runtime. A session is tasks — two drain the pipes into the log, one owns
+  the child for the session's life, and a parked read is woken by a chunk rather than by a clock — so
+  the host needs tokio, and a caller who does not want a process host does not compile one. A boundary
+  opened on one runtime cannot be driven from another, because the tasks live on the runtime that
+  spawned them. `default = []` still means a core build carries no implementation at all, and `openai`
+  or `anthropic` alone now compile tokio's process machinery too, because one crate serves all three
+  features.
 
 ### Changed
 

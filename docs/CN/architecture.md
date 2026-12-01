@@ -23,6 +23,7 @@ seam 真的能用。
 ```toml
 [features]
 default = []
+sandbox-local = ["dep:tokio"]
 skill-directory = ["dep:yaml_serde"]
 openai = ["dep:reqwest", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
 # 第二个驱动指名的是同一批 crate：它们是任何走 HTTP 的驱动都需要的，不属于某一家供应商。
@@ -45,7 +46,9 @@ anthropic = ["dep:reqwest", "dep:eventsource-stream", "dep:futures-util", "dep:b
 
 `supervisor` 是宿主中与限制无关的那一半：它启动进程、按游标保留输出、回收退出并管理生命周期；
 一个宿主只提供自己能 enforce 什么，以及它的限制怎样包在 argv 前面，此外什么都没有——`local`
-这两样都回答“没有”。
+这两样都回答“没有”。它下面，一个会话就是 tokio 运行时上的几个任务：两个把管道读进日志，一个
+在会话的整个生命周期里持有子进程，而一次停住的读是被一块输出叫醒的，不是被时钟问醒的。正因为
+这个运行时，宿主藏在 `sandbox-local` 后面，而不是在每个构建里。
 
 `tool/` 没有这样的目录。工具是应用自己的代码——工具**就是**这个——所以这个 crate 只提供执行一个
 工具的机制，一个工具都不提供。
@@ -56,8 +59,9 @@ anthropic = ["dep:reqwest", "dep:eventsource-stream", "dep:futures-util", "dep:b
   不是临时捷径。目录名说明了那里的代码**为什么**被允许这么做：它在绑定 crate 之外的东西。
   `serde`、`serde_json`、`async-trait` 不是这条规则的例外——它们是核心永远带着的三个 crate，
   规则管的是其余那些。
-- **测试跑两遍**：不开任何 feature 一遍，全开一遍。只跑全集的检查无法回答核心是否还能独立
-  成立；前一遍才是回答上面那句声明的那一遍。
+- **测试跑三遍**：不开任何 feature 一遍，全开一遍，单独开沙箱宿主一遍。只跑全集的检查无法回答
+  核心是否还能独立成立；第一遍才是回答上面那句声明的那一遍，第三遍回答的是另一个问题——单独
+  编译某个 feature 时它是否成立，而前两遍都不编译这个组合。
 
 ## 模块
 
@@ -229,24 +233,22 @@ trait。
 | `serde_json`  | `ToolArguments` 要保留模型发来的字节。                                                                                                              |
 | `async-trait` | 在固定的工具链上，trait 里的 `async fn` 不是对象安全的，而 `Provider` 必须持有 `dyn Generator`；替代方案是在每个驱动里手写 `Pin<Box<dyn Future>>`。 |
 
-实现自己的依赖单独一行，藏在 feature 后面；`dep:` 让没启用的实现根本不在依赖图里。`local` 没有
-这样的行，因为它没有任何 crate：`std::process` 是标准库，没有需要打开的东西。
+实现自己的依赖单独一行，藏在 feature 后面；`dep:` 让没启用的实现根本不在依赖图里。
 
-| Feature               | Crate                | 为什么                                                                                                                                         |
-| --------------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `skill-directory`     | `yaml_serde`         | `SKILL.md` 的 frontmatter 是 YAML，而目录索引是唯一必须解析它的东西。核心从不读文件，所以不启用这个 feature 的调用方不会背上一个 YAML 解析器。 |
-| `openai`、`anthropic` | `reqwest`            | 一个供应商的 HTTP 面。默认 features 关掉：默认那组会选 native-tls，而一个二进制链接哪套 TLS 是这个二进制的决定。                               |
-| `openai`、`anthropic` | `eventsource-stream` | server-sent events 是一个有边角情形的线格式（CRLF、多行 `data:`、跨读边界的分片），手写解析就是每个边角一个 bug。                              |
-| `openai`、`anthropic` | `futures-util`       | 在 `eventsource-stream` 产出的流上取 `.next()`。                                                                                               |
-| `openai`、`anthropic` | `base64`             | 内联媒体按 data URL 走，答案里的字节也是 base64 回来的。                                                                                       |
-| `openai`、`anthropic` | `tokio`              | `time` 模块：一个不出声的流就是超时，而自己造这座钟是生态里已经有的轮子。                                                                      |
+| Feature                                | Crate                | 为什么                                                                                                                                                                                                                                                                                                                                                |
+| -------------------------------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skill-directory`                      | `yaml_serde`         | `SKILL.md` 的 frontmatter 是 YAML，而目录索引是唯一必须解析它的东西。核心从不读文件，所以不启用这个 feature 的调用方不会背上一个 YAML 解析器。                                                                                                                                                                                                        |
+| `openai`、`anthropic`                  | `reqwest`            | 一个供应商的 HTTP 面。默认 features 关掉：默认那组会选 native-tls，而一个二进制链接哪套 TLS 是这个二进制的决定。                                                                                                                                                                                                                                      |
+| `openai`、`anthropic`                  | `eventsource-stream` | server-sent events 是一个有边角情形的线格式（CRLF、多行 `data:`、跨读边界的分片），手写解析就是每个边角一个 bug。                                                                                                                                                                                                                                     |
+| `openai`、`anthropic`                  | `futures-util`       | 在 `eventsource-stream` 产出的流上取 `.next()`。                                                                                                                                                                                                                                                                                                      |
+| `openai`、`anthropic`                  | `base64`             | 内联媒体按 data URL 走，答案里的字节也是 base64 回来的。                                                                                                                                                                                                                                                                                              |
+| `openai`、`anthropic`、`sandbox-local` | `tokio`              | 对驱动来说是 `time` 模块：一个不出声的流就是超时，而自己造这座钟是生态里已经有的轮子。对宿主来说：`process` 与 `io-util` 给管道，`rt` 给读管道的任务，`sync` 给停住的读等的那次唤醒，`macros` 给「子进程退出」与「一次 kill」之间的竞速。cargo 会合并 feature，所以只开 `openai` 的构建也会编译进进程相关的机器——一个 crate 服务三个 feature 的代价。 |
 
 `tests/core_dependencies.rs` 同时守住这两半：必需依赖就是上面那三个，而每个可选依赖都必须被某个
 feature 以 `dep:` 指名，这样就没有哪个能躺在 manifest 里无人可达。
 
 `tokio` 只是开发依赖，用于 `#[tokio::test]`。其余的依赖都随实现而来，由一个 feature 指名，
-只有开启那个 feature 时才编译——`sandbox/host/local/` 是唯一的例外，它不碰标准库之外的东西，
-所以永远都在。
+只有开启那个 feature 时才编译：这个 crate 里没有一个实现是只要核心构建就会背上的。
 
 缺少某个实现不是疏忽，已经有的这一个的形状也不是。`local` 是进程宿主，不是沙箱：它守不住的
 每一条边界都声明为 `false`，所以 `Sandbox::open` 会拒绝一个它只能假装enforce的边界。宿主只在它能

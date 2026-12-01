@@ -27,6 +27,7 @@ paid with features rather than with dependencies:
 ```toml
 [features]
 default = []
+sandbox-local = ["dep:tokio"]
 skill-directory = ["dep:yaml_serde"]
 openai = ["dep:reqwest", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
 # A second driver names the same crates: they are what any driver over HTTP needs, not one vendor's.
@@ -61,9 +62,10 @@ Two rules keep the feature set from drifting:
   directory names say _why_ the code there is allowed to: it binds something outside
   the crate. `serde`, `serde_json` and `async-trait` are not exceptions to this — they
   are the three crates the core always has, and the rule is about the rest.
-- **The tests run twice**, once with no features and once with all of them. A gate
-  that runs only the full set cannot tell whether the core still stands alone; the
-  first run is the one that answers the claim above.
+- **The tests run three times**: with no features, with all of them, and with the sandbox host
+  alone. A gate that runs only the full set cannot tell whether the core still stands alone; the first
+  run is the one that answers the claim above, and the third answers it for a feature no other run
+  compiles by itself.
 
 ## Modules
 
@@ -117,18 +119,21 @@ sandbox/host/        supervisor        one process per session: its pipes, its l
 The supervisor is the half of a host that does not depend on a confinement: it starts the process,
 keeps its output by cursor, reaps its exit and owns the lifecycle. A host says what it can enforce
 and how its confinement goes in front of the argv, and nothing else — `local` answers both with
-nothing.
+nothing. Underneath, a session is tasks on a tokio runtime: two drain the pipes into the log, one owns
+the child for the session's life, and a parked read is woken by a chunk rather than by a clock. That
+runtime is why the host is behind `sandbox-local` and not in every build.
 
 Four implementations ship today: the directory index, two vendor drivers, and one sandbox host.
 `openai` and `anthropic` are one vendor each, and each directory grows one route at a time; the routes
 a driver does not carry are absent from its option types, not stubbed behind them. `local` starts a
 real process, passes it an allow-listed environment, reads its two streams by cursor, writes to its
 input and kills it; it refuses a pty, a file boundary, a network posture and a resource ceiling,
-because it can keep none of them. It is the one implementation **not** behind a feature: it needs no
-crate, so a build that enables nothing can still run a command, and a feature for code that costs
-nothing would be a name a caller has to write down for no answer. A host that brings something with it
-— a kernel mechanism, a container, a remote machine — is a feature, because that thing is not the
-standard library.
+because it can keep none of them.
+
+All four are features, and the sandbox host is one for the same reason the drivers are: it binds
+something outside the crate. What it binds is a runtime, so `sandbox-local` is what buys the tasks. A
+build that enables nothing compiles no implementation and runs no command; a caller who wants one
+writes its name down.
 
 A directory names what it has rather than what it might: a tree that listed `seatbelt` would send a
 reader to enable a feature that does not exist, which is the failure a document about a tree nobody
@@ -290,25 +295,24 @@ Always present, and three is the whole list:
 | `async-trait` | An `async fn` in a trait is not object-safe on the pinned toolchain, and `Provider` holds a `dyn Generator`; the alternative is `Pin<Box<dyn Future>>` in every driver. |
 
 An implementation that needs a crate adds its own row here, behind a feature, and `dep:` keeps an
-implementation that is not enabled out of the dependency graph entirely. `local` has no row because it
-has no crate: `std::process` is the standard library, so there is nothing to turn on.
+implementation that is not enabled out of the dependency graph entirely.
 
-| Feature               | Crate                | Why                                                                                                                                                                                        |
-| --------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `skill-directory`     | `yaml_serde`         | `SKILL.md` frontmatter is YAML, and a directory index is the only thing that has to parse it. The core never reads a file, so a caller who does not enable it never carries a YAML parser. |
-| `openai`, `anthropic` | `reqwest`            | A vendor's HTTP surface. Default features are off: the default set selects native-tls, and which TLS stack a binary links is the binary's decision.                                        |
-| `openai`, `anthropic` | `eventsource-stream` | Server-sent events are a wire format with edge cases (CRLF, multi-line `data:`, a boundary that spans reads), and parsing them by hand is a bug per edge case.                             |
-| `openai`, `anthropic` | `futures-util`       | `.next()` over the event stream `eventsource-stream` produces.                                                                                                                             |
-| `openai`, `anthropic` | `base64`             | Inline media travels as a data URL, and an answer's bytes arrive base64-encoded.                                                                                                           |
-| `openai`, `anthropic` | `tokio`              | The `time` module: a stream that says nothing is a timeout, and hand-rolling that clock is a wheel the ecosystem already has.                                                              |
+| Feature                                | Crate                | Why                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| -------------------------------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skill-directory`                      | `yaml_serde`         | `SKILL.md` frontmatter is YAML, and a directory index is the only thing that has to parse it. The core never reads a file, so a caller who does not enable it never carries a YAML parser.                                                                                                                                                                                                                                                                                               |
+| `openai`, `anthropic`                  | `reqwest`            | A vendor's HTTP surface. Default features are off: the default set selects native-tls, and which TLS stack a binary links is the binary's decision.                                                                                                                                                                                                                                                                                                                                      |
+| `openai`, `anthropic`                  | `eventsource-stream` | Server-sent events are a wire format with edge cases (CRLF, multi-line `data:`, a boundary that spans reads), and parsing them by hand is a bug per edge case.                                                                                                                                                                                                                                                                                                                           |
+| `openai`, `anthropic`                  | `futures-util`       | `.next()` over the event stream `eventsource-stream` produces.                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `openai`, `anthropic`                  | `base64`             | Inline media travels as a data URL, and an answer's bytes arrive base64-encoded.                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `openai`, `anthropic`, `sandbox-local` | `tokio`              | For a driver, the `time` module: a stream that says nothing is a timeout, and hand-rolling that clock is a wheel the ecosystem already has. For the host: `process` and `io-util` for the pipes, `rt` for the tasks that drain them, `sync` for the wakeup a parked read waits on, `macros` for racing the child's exit against a kill. Cargo unifies features, so a build that enables only `openai` compiles the process machinery too — the cost of one crate serving three features. |
 
 `tests/core_dependencies.rs` keeps both halves honest: the required list is exactly the three above,
 and every optional dependency must be named by a feature as `dep:`, so none can sit in the manifest
 unreachable.
 
 `tokio` is also a development dependency for `#[tokio::test]`. Anything else arrives with an
-implementation, is named by a feature, and is compiled only when that feature is on — except in
-`sandbox/host/local/`, which reaches for nothing outside the standard library and so arrives always.
+implementation, is named by a feature, and is compiled only when that feature is on: there is no
+implementation in this crate that an always-on core build carries.
 
 The absence of an implementation is not an oversight, and neither is the shape of the one that is
 here. `local` is a process host, not a sandbox: it declares every boundary it cannot keep as `false`,
