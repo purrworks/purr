@@ -12,7 +12,7 @@ use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, mpsc};
 use tokio::time::Instant;
 
 use super::exit::exit_of;
-use super::log::Log;
+use super::log::{CHUNK_BYTES, Log};
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{SessionExit, SessionOutput, SessionStream};
 
@@ -25,9 +25,6 @@ use crate::sandbox::{SessionExit, SessionOutput, SessionStream};
 /// alternative — trusting the first observation — is how a clean session was reported as a lost tail
 /// under load.
 const TAIL_GRACE: Duration = Duration::from_millis(500);
-
-/// How much one read takes off a pipe, and so the largest chunk a page can carry.
-const CHUNK_BYTES: usize = 8 * 1024;
 
 /// What every handle on one process shares.
 pub(super) struct Run {
@@ -126,7 +123,7 @@ impl Run {
         loop {
             let abandoned = self.abandoned.load(Ordering::SeqCst);
             let (page, in_flight) = {
-                let log = self.lock_log()?;
+                let mut log = self.lock_log()?;
                 (
                     log.page(after_seq, max_bytes, abandoned),
                     self.bytes_in_flight(&log),
@@ -198,8 +195,8 @@ impl Run {
         self.abandoned.load(Ordering::SeqCst)
     }
 
-    /// Add one chunk of output, at the next sequence number.
-    fn push(&self, stream: SessionStream, bytes: Vec<u8>) {
+    /// Add what one read took off a pipe, at the next sequence number.
+    fn push(&self, stream: SessionStream, bytes: &[u8]) {
         if let Ok(mut log) = self.log.lock() {
             if self.abandoned.load(Ordering::SeqCst) {
                 // The reader has said it will not look again, so keeping this would make the coordinate
@@ -326,7 +323,10 @@ pub(super) async fn pump(mut pipe: impl AsyncRead + Unpin, stream: SessionStream
                 carry.extend_from_slice(&buffer[..read]);
                 let cut = boundary(&carry);
                 if cut > 0 {
-                    run.push(stream, carry.drain(..cut).collect());
+                    // Handed over as the bytes that were read, so a read the log joins into the chunk
+                    // already holding its run costs a copy and not an allocation.
+                    run.push(stream, &carry[..cut]);
+                    carry.drain(..cut);
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -336,7 +336,7 @@ pub(super) async fn pump(mut pipe: impl AsyncRead + Unpin, stream: SessionStream
     // Whatever a stream ended in the middle of is emitted rather than kept: there is no next read to
     // finish it.
     if !carry.is_empty() {
-        run.push(stream, carry);
+        run.push(stream, &carry);
     }
     run.end_stream();
 }
