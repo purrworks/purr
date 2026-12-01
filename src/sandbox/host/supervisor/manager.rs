@@ -1,15 +1,15 @@
 //! One boundary's sessions: the table, its lifetime and the processes they run.
 
 use std::collections::BTreeMap;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread;
 
 use async_trait::async_trait;
+use tokio::process::Command;
 
 use super::Spawn;
-use super::process::{Run, pump, spawn_error};
+use super::process::{Run, pump, reap, spawn_error};
 use super::session;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{
@@ -136,7 +136,7 @@ impl SessionManager for Manager {
         // Nothing else removes an entry, so without this a long-lived boundary would keep one child and
         // every byte its output ever held for every session it started; the rule is that a session is
         // forgotten once it has ended and the caller has had its chance to read the exit.
-        sessions.retain(|_, session| !matches!(session.process().poll_exit(), Ok(Some(_))));
+        sessions.retain(|_, session| !matches!(session.process().exit(), Ok(Some(_))));
         if sessions.contains_key(&spec.id) {
             return Err(Error::new(
                 ErrorKind::Conflict,
@@ -181,14 +181,19 @@ impl SessionManager for Manager {
         let Some(stderr) = child.stderr.take() else {
             return Err(Error::internal("a spawned process has no standard error pipe").at("argv"));
         };
+        let Some(pid) = pid else {
+            return Err(Error::internal("a spawned process has no process id").at("argv"));
+        };
 
-        let run = Arc::new(Run::new(child, stdin));
-        // Detached rather than joined: a grandchild that inherited a pipe keeps it open after this
-        // process ends, and a `close` that waited for the pump would wait for the grandchild.
+        let (run, killed) = Run::new(stdin);
+        // Spawned rather than joined: a grandchild that inherited a pipe keeps it open after this
+        // process ends, and a `close` that waited for a pump would wait for the grandchild.
         let out = Arc::clone(&run);
+        tokio::spawn(pump(stdout, SessionStream::Stdout, out));
         let err = Arc::clone(&run);
-        thread::spawn(move || pump(stdout, SessionStream::Stdout, out));
-        thread::spawn(move || pump(stderr, SessionStream::Stderr, err));
+        tokio::spawn(pump(stderr, SessionStream::Stderr, err));
+        // The one task that holds the child, so the only one that ends or reaps it.
+        tokio::spawn(reap(child, killed, Arc::clone(&run)));
 
         let session = session::Session::new(spec.id, argv, pid, run);
         sessions.insert(session.key().to_owned(), session.clone());
@@ -204,7 +209,7 @@ impl SessionManager for Manager {
         let sessions = self.lock_sessions()?;
         let mut listed = Vec::with_capacity(sessions.len());
         for session in sessions.values() {
-            let exit = session.process().poll_exit()?;
+            let exit = session.process().exit()?;
             let (id, argv, pid) = session.snapshot();
             listed.push(SessionInfo {
                 id,
@@ -218,13 +223,18 @@ impl SessionManager for Manager {
     }
 
     async fn terminate(&self, id: &str) -> Result<()> {
-        let sessions = self.lock_sessions()?;
-        let Some(session) = sessions.get(id) else {
-            return Err(
-                Error::not_found(format!("no session named {id:?} in this boundary")).at("id"),
-            );
+        // The process is cloned out and the table's lock released before the wait, because the wait is
+        // an await and a guard held across one cannot cross a thread.
+        let run = {
+            let sessions = self.lock_sessions()?;
+            let Some(session) = sessions.get(id) else {
+                return Err(
+                    Error::not_found(format!("no session named {id:?} in this boundary")).at("id"),
+                );
+            };
+            Arc::clone(session.process())
         };
-        session.process().terminate()
+        run.terminate().await
     }
 
     /// Release the boundary and every session still inside it, ending each process.
@@ -235,18 +245,27 @@ impl SessionManager for Manager {
         // Stored before the table's lock, so a `start` that takes that lock afterwards reads it and
         // refuses; a `start` already holding it inserts, and the loop below ends what it inserted.
         self.closed.store(true, Ordering::SeqCst);
-        let mut sessions = self.lock_sessions()?;
+        // The table is emptied before anything is awaited: the boundary is gone, so nothing in it can
+        // be reached again, and its lock is not held across a wait.
+        let runs: Vec<Arc<Run>> = {
+            let mut sessions = self.lock_sessions()?;
+            let runs = sessions
+                .values()
+                .map(|session| Arc::clone(session.process()))
+                .collect();
+            sessions.clear();
+            runs
+        };
         // Every session is ended even when one refuses, and the first failure is what `close`
         // reports: one stuck process is not a reason to leave the rest running.
         let mut failure: Option<Error> = None;
-        for session in sessions.values() {
-            if let Err(error) = session.process().terminate()
+        for run in runs {
+            if let Err(error) = run.terminate().await
                 && failure.is_none()
             {
                 failure = Some(error);
             }
         }
-        sessions.clear();
         match failure {
             Some(error) => Err(error),
             None => Ok(()),

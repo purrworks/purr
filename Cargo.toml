@@ -39,6 +39,9 @@ all-features = true
 # suite with no features first.
 [features]
 default = []
+# A host is a feature for the same reason a driver is: it binds something outside the crate, and a
+# caller who does not want a process host should not compile one. What it binds is a runtime.
+sandbox-local = ["dep:tokio"]
 skill-directory = ["dep:yaml_serde"]
 openai = [
     "dep:base64",
@@ -78,9 +81,20 @@ reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls-native-roots",
     "stream",
 ], optional = true }
-# `time` is the one module here: a stream that goes quiet is a timeout, and a driver that had to
-# invent its own clock would be a wheel the ecosystem already has.
-tokio = { version = "1", features = ["time"], optional = true }
+# `time` is one module here: a stream that goes quiet is a timeout, and a driver that had to invent its
+# own clock would be a wheel the ecosystem already has. `process`, `io-util`, `rt`, `sync` and `macros`
+# are the host's: a pipe read is a task, the notification a parked read waits on is a channel, and the
+# two futures that can end the child are raced with `select!`. Cargo unifies features, so a build that
+# enables `openai` alone also compiles tokio's process machinery — the cost of one crate serving two
+# features, stated here rather than discovered from a `cargo tree` nobody reads.
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "process",
+    "rt",
+    "sync",
+    "time",
+], optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

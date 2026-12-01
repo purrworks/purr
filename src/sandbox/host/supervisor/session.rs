@@ -1,12 +1,11 @@
 //! One session handle: the process, the output cursor and the input side.
 
-use std::io::Write;
 use std::sync::Arc;
-use std::thread;
 
 use async_trait::async_trait;
+use tokio::io::AsyncWriteExt;
 
-use super::process::{EXIT_POLL, Input, Run, input_error};
+use super::process::{Input, Run, input_error};
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{SessionExit, SessionOutput};
 
@@ -41,8 +40,11 @@ impl Session {
         (self.id.clone(), self.argv.clone(), self.pid)
     }
 
-    /// The process this handle speaks for.
-    pub(super) fn process(&self) -> &Run {
+    /// The process this handle speaks for, by reference to the one `Arc` that owns it.
+    ///
+    /// A clone is what lets the manager drop its table before it awaits a process: a guard held across
+    /// an await is a future that cannot be sent to another thread.
+    pub(super) fn process(&self) -> &Arc<Run> {
         &self.run
     }
 }
@@ -59,19 +61,18 @@ impl crate::sandbox::Session for Session {
 
     /// Wait for output after the cursor, or for the output to end.
     ///
-    /// This is what a blocking pipe read does, so it is also why the supervisor is driven from a
-    /// blocking task: a quiet process is a call that has not returned yet.
+    /// The wait is on the log rather than on the pipes, so a page arrives as a task pushes one instead
+    /// of as a pipe read returns: two pumps write into one log in the order they read.
     async fn read(&self, after_seq: u64, max_bytes: usize) -> Result<SessionOutput> {
-        let log = self.run.lock_log()?;
-        self.run.wait_for_output(log, after_seq, max_bytes)
+        self.run.wait_for_output(after_seq, max_bytes).await
     }
 
     async fn write(&self, bytes: &[u8]) -> Result<()> {
-        let mut input = self.run.lock_stdin()?;
+        let mut input = self.run.lock_stdin().await;
         match &mut *input {
             Input::Open(stdin) => {
-                stdin.write_all(bytes).map_err(input_error)?;
-                stdin.flush().map_err(input_error)
+                stdin.write_all(bytes).await.map_err(input_error)?;
+                stdin.flush().await.map_err(input_error)
             }
             Input::Absent => Err(Error::unsupported("this session has no input side").at("stdin")),
             Input::Closed => {
@@ -83,7 +84,7 @@ impl crate::sandbox::Session for Session {
     async fn close_input(&self) -> Result<()> {
         // Dropping the handle is the close: the write end of the pipe going away is what a child reads
         // as the end of its input.
-        let mut input = self.run.lock_stdin()?;
+        let mut input = self.run.lock_stdin().await;
         if let Input::Open(_) = *input {
             *input = Input::Closed;
         }
@@ -91,23 +92,18 @@ impl crate::sandbox::Session for Session {
     }
 
     async fn terminate(&self) -> Result<()> {
-        self.run.terminate()
+        self.run.terminate().await
     }
 
     async fn wait(&self) -> Result<SessionExit> {
-        loop {
-            if let Some(exit) = self.run.poll_exit()? {
-                return Ok(exit);
-            }
-            thread::sleep(EXIT_POLL);
-        }
+        self.run.wait_for_exit().await
     }
 
     async fn close(&self) -> Result<()> {
         // The process is ended before the input is closed, because a `write` parked in `write_all`
-        // holds the input lock: closing the input first would wait for a child that never reads, while
+        // holds the input side: closing it first would wait for a child that never reads, while
         // ending the process drops the read end and releases the writer.
-        self.run.terminate()?;
+        self.run.terminate().await?;
         self.close_input().await
     }
 }

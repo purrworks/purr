@@ -123,27 +123,11 @@ fn text(chunks: &[OutputChunk], stream: SessionStream) -> Vec<u8> {
         .collect()
 }
 
-/// Drive one blocking call to completion on a thread of its own.
-///
-/// This host's methods block, so a current-thread runtime is enough: such a test needs a thread
-/// parked inside the call, not an executor another task can be awaited on.
-fn run_blocking<F: std::future::Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(future)
-}
-
-/// A session's exit, awaited on a thread of its own, so a `wait` that never returns fails the test
-/// instead of hanging the suite.
-fn wait_within(session: &Arc<dyn Session>, within: Duration) -> SessionExit {
-    let session = Arc::clone(session);
-    let (sent, received) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sent.send(run_blocking(session.wait()));
-    });
-    received
-        .recv_timeout(within)
+/// Drive one call and fail rather than hang, so a `wait` that never returns fails the test instead of
+/// the suite.
+async fn wait_within(session: &Arc<dyn Session>, within: Duration) -> SessionExit {
+    tokio::time::timeout(within, session.wait())
+        .await
         .unwrap_or_else(|_| {
             panic!("a terminated session must be reaped, so its exit is already there")
         })
@@ -442,16 +426,17 @@ async fn a_local_session_can_be_terminated() {
     }
 }
 
-#[test]
-fn a_terminated_session_is_reaped_and_its_exit_answers_twice() {
-    // The failure this guards: `terminate` only killed, and `std::process::Child` neither kills nor
-    // waits when it is dropped, so every session this host ended left a zombie behind for the life
-    // of the application and a `wait` after it polled a child nobody had reaped.
-    let manager = run_blocking(open());
+#[tokio::test]
+async fn a_terminated_session_is_reaped_and_its_exit_answers_twice() {
+    // The failure this guards: `terminate` only killed, and a `Child` neither kills nor waits when it
+    // is dropped, so every session this host ended left a zombie behind for the life of the
+    // application and a `wait` after it polled a child nobody had reaped. The task that owns the child
+    // is the one that reaps it, and `terminate` waits for that answer.
+    let manager = open().await;
     let session: Arc<dyn Session> =
-        Arc::from(run_blocking(manager.start(spec_argv("reaped", idle()))).unwrap());
+        Arc::from(manager.start(spec_argv("reaped", idle())).await.unwrap());
     let pid = session.pid().unwrap();
-    run_blocking(session.terminate()).unwrap();
+    session.terminate().await.unwrap();
 
     // Read before any `wait`, which would reap the process itself and hide the answer. A zombie is
     // Unix's, so only a Unix build looks for one.
@@ -463,7 +448,7 @@ fn a_terminated_session_is_reaped_and_its_exit_answers_twice() {
         );
     }
 
-    let exit = wait_within(&session, Duration::from_secs(5));
+    let exit = wait_within(&session, Duration::from_secs(5)).await;
     assert_eq!(exit.reason, ExitReason::Terminated, "{exit:?}");
     if cfg!(unix) {
         assert_eq!(exit.signal, Some(9), "SIGKILL is what this host sends");
@@ -476,7 +461,7 @@ fn a_terminated_session_is_reaped_and_its_exit_answers_twice() {
         );
     }
 
-    let again = wait_within(&session, Duration::from_secs(5));
+    let again = wait_within(&session, Duration::from_secs(5)).await;
     assert_eq!(
         again, exit,
         "a second wait reads the exit the reap stored rather than polling for another"
@@ -618,39 +603,32 @@ async fn a_start_after_close_is_refused_under_the_table_lock() {
     );
 }
 
-#[test]
-fn a_close_ends_a_session_whose_input_is_blocked() {
-    // The failure this guards: `write` holds the input lock until the pipe drains, so a `close`
+#[tokio::test]
+async fn a_close_ends_a_session_whose_input_is_blocked() {
+    // The failure this guards: `write` holds the input side until the pipe drains, so a `close`
     // that closed the input before ending the process waits for a child that never reads.
-    let manager = run_blocking(open());
+    let manager = open().await;
     let session: Arc<dyn Session> =
-        Arc::from(run_blocking(manager.start(spec_argv("blocked", idle()))).unwrap());
+        Arc::from(manager.start(spec_argv("blocked", idle())).await.unwrap());
 
     let writer = {
         let session = Arc::clone(&session);
-        std::thread::spawn(move || {
+        tokio::spawn(async move {
             // More than a pipe buffer, so the write parks inside `write_all` instead of returning.
-            run_blocking(session.write(&vec![b'x'; 1 << 20]))
+            session.write(&vec![b'x'; 1 << 20]).await
         })
     };
     // Let the write reach the pipe, so `close` meets a writer that is already parked.
-    std::thread::sleep(Duration::from_millis(200));
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
-    let (sent, received) = std::sync::mpsc::channel();
-    {
-        let session = Arc::clone(&session);
-        std::thread::spawn(move || {
-            let _ = sent.send(run_blocking(session.close()));
-        });
-    }
-    let closed = received.recv_timeout(Duration::from_secs(5));
+    let closed = tokio::time::timeout(Duration::from_secs(5), session.close()).await;
     assert!(
         closed.is_ok(),
         "close must end the process rather than wait behind a blocked writer"
     );
     closed.unwrap().unwrap();
 
-    let Err(error) = writer.join().unwrap() else {
+    let Err(error) = writer.await.unwrap() else {
         panic!("a write into an ended process has nowhere to go");
     };
     assert_eq!(error.kind, ErrorKind::Conflict, "{error:?}");

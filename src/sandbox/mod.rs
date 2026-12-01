@@ -16,6 +16,7 @@ mod exec;
 mod exit;
 mod factory;
 mod files;
+#[cfg(feature = "sandbox-local")]
 pub mod host;
 mod net;
 #[cfg(test)]

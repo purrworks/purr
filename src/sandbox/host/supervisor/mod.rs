@@ -8,8 +8,11 @@
 //! that runs `sandbox-exec -f profile sh -c …` on macOS or `bwrap --ro-bind … sh -c …` on Linux
 //! supplies that prefix here and keeps every other line.
 //!
-//! Every method here blocks the calling thread: `std::process` and `std::io` are blocking, and a build
-//! that enables no driver has no asynchronous dependency, so a session is driven from a blocking task.
+//! Every method here needs a tokio runtime. A session is four tasks — two that read one pipe each into
+//! the log, one that owns the child for the session's life, and the caller's own — and a task lives on
+//! the runtime that spawned it, so a boundary opened on one runtime cannot be driven from another. The
+//! tasks are what the standard library's blocking calls could not give: a parked read is woken by a
+//! chunk, by an end of stream and by the exit, rather than by a clock that keeps asking.
 
 mod exit;
 mod log;

@@ -1,22 +1,20 @@
 //! The process one session runs on: its pipes, its output log and its exit.
 
 use std::io;
-use std::process::{Child, ChildStdin};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, ChildStdin};
+use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, mpsc};
+use tokio::time::Instant;
 
 use super::exit::exit_of;
 use super::log::Log;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{SessionExit, SessionOutput, SessionStream};
-
-/// How long a waiter sleeps before looking again.
-///
-/// Two things have to come back and look — a `wait` for the exit, and a `read` parked on the log's
-/// condvar — because the only notifier is a pump, and a pump ends only when its pipe closes. A
-/// process can exit with a grandchild still holding that pipe, so neither can park forever.
-pub(super) const EXIT_POLL: Duration = Duration::from_millis(5);
 
 /// How long "the process is gone and no pump is holding anything" must stay true before a reader
 /// stops.
@@ -33,55 +31,67 @@ const CHUNK_BYTES: usize = 8 * 1024;
 
 /// What every handle on one process shares.
 pub(super) struct Run {
-    /// The child, behind a lock held only for the calls that need it: `kill`, `try_wait`, and nothing
-    /// blocking.
-    child: Mutex<Child>,
-    /// The exit, once it has been reaped. `try_wait` on a reaped process answers from the child's own
-    /// cache, but the reason a signal ended it is only readable here.
-    exit: Mutex<Option<SessionExit>>,
+    /// The exit, once the task that owns the child has recorded one.
+    ///
+    /// The failure is kept as it arrived rather than folded into a message at the recording site: a
+    /// wait that failed is a session whose end nobody knows, and answering `Exited` would be a guess.
+    exit: Mutex<Option<io::Result<SessionExit>>>,
     /// The input side, and what became of it.
-    stdin: Mutex<Input>,
+    ///
+    /// Async, because a write parks in the pipe and a blocking lock held across that park would stall
+    /// an executor thread.
+    stdin: AsyncMutex<Input>,
     /// The output read so far.
     log: Mutex<Log>,
-    /// Wakes a `read` when output arrives or a stream ends.
-    wake: Condvar,
-    /// Whether this supervisor ended the process, which is what tells `Terminated` from `Signaled`.
-    terminated: AtomicBool,
+    /// Says that something a parked caller waits on has changed: a chunk, a stream's end, the exit.
+    ///
+    /// A `watch` rather than a `Notify`, because a receiver remembers the version it has seen: a
+    /// change that lands between a caller's look and its wait wakes the wait instead of being lost.
+    changes: watch::Sender<()>,
+    /// Asks the task that owns the child to end it.
+    ///
+    /// A channel rather than a flag, for the same reason: a request sent before that task is parked
+    /// is held until it looks.
+    kill: mpsc::UnboundedSender<()>,
     /// How many pumps are inside a `read` right now.
     ///
     /// A pump inside the call holds nothing — the pipe is empty and it is waiting for a writer — so
     /// when every still-open stream is in that state, no bytes are in flight and a reader may stop. A
-    /// timer cannot tell that apart from a thread the scheduler has not reached, which is how a
-    /// clean session was once reported as a lost tail on a saturated runner.
+    /// timer cannot tell that apart from a task the scheduler has not reached, which is how a clean
+    /// session was once reported as a lost tail on a saturated runner.
     reading: AtomicUsize,
     /// Whether a reader gave up on the tail, after which the pumps keep nothing more.
     ///
-    /// Without this the field would be a claim the log keeps breaking: the pumps are detached and the
+    /// Without this the field would be a claim the log keeps breaking: the pumps are not joined and the
     /// log is not trimmed, so the grandchild's next bytes would be pushed at the very sequence number
     /// the page called unreadable, and a later read would deliver them.
     abandoned: AtomicBool,
 }
 
 impl Run {
-    /// One process, with both output streams still writing.
-    pub(super) fn new(child: Child, stdin: Option<ChildStdin>) -> Self {
+    /// One process, with both output streams still writing, and the queue its exit task reads.
+    ///
+    /// The receiver comes back to the caller because this type holds no `Child`: the task that does is
+    /// the only one that may end the process, so the request to end it travels as a message.
+    pub(super) fn new(stdin: Option<ChildStdin>) -> (Arc<Self>, mpsc::UnboundedReceiver<()>) {
         let stdin = match stdin {
             Some(pipe) => Input::Open(pipe),
             None => Input::Absent,
         };
-        Self {
-            child: Mutex::new(child),
+        let (kill, killed) = mpsc::unbounded_channel();
+        let run = Arc::new(Self {
             exit: Mutex::new(None),
-            stdin: Mutex::new(stdin),
+            stdin: AsyncMutex::new(stdin),
             log: Mutex::new(Log::new()),
-            wake: Condvar::new(),
-            terminated: AtomicBool::new(false),
+            changes: watch::Sender::new(()),
+            kill,
             reading: AtomicUsize::new(0),
             abandoned: AtomicBool::new(false),
-        }
+        });
+        (run, killed)
     }
 
-    pub(super) fn lock_log(&self) -> Result<MutexGuard<'_, Log>> {
+    fn lock_log(&self) -> Result<MutexGuard<'_, Log>> {
         self.log
             .lock()
             .map_err(|_| Error::internal("a session's output lock was poisoned"))
@@ -96,22 +106,28 @@ impl Run {
 
     /// Wait for output after the cursor, or for the output to end.
     ///
-    /// The wait lives here rather than in the session so the condvar stays private: a caller with a
-    /// guard it can park on is a caller that can park wrong.
-    pub(super) fn wait_for_output(
+    /// The wait lives here rather than in the session so the watch stays private: a caller with a
+    /// receiver it can park on is a caller that can park wrong.
+    pub(super) async fn wait_for_output(
         &self,
-        log: MutexGuard<'_, Log>,
         after_seq: u64,
         max_bytes: usize,
     ) -> Result<SessionOutput> {
-        let mut log = log;
+        // Subscribed before the first look, so a chunk pushed between the look and the wait is not a
+        // chunk nobody woke for.
+        let mut changes = self.changes.subscribe();
         // When the "nothing is in flight" condition was first seen, so a single observation is not
         // enough to declare a tail.
-        let mut quiet_since: Option<std::time::Instant> = None;
+        let mut quiet_since: Option<Instant> = None;
         loop {
-            let exited = self.poll_exit()?.is_some();
             let abandoned = self.abandoned.load(Ordering::SeqCst);
-            let page = log.page(after_seq, max_bytes, abandoned);
+            let (page, in_flight) = {
+                let log = self.lock_log()?;
+                (
+                    log.page(after_seq, max_bytes, abandoned),
+                    self.bytes_in_flight(&log),
+                )
+            };
             // Output the pumps have taken is handed over even when the process is gone: a child that
             // exits after writing leaves its last bytes in the pipe, and dropping them would make the
             // tail loss cover something that was actually read.
@@ -121,41 +137,43 @@ impl Run {
             if page.eof {
                 return Ok(page);
             }
-            let quiet = exited && !self.bytes_in_flight(&log);
-            if !quiet {
+            if self.exit()?.is_some() && !in_flight {
+                // The runtime's clock, so the deadline below and this measurement cannot disagree.
+                let since = *quiet_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= TAIL_GRACE {
+                    // The process is gone and, for a whole window, no pump has been holding anything:
+                    // whatever the pipes still hold is held by someone else, so stopping here cannot
+                    // truncate output this host took.
+                    self.abandon();
+                    return Ok(SessionOutput {
+                        next_seq: after_seq,
+                        chunks: Vec::new(),
+                        eof: true,
+                        dropped_before: None,
+                        tail_lost: Some(after_seq),
+                    });
+                }
+                // Woken at the deadline, not only by a pump: the notifier is a pump, and a pump ends
+                // only when its pipe closes. A process that exits while a grandchild holds the pipes
+                // notifies nothing, so the wait has to come back and look at the clock.
+                let left = TAIL_GRACE.saturating_sub(since.elapsed());
+                let _ = tokio::time::timeout(left, changes.changed()).await;
+            } else {
                 quiet_since = None;
-            } else if quiet_since.is_none() {
-                quiet_since = Some(std::time::Instant::now());
+                let _ = changes.changed().await;
             }
-            if quiet_since.is_some_and(|since| since.elapsed() >= TAIL_GRACE) {
-                // The process is gone and, for a whole window, no pump has been holding anything:
-                // whatever the pipes still hold is held by someone else, so stopping here cannot
-                // truncate output this host took.
-                self.abandoned.store(true, Ordering::SeqCst);
-                self.wake.notify_all();
-                return Ok(SessionOutput {
-                    next_seq: after_seq,
-                    chunks: Vec::new(),
-                    eof: true,
-                    dropped_before: None,
-                    tail_lost: Some(after_seq),
-                });
-            }
-            // A bounded wait, not an unbounded one: the notifier is a pump, and a pump ends only when
-            // its pipe closes. A process that exits while a grandchild holds the pipes notifies
-            // nothing, so the wait has to come back and look at the exit.
-            let (guard, _) = self
-                .wake
-                .wait_timeout(log, EXIT_POLL)
-                .map_err(|_| Error::internal("a session's output lock was poisoned").at("read"))?;
-            log = guard;
         }
     }
 
-    pub(super) fn lock_stdin(&self) -> Result<MutexGuard<'_, Input>> {
-        self.stdin
-            .lock()
-            .map_err(|_| Error::internal("a session's input lock was poisoned"))
+    /// The input side, for the handle that writes to it or closes it.
+    pub(super) async fn lock_stdin(&self) -> AsyncMutexGuard<'_, Input> {
+        self.stdin.lock().await
+    }
+
+    /// Stop keeping what the pipes deliver, and tell a reader parked on the log.
+    fn abandon(&self) {
+        self.abandoned.store(true, Ordering::SeqCst);
+        let _ = self.changes.send(());
     }
 
     /// Add one chunk of output, at the next sequence number.
@@ -168,7 +186,7 @@ impl Run {
             }
             log.push(stream, bytes);
         }
-        self.wake.notify_all();
+        let _ = self.changes.send(());
     }
 
     /// Say that one stream has ended.
@@ -176,68 +194,59 @@ impl Run {
         if let Ok(mut log) = self.log.lock() {
             log.end_stream();
         }
-        self.wake.notify_all();
+        let _ = self.changes.send(());
     }
 
-    /// The exit, when the process has been reaped; `None` while it runs.
-    pub(super) fn poll_exit(&self) -> Result<Option<SessionExit>> {
-        let mut exit = self
+    /// The exit, once the task that owns the child has recorded one; `None` while it runs.
+    pub(super) fn exit(&self) -> Result<Option<SessionExit>> {
+        let exit = self
             .exit
             .lock()
             .map_err(|_| Error::internal("a session's exit lock was poisoned"))?;
-        if let Some(exit) = *exit {
-            return Ok(Some(exit));
+        match exit.as_ref() {
+            Some(Ok(exit)) => Ok(Some(*exit)),
+            Some(Err(error)) => Err(Error::internal(format!(
+                "waiting for a session failed: {error}"
+            ))),
+            None => Ok(None),
         }
-        let reaped = self
-            .lock_child()?
-            .try_wait()
-            .map_err(|error| Error::internal(format!("waiting for a session failed: {error}")))?;
-        let Some(status) = reaped else {
-            return Ok(None);
-        };
-        let collected = exit_of(status, self.terminated.load(Ordering::SeqCst));
-        *exit = Some(collected);
-        Ok(Some(collected))
+    }
+
+    /// Keep the one answer the child's exit produced, for every handle that asks for it later.
+    fn record(&self, outcome: io::Result<SessionExit>) {
+        if let Ok(mut exit) = self.exit.lock() {
+            *exit = Some(outcome);
+        }
+        let _ = self.changes.send(());
+    }
+
+    /// Wait for the exit, without asking the child: the recorded answer is what a `wait` returns.
+    pub(super) async fn wait_for_exit(&self) -> Result<SessionExit> {
+        // Subscribed before the first look, for the reason the output wait does it.
+        let mut changes = self.changes.subscribe();
+        loop {
+            if let Some(exit) = self.exit()? {
+                return Ok(exit);
+            }
+            let _ = changes.changed().await;
+        }
     }
 
     /// End the process, if it is still running, and reap it.
     ///
-    /// The reap is here rather than left to `poll_exit`, because `std::process::Child` neither kills nor
-    /// waits when it is dropped: a session ended and then forgotten would leave a zombie for the life of
-    /// the application, and `Session::close` promises a process that ended. `SIGKILL` cannot be caught,
-    /// so this returns at once, and a `wait` after it reads the exit instead of polling for one.
-    pub(super) fn terminate(&self) -> Result<()> {
-        let mut child = self.lock_child()?;
-        let running = child
-            .try_wait()
-            .map_err(|error| Error::internal(format!("waiting for a session failed: {error}")))?
-            .is_none();
-        if !running {
-            // Already gone: there is nothing to signal, and `poll_exit` records what it was.
+    /// The request goes to the task that owns the child rather than to the child, and the exit is
+    /// awaited here, so a caller that ended a session knows it was reaped and no zombie is left for
+    /// the life of the application. `SIGKILL` cannot be caught, so the reap is the wait's next step
+    /// rather than a park.
+    pub(super) async fn terminate(&self) -> Result<()> {
+        if self.exit()?.is_some() {
+            // Already gone: there is nothing to signal, and the recorded exit is the answer.
             return Ok(());
         }
-        self.terminated.store(true, Ordering::SeqCst);
-        child
-            .kill()
-            .map_err(|error| Error::internal(format!("ending a session failed: {error}")))?;
-        let status = child
-            .wait()
-            .map_err(|error| Error::internal(format!("reaping a session failed: {error}")))?;
-        let exit = exit_of(status, true);
-        // The child's lock is dropped before the exit's is taken: `poll_exit` takes them in the other
-        // order, so a `terminate` holding both would deadlock against it.
-        drop(child);
-        *self
-            .exit
-            .lock()
-            .map_err(|_| Error::internal("a session's exit lock was poisoned"))? = Some(exit);
-        Ok(())
-    }
-
-    fn lock_child(&self) -> Result<MutexGuard<'_, Child>> {
-        self.child
-            .lock()
-            .map_err(|_| Error::internal("a session's process lock was poisoned"))
+        // A send that fails means the task has already finished, and the exit it recorded is what the
+        // wait below answers.
+        let _ = self.kill.send(());
+        self.wait_for_exit().await.map(|_| ())
     }
 }
 
@@ -255,13 +264,31 @@ pub(super) enum Input {
     Closed,
 }
 
+/// Wait for the one process, or end it when the session asks.
+///
+/// One task owns the child for the session's life, because `wait` and `start_kill` both need
+/// `&mut Child`. That is also why a `terminate` cannot park behind a `wait`: the signal is a message
+/// to this task, and this task is not the one waiting inside a lock.
+pub(super) async fn reap(mut child: Child, mut kill: mpsc::UnboundedReceiver<()>, run: Arc<Run>) {
+    let (status, terminated) = tokio::select! {
+        waited = child.wait() => (waited, false),
+        Some(()) = kill.recv() => {
+            // `start_kill` rather than `kill`: the `wait` below is then the only place the process is
+            // reaped, and the status it answers is the one `exit_of` is given.
+            let _ = child.start_kill();
+            (child.wait().await, true)
+        }
+    };
+    run.record(status.map(|status| exit_of(status, terminated)));
+}
+
 /// Read one pipe to its end, cutting what arrives into chunks.
-pub(super) fn pump(mut pipe: impl io::Read, stream: SessionStream, run: Arc<Run>) {
+pub(super) async fn pump(mut pipe: impl AsyncRead + Unpin, stream: SessionStream, run: Arc<Run>) {
     let mut buffer = vec![0u8; CHUNK_BYTES];
     let mut carry: Vec<u8> = Vec::new();
     loop {
         run.reading.fetch_add(1, Ordering::SeqCst);
-        let read = pipe.read(&mut buffer);
+        let read = pipe.read(&mut buffer).await;
         run.reading.fetch_sub(1, Ordering::SeqCst);
         match read {
             Ok(0) => break,

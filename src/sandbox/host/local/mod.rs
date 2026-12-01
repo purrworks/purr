@@ -1,4 +1,4 @@
-//! The host every build has: it starts a real process and confines nothing.
+//! The host behind `sandbox-local`: it starts a real process and confines nothing.
 //!
 //! Two limits follow from that, and both are declared rather than worked around. A pty is a kernel
 //! allocation on a master device, not a flag on a pipe, so [`Local`] reports `tty: false` and refuses
@@ -6,10 +6,9 @@
 //! network, or a resource boundary is the operating system's to draw, and this host draws none:
 //! `Sandbox::open` reads that from `capabilities` and refuses the confinement at construction.
 //!
-//! Every method here blocks the calling thread. `Session` is async for the backends that can be, and
-//! this one has no runtime to be async on: `std::process` and `std::io` are blocking, and the crate's
-//! only asynchronous dependency arrives with a driver feature. A caller that awaits these methods on
-//! an executor's own thread stalls it, so a session is driven from a blocking task.
+//! A session here is driven by a tokio runtime: the two pipes are drained by tasks, the child is owned
+//! by a third, and a `read` is woken by a chunk rather than by a clock. A handle is therefore at home on
+//! the runtime that started it, and `SessionManager::start` is called from inside one.
 //!
 //! One session owns one process, not a process tree. A descendant this host did not start outlives
 //! the session that produced it, on both platforms: on Unix `kill` reaches a single pid and this host
