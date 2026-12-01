@@ -19,32 +19,16 @@
 //! cannot spell the same wire two ways.
 
 use std::collections::BTreeMap;
-use std::pin::Pin;
-use std::time::Duration;
 
-use async_trait::async_trait;
-use eventsource_stream::{EventStreamError, Eventsource};
-use futures_util::StreamExt;
 use serde_json::{Value, json};
-use tokio::time::timeout;
 
 use super::response;
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::anthropic::{Detail, refused};
-use crate::inference::{GenerateResponse, ModelRef, Stream, StreamEvent, Warning};
+use crate::inference::driver::frames::StreamAssembler;
+use crate::inference::{GenerateResponse, ModelRef, StreamEvent, Warning};
 
 /// What the SSE reader yields, boxed so the `Stream` impl does not have to name a tower of generics.
-type Frames = Pin<
-    Box<
-        dyn futures_util::Stream<
-                Item = std::result::Result<
-                    eventsource_stream::Event,
-                    EventStreamError<reqwest::Error>,
-                >,
-            > + Send,
-    >,
->;
-
 /// One block of the answer, as far as it has arrived.
 ///
 /// One draft per wire block, because one block becomes one part: the fragments of a block are joined
@@ -550,91 +534,16 @@ pub fn stream_assembler_for_bench(vendor: &str) -> Assembler {
     Assembler::new(vendor, requested, None, Vec::new())
 }
 
-/// One call's stream: frames in, events out, an answer at the end.
-pub(crate) struct ResponseStream {
-    assembler: Assembler,
-    frames: Frames,
-    idle: Duration,
-    ended: bool,
-}
-
-impl ResponseStream {
-    /// Wrap a live event stream.
-    pub(crate) fn new(assembler: Assembler, response: reqwest::Response, idle: Duration) -> Self {
-        Self {
-            assembler,
-            frames: Box::pin(response.bytes_stream().eventsource()),
-            idle,
-            ended: false,
-        }
+impl StreamAssembler for Assembler {
+    fn apply(&mut self, data: &str) -> Result<Option<StreamEvent>> {
+        Assembler::apply(self, data)
     }
-}
 
-#[async_trait]
-impl Stream for ResponseStream {
-    async fn next(&mut self) -> Option<Result<StreamEvent>> {
-        if self.ended {
-            return None;
-        }
-        loop {
-            let frame = match timeout(self.idle, self.frames.next()).await {
-                // A stream that says nothing for the whole idle window is a timeout, which is a
-                // different fact from a stream that ended: one may be retried, the other must not be
-                // mistaken for an answer.
-                Err(_) => {
-                    self.ended = true;
-                    return Some(Err(Error::new(
-                        ErrorKind::Timeout,
-                        format!("the stream said nothing for {:?}", self.idle),
-                    )
-                    .at("stream")));
-                }
-                Ok(None) => {
-                    self.ended = true;
-                    // A clean end without `message_stop` is a truncated answer: this wire ends a
-                    // stream with that frame rather than with a closed connection.
-                    return if self.assembler.settled() {
-                        None
-                    } else {
-                        Some(Err(truncated()))
-                    };
-                }
-                Ok(Some(Err(error))) => {
-                    self.ended = true;
-                    return Some(Err(Error::new(
-                        ErrorKind::Unusable,
-                        format!("the event stream broke: {error}"),
-                    )
-                    .at("stream")));
-                }
-                Ok(Some(Ok(frame))) => frame,
-            };
-            if frame.data.is_empty() {
-                continue;
-            }
-            match self.assembler.apply(&frame.data) {
-                Ok(Some(event)) => {
-                    if matches!(event, StreamEvent::End { .. }) {
-                        self.ended = true;
-                    }
-                    return Some(Ok(event));
-                }
-                Ok(None) => continue,
-                Err(error) => {
-                    self.ended = true;
-                    return Some(Err(error));
-                }
-            }
-        }
+    fn settled(&self) -> bool {
+        Assembler::settled(self)
     }
 
     fn result(self: Box<Self>) -> Result<GenerateResponse> {
-        let this = *self;
-        this.assembler.into_answer()
-    }
-
-    async fn close(self: Box<Self>) {
-        // Dropping the response closes the connection; there is nothing to flush and no answer to
-        // wait for.
+        (*self).into_answer()
     }
 }

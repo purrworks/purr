@@ -1,0 +1,292 @@
+//! What a frame source is, and the loop every driver's stream runs.
+//!
+//! A driver's stream used to hold a live `reqwest::Response`, because that is where frames come
+//! from — and because it did, the branch that matters most could not be reached by a test: the idle
+//! timeout fires only when a stream says nothing, and a real HTTP response was the only thing that
+//! could say nothing.
+//!
+//! So the source is an input. `Source` hands out one frame per `next`, a driver supplies the
+//! network's, and a test supplies a list. The assembler stays pure either way: it was always a
+//! function of frames, and now the frame's origin is too.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use eventsource_stream::{Event, Eventsource};
+use futures_util::StreamExt;
+use tokio::time::timeout;
+
+use crate::error::{Error, ErrorKind, Result};
+use crate::inference::{GenerateResponse, StreamEvent};
+
+/// A source of frames, one future per frame.
+pub(crate) trait Source: Send {
+    /// The next frame.
+    fn next(&mut self) -> Pin<Box<dyn Future<Output = Result<Event>> + Send + '_>>;
+}
+
+impl Source for Box<dyn Source> {
+    fn next(&mut self) -> Pin<Box<dyn Future<Output = Result<Event>> + Send + '_>> {
+        (**self).next()
+    }
+}
+
+/// A frame source driven by hand in a test.
+#[cfg(test)]
+pub(crate) struct List {
+    frames: Vec<Event>,
+}
+
+#[cfg(test)]
+impl List {
+    /// A source that answers each frame and then ends.
+    pub(crate) fn new(frames: Vec<Event>) -> Self {
+        let mut frames = frames;
+        frames.reverse();
+        Self { frames }
+    }
+}
+
+#[cfg(test)]
+impl Source for List {
+    fn next(&mut self) -> Pin<Box<dyn Future<Output = Result<Event>> + Send + '_>> {
+        let frame = self.frames.pop();
+        Box::pin(async move {
+            frame.ok_or_else(|| Error::new(ErrorKind::Truncated, "the stream ended").at("stream"))
+        })
+    }
+}
+
+/// A source that never answers, for the timeout case.
+#[cfg(test)]
+pub(crate) struct Never;
+
+#[cfg(test)]
+impl Source for Never {
+    fn next(&mut self) -> Pin<Box<dyn Future<Output = Result<Event>> + Send + '_>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// A source that is done.
+#[cfg(test)]
+pub(crate) struct Ended;
+
+#[cfg(test)]
+impl Source for Ended {
+    fn next(&mut self) -> Pin<Box<dyn Future<Output = Result<Event>> + Send + '_>> {
+        Box::pin(async { Err(Error::new(ErrorKind::Truncated, "the stream ended").at("stream")) })
+    }
+}
+
+/// The network's frame source.
+pub(crate) struct Network {
+    stream: Pin<
+        Box<
+            dyn futures_util::Stream<
+                    Item = std::result::Result<
+                        Event,
+                        eventsource_stream::EventStreamError<reqwest::Error>,
+                    >,
+                > + Send,
+        >,
+    >,
+}
+
+impl Network {
+    /// Wrap a response body.
+    pub(crate) fn new(response: reqwest::Response) -> Self {
+        Self {
+            stream: Box::pin(response.bytes_stream().eventsource()),
+        }
+    }
+}
+
+impl Source for Network {
+    fn next(&mut self) -> Pin<Box<dyn Future<Output = Result<Event>> + Send + '_>> {
+        Box::pin(async move {
+            match self.stream.next().await {
+                Some(Ok(event)) => Ok(event),
+                Some(Err(error)) => Err(Error::new(
+                    ErrorKind::Unusable,
+                    format!("the event stream broke: {error}"),
+                )
+                .at("stream")),
+                None => Err(Error::new(ErrorKind::Truncated, "the stream ended").at("stream")),
+            }
+        })
+    }
+}
+
+/// One call's stream: the frame loop, and the assembler's answer at the end.
+pub(crate) struct ResponseStream<Assembler, S> {
+    assembler: Assembler,
+    source: S,
+    idle: Duration,
+    ended: bool,
+}
+
+impl<Assembler, S: Source> ResponseStream<Assembler, S> {
+    /// Build one.
+    pub(crate) fn new(assembler: Assembler, source: S, idle: Duration) -> Self {
+        Self {
+            assembler,
+            source,
+            idle,
+            ended: false,
+        }
+    }
+}
+
+#[async_trait]
+impl<Assembler, S> crate::inference::Stream for ResponseStream<Assembler, S>
+where
+    Assembler: StreamAssembler,
+    S: Source,
+{
+    async fn next(&mut self) -> Option<Result<StreamEvent>> {
+        if self.ended {
+            return None;
+        }
+        loop {
+            let frame = match timeout(self.idle, self.source.next()).await {
+                Err(_) => {
+                    self.ended = true;
+                    return Some(Err(Error::new(
+                        ErrorKind::Timeout,
+                        format!("the stream said nothing for {:?}", self.idle),
+                    )
+                    .at("stream")));
+                }
+                Ok(frame) => frame,
+            };
+            match frame {
+                // An empty event is a keep-alive, not a fragment: the driver skips it and waits for
+                // the next frame, because a stream that is quiet is not a stream that ended.
+                Ok(event) if event.data.is_empty() || event.data == "[DONE]" => continue,
+                Ok(event) => match self.assembler.apply(&event.data) {
+                    Ok(Some(event)) => return Some(Ok(event)),
+                    Ok(None) => continue,
+                    Err(error) => {
+                        self.ended = true;
+                        return Some(Err(error));
+                    }
+                },
+                Err(error) => {
+                    self.ended = true;
+                    // The assembler knows whether it settled: a stream that ended cleanly is not a
+                    // stream that failed, and only the assembler can tell the two apart.
+                    return if self.assembler.settled() {
+                        None
+                    } else {
+                        Some(Err(error))
+                    };
+                }
+            }
+        }
+    }
+
+    fn result(self: Box<Self>) -> Result<GenerateResponse> {
+        StreamAssembler::result(Box::new(self.assembler))
+    }
+
+    async fn close(self: Box<Self>) {}
+}
+
+/// The assembler's half: turn a frame into an event, and answer at the end.
+pub(crate) trait StreamAssembler: Send {
+    /// One frame, if it is worth showing.
+    fn apply(&mut self, data: &str) -> Result<Option<StreamEvent>>;
+
+    /// Whether the answer is settled, so a stream that ends early is reported rather than lost.
+    fn settled(&self) -> bool;
+
+    /// The answer, once the stream is done.
+    fn result(self: Box<Self>) -> Result<GenerateResponse>;
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "a test asserts, so a panic is how it reports the failure"
+    )]
+
+    use super::*;
+    use crate::inference::{FinishReason, GenerateResponse, ModelRef, Outcome, Stream as _};
+
+    struct Answer;
+
+    impl StreamAssembler for Answer {
+        fn apply(&mut self, data: &str) -> Result<Option<StreamEvent>> {
+            Ok(Some(StreamEvent::Text {
+                index: 0,
+                text: data.to_owned(),
+            }))
+        }
+
+        fn settled(&self) -> bool {
+            false
+        }
+
+        fn result(self: Box<Self>) -> Result<GenerateResponse> {
+            Ok(GenerateResponse {
+                model: ModelRef::new("openai/gpt-5").unwrap(),
+                message: crate::message::Message::assistant("done"),
+                finish: FinishReason::Stop,
+                outcome: Outcome::default(),
+                warnings: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_never_answers_is_a_timeout() {
+        // The one branch that a live response could not exercise: the idle window. A source that
+        // never answers is the only way to reach it without a server, and the error is a timeout,
+        // not a truncation.
+        let mut stream = ResponseStream::new(Answer, Never, Duration::from_millis(50));
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Timeout);
+        assert_eq!(error.field.as_deref(), Some("stream"));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stream_of_frames_becomes_events_and_an_answer() {
+        let frames = vec![
+            Event {
+                data: "one".to_owned(),
+                ..Event::default()
+            },
+            Event::default(),
+            Event {
+                data: "two".to_owned(),
+                ..Event::default()
+            },
+        ];
+        let mut stream = ResponseStream::new(Answer, List::new(frames), Duration::from_secs(1));
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(StreamEvent::Text { text, .. })) if text == "one"
+        ));
+        // The keep-alive between them is not an event.
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(StreamEvent::Text { text, .. })) if text == "two"
+        ));
+        assert_eq!(
+            stream.next().await.unwrap().unwrap_err().kind,
+            ErrorKind::Truncated
+        );
+    }
+
+    #[tokio::test]
+    async fn a_source_that_ends_is_truncated_by_the_assembler_not_the_loop() {
+        let mut stream = ResponseStream::new(Answer, Ended, Duration::from_secs(1));
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Truncated);
+    }
+}
