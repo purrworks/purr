@@ -142,6 +142,7 @@ fn a_chunk_boundary_never_splits_a_character() {
 #[cfg(unix)]
 mod processes {
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
     use super::*;
     use crate::sandbox::EnvPolicy;
@@ -377,6 +378,17 @@ mod processes {
         assert_eq!(exit.signal, Some(9), "SIGKILL is what this host sends");
     }
 
+    /// Drive one blocking call to completion on a thread of its own.
+    ///
+    /// This host's methods block, so a current-thread runtime is enough: such a test needs a thread
+    /// parked inside the call, not an executor another task can be awaited on.
+    fn run_blocking<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
     #[tokio::test]
     async fn a_local_session_can_be_written_to() {
         let manager = open().await;
@@ -391,6 +403,22 @@ mod processes {
         );
         assert_eq!(exit.reason, ExitReason::Exited, "{exit:?}");
         assert_eq!(exit.code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_write_after_the_input_is_closed_is_a_conflict() {
+        // The failure this guards: a session that did have an input side reporting "no input side"
+        // reads as a feature the spec never asked for, so a caller cannot tell it closed the pipe
+        // itself.
+        let manager = open().await;
+        let session = manager.start(spec("closed", &["/bin/cat"])).await.unwrap();
+        session.close_input().await.unwrap();
+        let Err(error) = session.write(b"late").await else {
+            panic!("a write into a closed input must be refused");
+        };
+        assert_eq!(error.kind, ErrorKind::Conflict, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("stdin"));
+        session.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -467,6 +495,50 @@ mod processes {
         assert_eq!(
             error.field, None,
             "nothing about the request is wrong: the boundary is gone"
+        );
+    }
+
+    #[test]
+    fn a_close_ends_a_session_whose_input_is_blocked() {
+        // The failure this guards: `write` holds the input lock until the pipe drains, so a `close`
+        // that closed the input before ending the process waits for a child that never reads.
+        let manager = run_blocking(open());
+        let session: Arc<dyn Session> = Arc::from(
+            run_blocking(manager.start(spec("blocked", &["/bin/sleep", "1000"]))).unwrap(),
+        );
+
+        let writer = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || {
+                // More than a pipe buffer, so the write parks inside `write_all` instead of returning.
+                run_blocking(session.write(&vec![b'x'; 1 << 20]))
+            })
+        };
+        // Let the write reach the pipe, so `close` meets a writer that is already parked.
+        std::thread::sleep(Duration::from_millis(200));
+
+        let (sent, received) = std::sync::mpsc::channel();
+        {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || {
+                let _ = sent.send(run_blocking(session.close()));
+            });
+        }
+        let closed = received.recv_timeout(Duration::from_secs(5));
+        assert!(
+            closed.is_ok(),
+            "close must end the process rather than wait behind a blocked writer"
+        );
+        closed.unwrap().unwrap();
+
+        let Err(error) = writer.join().unwrap() else {
+            panic!("a write into an ended process has nowhere to go");
+        };
+        assert_eq!(error.kind, ErrorKind::Conflict, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("stdin"));
+        assert!(
+            error.message.contains("process has ended"),
+            "the writer was parked in the pipe, not turned away before it: {error}"
         );
     }
 

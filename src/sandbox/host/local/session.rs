@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use super::process::{Run, input_error};
-use crate::error::{Error, Result};
+use super::process::{Input, Run, input_error};
+use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{Session, SessionExit, SessionOutput};
 
 /// How long a `wait` sleeps between looks at the child.
@@ -75,17 +75,25 @@ impl Session for LocalSession {
 
     async fn write(&self, bytes: &[u8]) -> Result<()> {
         let mut input = self.run.lock_stdin()?;
-        let Some(stdin) = input.as_mut() else {
-            return Err(Error::unsupported("this session has no input side").at("stdin"));
-        };
-        stdin.write_all(bytes).map_err(input_error)?;
-        stdin.flush().map_err(input_error)
+        match &mut *input {
+            Input::Open(stdin) => {
+                stdin.write_all(bytes).map_err(input_error)?;
+                stdin.flush().map_err(input_error)
+            }
+            Input::Absent => Err(Error::unsupported("this session has no input side").at("stdin")),
+            Input::Closed => {
+                Err(Error::new(ErrorKind::Conflict, "this session's input is closed").at("stdin"))
+            }
+        }
     }
 
     async fn close_input(&self) -> Result<()> {
         // Dropping the handle is the close: the write end of the pipe going away is what a child reads
         // as the end of its input.
-        *self.run.lock_stdin()? = None;
+        let mut input = self.run.lock_stdin()?;
+        if let Input::Open(_) = *input {
+            *input = Input::Closed;
+        }
         Ok(())
     }
 
@@ -103,7 +111,10 @@ impl Session for LocalSession {
     }
 
     async fn close(&self) -> Result<()> {
-        self.close_input().await?;
-        self.run.terminate()
+        // The process is ended before the input is closed, because a `write` parked in `write_all`
+        // holds the input lock: closing the input first would wait for a child that never reads, while
+        // ending the process drops the read end and releases the writer.
+        self.run.terminate()?;
+        self.close_input().await
     }
 }

@@ -19,8 +19,8 @@ pub(super) struct Run {
     /// The exit, once it has been reaped. `try_wait` on a reaped process answers from the child's own
     /// cache, but the reason a signal ended it is only readable here.
     exit: Mutex<Option<SessionExit>>,
-    /// The input side, `None` once it has been closed or when the spec asked for none.
-    stdin: Mutex<Option<ChildStdin>>,
+    /// The input side, and what became of it.
+    stdin: Mutex<Input>,
     /// The output read so far.
     log: Mutex<Log>,
     /// Wakes a `read` when output arrives or a stream ends.
@@ -32,6 +32,10 @@ pub(super) struct Run {
 impl Run {
     /// One process, with both output streams still writing.
     pub(super) fn new(child: Child, stdin: Option<ChildStdin>) -> Self {
+        let stdin = match stdin {
+            Some(pipe) => Input::Open(pipe),
+            None => Input::Absent,
+        };
         Self {
             child: Mutex::new(child),
             exit: Mutex::new(None),
@@ -74,7 +78,7 @@ impl Run {
         }
     }
 
-    pub(super) fn lock_stdin(&self) -> Result<MutexGuard<'_, Option<ChildStdin>>> {
+    pub(super) fn lock_stdin(&self) -> Result<MutexGuard<'_, Input>> {
         self.stdin
             .lock()
             .map_err(|_| Error::internal("a session's input lock was poisoned"))
@@ -154,7 +158,7 @@ pub(super) struct Log {
 }
 
 impl Log {
-    pub(super) fn page(&self, after_seq: u64, max_bytes: usize) -> SessionOutput {
+    fn page(&self, after_seq: u64, max_bytes: usize) -> SessionOutput {
         let start = usize::try_from(after_seq).unwrap_or(usize::MAX);
         let mut chunks: Vec<OutputChunk> = Vec::new();
         let mut taken = 0;
@@ -175,6 +179,20 @@ impl Log {
             dropped_before: None,
         }
     }
+}
+
+/// The input side of one process, and what became of it.
+///
+/// The states are kept apart because they mean different things to a caller: a spec that asked for no
+/// input side has nowhere to write, while a session whose input was closed after being asked for is a
+/// conflict rather than a feature that never existed.
+pub(super) enum Input {
+    /// The spec asked for no input side.
+    Absent,
+    /// The pipe, while it is open.
+    Open(ChildStdin),
+    /// A pipe that was closed after a caller asked for one.
+    Closed,
 }
 
 /// Read one pipe to its end, cutting what arrives into chunks.
