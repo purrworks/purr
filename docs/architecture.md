@@ -110,8 +110,14 @@ inference/driver/    Auth              a credential shape: a bearer token, or a 
                      transport         one URL-joining, HTTP client, deadline, response-header and failure rule
                      openai            text (whole or streamed), images, speech, transcription, embeddings, decisions
                      anthropic         one conversation, whole or streamed: prose, tool calls, thinking
-sandbox/host/        local             a process on this machine, with no boundary around it
+sandbox/host/        supervisor        one process per session: its pipes, its log by cursor, its exit, its lifecycle
+                     local             the host that applies no confinement, so the argv is the spec's own
 ```
+
+The supervisor is the half of a host that does not depend on a confinement: it starts the process,
+keeps its output by cursor, reaps its exit and owns the lifecycle. A host says what it can enforce
+and how its confinement goes in front of the argv, and nothing else — `local` answers both with
+nothing.
 
 Four implementations ship today: the directory index, two vendor drivers, and one sandbox host.
 `openai` and `anthropic` are one vendor each, and each directory grows one route at a time; the routes

@@ -28,6 +28,14 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
+- `sandbox::host::supervisor`: the half of a host that does not depend on a confinement now lives in
+  one place. A host supplies what it can enforce and how its confinement wraps the argv — `local`
+  answers "nothing" to both — and the supervisor supplies the rest: one process per session, its two
+  pipes read into a log by cursor, its exit reaped, and the manager's lifecycle. That is the seam a
+  second host needs, so `sandbox-exec` on macOS or `bwrap` on Linux supplies a prefix and a set of
+  claims rather than another copy of the process plumbing. No public path or signature changed:
+  `sandbox::host::local::Local` is still the host, and it is still built with `Local::new()`.
+
 - `sandbox::host::local`'s contract now says what it always meant: a session owns one process, not a
   process tree, so a descendant the host did not start outlives `Session::close` and
   `SessionManager::close`. On Unix `kill` reaches one pid and the child sits in no process group of
