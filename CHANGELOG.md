@@ -66,8 +66,10 @@ caller has to act on is named with the shape it changed.
 - `tool::Registry` now holds a snapshot rather than a `Vec`, so `Clone` shares it: a clone and the
   original see the same refresh, because two snapshots that could diverge would be two answers to
   "what can the model call" inside one conversation. `register` and `extend` still publish a tool
-  immediately — a registered tool is a value the process holds, not a listing — and a source added
-  afterwards replaces a registered tool of the same name.
+  immediately — a registered tool is a value the process holds, not a listing — and a source replaces a
+  registered tool of the same name, whichever of the two was added first: the process's own tools are
+  the first contributor, so a caller cannot shadow a source's tool from `register`, and a source that
+  should not offer a name filters it out of its own `list`.
 
 - `sandbox::host::supervisor`: the bounded log has tests at the sizes it actually sees — a cap that is
   a whole number of pump-sized chunks, a chunk larger than the cap, and two readers where one keeps up

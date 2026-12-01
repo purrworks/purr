@@ -452,10 +452,13 @@ in `Refresh.failed` at the call, and in `Registry::status` until a later refresh
 that has never been listed reports `Listing::Never`, which is not the same fact as a source that
 listed nothing.
 
-Name collisions are stated rather than left to whichever source was read first: sources are consulted
-in the order they were added, and a later one replaces an earlier one's tool of the same name, which is
-the rule `register` already applies within the process's own list. A name that changes hands appears in
-both `removed` and `added`, because what changed is which contributor answers to it.
+Name collisions are stated rather than left to whichever source was read first. The process's own
+tools are the first contributor and the sources follow in the order they were added, and a later
+contributor replaces an earlier one's tool of the same name — which is the rule `register` already
+applies within the process's own list. A source therefore wins over a registered tool of the same name,
+whichever of the two was added first, and a caller that wants a name a source offers to be somebody
+else's filters it out of that source's `list`. A name that changes hands appears in both `removed` and
+`added`, because what changed is which contributor answers to it.
 
 ## Stability
 

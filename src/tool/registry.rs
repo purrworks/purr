@@ -118,10 +118,18 @@ impl Registry {
         }
     }
 
-    /// Register a tool, replacing any tool with the same name.
+    /// Register a tool, replacing any tool **this process registered** with the same name.
     ///
     /// Replacing rather than appending: two tools answering to one name would make dispatch depend on
     /// registration order, and the model only ever sees one definition per name.
+    ///
+    /// A source takes precedence over it. The process's own tools are the first contributor and a
+    /// source's are added after, so a source that lists this name is the one served — whether it was
+    /// added before or after this call. A caller therefore cannot shadow a source's tool from here, and
+    /// that is the stated order rather than an accident: the order of sources is the one fact that
+    /// decides a collision, and it does not also depend on when `register` happened to be called. A
+    /// source that should not offer a name filters it out of `list`, where the decision is visible next
+    /// to the transport that produced it.
     ///
     /// Published immediately, unlike a source's tools: this tool is a value the caller holds, so there
     /// is nothing to ask and nothing to wait for.
@@ -159,7 +167,10 @@ impl Registry {
     ///
     /// Sources are asked in the order they were added, one at a time, because that order decides name
     /// collisions: asking them concurrently would make "which source answers to this name" depend on
-    /// which network was quicker.
+    /// which network was quicker. Waiting one after another is a real cost when two sources are slow,
+    /// and it is the caller's to remove rather than this type's: the crate owns no runtime and will not
+    /// pick one, while a source that fronts several servers can join them itself, below the seam, where
+    /// its own transport and its own runtime already are.
     ///
     /// A source that cannot be listed keeps the tools it served before and is reported in
     /// [`Refresh::failed`]. A first-time failure serves nothing from it and says so. Either way the
@@ -544,8 +555,8 @@ fn difference(local: &[Arc<dyn Tool>], previous: &Snapshot, next: &Snapshot) -> 
     for (name, (owner, tool)) in &after {
         match before.get(name) {
             None => refresh.added.push(name.clone()),
-            Some((previous, _)) if previous != owner => refresh.added.push(name.clone()),
-            Some((_, previous)) if previous.definition() != tool.definition() => {
+            Some((before_owner, _)) if before_owner != owner => refresh.added.push(name.clone()),
+            Some((_, before_tool)) if before_tool.definition() != tool.definition() => {
                 refresh.changed.push(name.clone());
             }
             Some(_) => {}
@@ -555,7 +566,7 @@ fn difference(local: &[Arc<dyn Tool>], previous: &Snapshot, next: &Snapshot) -> 
     for (name, (owner, _)) in &before {
         match after.get(name) {
             None => refresh.removed.push(name.clone()),
-            Some((next, _)) if next != owner => refresh.removed.push(name.clone()),
+            Some((after_owner, _)) if after_owner != owner => refresh.removed.push(name.clone()),
             Some(_) => {}
         }
     }
