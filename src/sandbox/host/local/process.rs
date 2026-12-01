@@ -4,9 +4,17 @@ use std::io;
 use std::process::{Child, ChildStdin, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{ExitReason, OutputChunk, SessionExit, SessionOutput, SessionStream};
+
+/// How long a waiter sleeps before looking again.
+///
+/// Two things have to come back and look — a `wait` for the exit, and a `read` parked on the log's
+/// condvar — because the only notifier is a pump, and a pump ends only when its pipe closes. A
+/// process can exit with a grandchild still holding that pipe, so neither can park forever.
+pub(super) const EXIT_POLL: Duration = Duration::from_millis(5);
 
 /// How much one read takes off a pipe, and so the largest chunk a page can carry.
 const CHUNK_BYTES: usize = 8 * 1024;
@@ -66,15 +74,45 @@ impl Run {
         max_bytes: usize,
     ) -> Result<SessionOutput> {
         let mut log = log;
+        // Whether the reader has already given the pipes one wait after the process ended.
+        let mut graced = false;
         loop {
+            let exited = self.poll_exit()?.is_some();
             let page = log.page(after_seq, max_bytes);
-            if !page.chunks.is_empty() || page.eof {
+            // Output the pumps have taken is handed over even when the process is gone: a child that
+            // exits after writing leaves its last bytes in the pipe, and dropping them would make the
+            // tail loss cover something that was actually read.
+            if !page.chunks.is_empty() {
                 return Ok(page);
             }
-            log = self
+            if page.eof {
+                return Ok(page);
+            }
+            if exited {
+                if graced {
+                    // One wait has passed with the process gone and nothing new: whatever the pipe
+                    // still holds is held by someone else, and this host stops here rather than
+                    // park on a process that has already ended.
+                    return Ok(SessionOutput {
+                        next_seq: after_seq,
+                        chunks: Vec::new(),
+                        eof: true,
+                        dropped_before: None,
+                        // The cursor the caller asked from is where the unreadable output starts: the
+                        // pumps are still parked on a pipe whose writer is gone.
+                        tail_lost: Some(after_seq),
+                    });
+                }
+                graced = true;
+            }
+            // A bounded wait, not an unbounded one: the notifier is a pump, and a pump ends only when
+            // its pipe closes. A process that exits while a grandchild holds the pipes notifies
+            // nothing, so the wait has to come back and look at the exit.
+            let (guard, _) = self
                 .wake
-                .wait(log)
+                .wait_timeout(log, EXIT_POLL)
                 .map_err(|_| Error::internal("a session's output lock was poisoned").at("read"))?;
+            log = guard;
         }
     }
 
@@ -175,6 +213,10 @@ pub(super) struct Log {
 }
 
 impl Log {
+    /// One page of what the pumps have taken so far.
+    ///
+    /// `eof` is the pipes' answer: both have closed. Whether the *process* has ended is the reader's
+    /// question, because a child exits before its pumps have drained what is already in the pipe.
     fn page(&self, after_seq: u64, max_bytes: usize) -> SessionOutput {
         let start = usize::try_from(after_seq).unwrap_or(usize::MAX);
         let mut chunks: Vec<OutputChunk> = Vec::new();
@@ -194,6 +236,7 @@ impl Log {
             eof: self.open == 0 && start.saturating_add(chunks.len()) >= self.chunks.len(),
             chunks,
             dropped_before: None,
+            tail_lost: None,
         }
     }
 }

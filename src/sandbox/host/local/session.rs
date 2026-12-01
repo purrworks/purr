@@ -3,19 +3,12 @@
 use std::io::Write;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 use async_trait::async_trait;
 
-use super::process::{Input, Run, input_error};
+use super::process::{EXIT_POLL, Input, Run, input_error};
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{Session, SessionExit, SessionOutput};
-
-/// How long a `wait` sleeps between looks at the child.
-///
-/// Polling rather than blocking inside `Child::wait`, because that call needs the lock `terminate`
-/// needs, and a `wait` holding it would keep a caller from ending the process it is waiting for.
-const EXIT_POLL: Duration = Duration::from_millis(5);
 
 /// One process, and every handle that ends it.
 ///

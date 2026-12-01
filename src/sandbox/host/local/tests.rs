@@ -713,6 +713,64 @@ mod processes {
     }
 
     #[tokio::test]
+    async fn a_process_that_ends_still_hands_over_what_it_wrote() {
+        // The tail rule must not become a truncation rule: a child exits before its pumps have
+        // drained the pipe, so the bytes written last are read after the exit is known.
+        let manager = open().await;
+        let session = manager
+            .start(spec("talker", &["/bin/sh", "-c", "echo out; echo err >&2"]))
+            .await
+            .unwrap();
+        let (exit, output) = session.collect().await.unwrap();
+        assert_eq!(exit.reason, ExitReason::Exited, "{exit:?}");
+        assert_eq!(output.tail_lost, None, "a closed pipe is not a lost tail");
+        let printed = String::from_utf8(text(&output.chunks, SessionStream::Stdout)).unwrap();
+        assert!(printed.contains("out"), "{printed:?}");
+        let complained = String::from_utf8(text(&output.chunks, SessionStream::Stderr)).unwrap();
+        assert!(complained.contains("err"), "{complained:?}");
+        manager.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_process_that_ends_while_a_grandchild_holds_its_pipes_ends_the_read() {
+        // `sh` forks `sleep` and exits; the grandchild inherits both write ends, so the pipes never
+        // close. Waiting for them would park the reader on a process that is already gone, which is
+        // what `collect` did: it never returned. The tail is what stopping costs, and it is named.
+        let manager = open().await;
+        let session = manager
+            .start(spec("orphan", &["/bin/sh", "-c", "sleep 30 & exit 0"]))
+            .await
+            .unwrap();
+
+        let mut cursor = 0;
+        let mut pages = 0;
+        let page = loop {
+            let page = session.read(cursor, 4096).await.unwrap();
+            cursor = page.next_seq;
+            pages += 1;
+            assert!(
+                pages < 32,
+                "a read must not need a poll loop to reach the end"
+            );
+            if page.eof {
+                break page;
+            }
+        };
+        assert_eq!(
+            page.tail_lost,
+            Some(0),
+            "the position the caller asked from is where the unreadable output starts: {page:?}"
+        );
+        // `dropped_before` names a prefix a backend discarded and this names a tail it abandoned; the
+        // two are different ends of the same log and must not be confused for one another.
+        assert_eq!(page.dropped_before, None, "{page:?}");
+
+        // The grandchild is still running; ending the boundary must take the session with it rather
+        // than leave it to the process table.
+        manager.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_local_session_can_be_closed() {
         let manager = open().await;
         let session = manager

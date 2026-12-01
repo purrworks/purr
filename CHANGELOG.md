@@ -28,6 +28,16 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
+- `sandbox::SessionOutput` carries `tail_lost: Option<u64>`: the position from which output will never
+  be readable, because the process ended while something else still held its pipes. A child that
+  backgrounds a grandchild — `sh -c "sleep 30 &"` — exits with both pipe ends still held, so waiting
+  for the pipes to close parked the reader on a process that was already gone and
+  `dyn Session::collect` never returned. `eof` still means "this host will not read any more"; the new
+  field says what that cost, and its shape mirrors `dropped_before` at the other end of the log — a
+  prefix a backend discarded is named, and so is a tail it abandoned. `None` is an output that ended
+  with its process. Bytes the pumps have already taken are handed over first, so a short-lived process
+  is not truncated by the rule.
+
 - A local session that ends no longer lingers. `LocalSession::terminate` now reaps the process it
   killed, so `Session::wait` answers at once instead of polling and the application keeps no zombie
   for every session it ever ended, and `LocalManager::start` drops the sessions that have ended from

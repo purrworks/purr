@@ -49,6 +49,19 @@ pub struct SessionOutput {
     /// A backend with a bounded buffer says so rather than skipping quietly, because a gap that is
     /// not named is a caller that believes it has everything. Local backends always give `None`.
     pub dropped_before: Option<u64>,
+    /// The position from which output will never be readable, because the process ended while
+    /// something else still held its pipes open.
+    ///
+    /// `eof` means "this host will not read any more"; this says what that cost. It is the mirror of
+    /// [`SessionOutput::dropped_before`] at the other end of the log: that one names a prefix a
+    /// backend had to discard, this one names a tail it had to abandon. `None` is an output that
+    /// ended with its process.
+    ///
+    /// A child that backgrounds a grandchild — `sh -c "sleep 30 &"` — exits with both write ends
+    /// still held, so waiting for the pipes to close would park the reader on a process that is
+    /// already gone. Zero-length here would be a claim that nothing was lost, which is why the
+    /// absence is `None` and never a number.
+    pub tail_lost: Option<u64>,
 }
 
 /// How much one `read` asks for when a caller drains a session.
@@ -127,6 +140,12 @@ impl dyn Session {
             }
 
             collected.next_seq = page.next_seq;
+            // The earliest loss is the one that describes the whole: a later page cannot lose output
+            // that an earlier one already reported as gone.
+            collected.tail_lost = match (collected.tail_lost, page.tail_lost) {
+                (Some(seen), Some(lost)) => Some(seen.min(lost)),
+                (seen, lost) => seen.or(lost),
+            };
             collected.chunks.extend(page.chunks);
             if page.eof {
                 break self.wait().await?;
@@ -232,6 +251,7 @@ mod tests {
                     chunks: vec![chunk(0, b"first ")],
                     eof: false,
                     dropped_before: None,
+                    tail_lost: None,
                 }
             } else {
                 SessionOutput {
@@ -239,6 +259,7 @@ mod tests {
                     chunks: vec![chunk(1, b"second")],
                     eof: true,
                     dropped_before: None,
+                    tail_lost: None,
                 }
             })
         }
@@ -384,6 +405,7 @@ mod tests {
                     }],
                     eof: false,
                     dropped_before: Some(39),
+                    tail_lost: None,
                 });
             }
             Ok(SessionOutput {
@@ -391,6 +413,7 @@ mod tests {
                 chunks: Vec::new(),
                 eof: true,
                 dropped_before: None,
+                tail_lost: None,
             })
         }
 
@@ -452,6 +475,7 @@ mod tests {
                 chunks: Vec::new(),
                 eof: false,
                 dropped_before: None,
+                tail_lost: None,
             })
         }
 
