@@ -91,6 +91,16 @@ pub trait Session: Send + Sync {
     fn pid(&self) -> Option<u32>;
 
     /// Read output after `after_seq`, up to `max_bytes`.
+    ///
+    /// The cursor is what makes output replayable, so the output outlives the process that wrote it:
+    /// a session that has ended still answers, and still answers from the beginning, until the last
+    /// handle to it is dropped. What bounds the cost of keeping one is `Resources.max_output_bytes`,
+    /// and a cursor that fell past the bound is told so by
+    /// [`dropped_before`](SessionOutput::dropped_before) rather than handed a gap.
+    ///
+    /// There is no call that discards the output early, and the trade is deliberate: output that a
+    /// `clear` could delete is output a caller may still ask for, which is the same reason a terminal
+    /// scrolls rather than forgets. A caller that does not need it drops the handle.
     async fn read(&self, after_seq: u64, max_bytes: usize) -> Result<SessionOutput>;
 
     /// Write to its input.
