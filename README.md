@@ -21,13 +21,16 @@ graph. An implementation lives inside the capability it serves —
 `inference/driver/`, `sandbox/host/`, `skill/index/` — so a driver binds a vendor and a
 sandbox host binds a platform, and neither leaks into the other.
 
-Three ship today: `skill-directory`, a catalogue read from a directory of `SKILL.md`
+Four ship today: `skill-directory`, a catalogue read from a directory of `SKILL.md`
 files; `openai`, a driver that answers a text turn over the OpenAI responses surface,
 an image over its image endpoints, speech or a transcript over its audio ones, a batch of
 documents into vectors over its embeddings endpoint, and typed questions into verdicts over its
-decisions endpoint; and `anthropic`, a driver that answers one conversation over
-`POST /v1/messages`, whole or streamed, with tool calls and the thinking a replay needs.
-`sandbox/host/` is where a host goes once one is written.
+decisions endpoint; `anthropic`, a driver that answers one conversation over
+`POST /v1/messages`, whole or streamed, with tool calls and the thinking a replay needs; and
+`local`, a sandbox host that starts a real process, gives it an allow-listed environment, reads its
+output by cursor and kills it — and confines nothing, which it declares rather than pretends.
+`local` is the one that is not behind a feature: it needs no crate, so every build has it, and a
+feature for code that costs nothing would be a name to write down for no answer.
 
 ## The modules
 
@@ -56,7 +59,9 @@ without it.
 No loop, no store, no session service, and no tool: a tool is your code, and this crate
 runs one rather than shipping any. Two drivers ship — `openai`, serving several endpoints of one
 vendor, and `anthropic`, serving the one endpoint that vendor is a conversation at — each behind a
-feature, and their code lives in `inference/driver/` beside the traits they implement.
+feature, and their code lives in `inference/driver/` beside the traits they implement. One sandbox
+host ships — `local`, which starts a process and confines nothing, and is the only one you do not
+enable.
 
 ## Where a type goes
 
