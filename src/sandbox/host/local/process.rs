@@ -15,25 +15,63 @@ const CHUNK_BYTES: usize = 8 * 1024;
 pub(super) struct Run {
     /// The child, behind a lock held only for the calls that need it: `kill`, `try_wait`, and nothing
     /// blocking.
-    pub(super) child: Mutex<Child>,
+    child: Mutex<Child>,
     /// The exit, once it has been reaped. `try_wait` on a reaped process answers from the child's own
     /// cache, but the reason a signal ended it is only readable here.
-    pub(super) exit: Mutex<Option<SessionExit>>,
+    exit: Mutex<Option<SessionExit>>,
     /// The input side, `None` once it has been closed or when the spec asked for none.
-    pub(super) stdin: Mutex<Option<ChildStdin>>,
+    stdin: Mutex<Option<ChildStdin>>,
     /// The output read so far.
-    pub(super) log: Mutex<Log>,
+    log: Mutex<Log>,
     /// Wakes a `read` when output arrives or a stream ends.
-    pub(super) wake: Condvar,
+    wake: Condvar,
     /// Whether this host ended the process, which is what tells `Terminated` from `Signaled`.
-    pub(super) terminated: AtomicBool,
+    terminated: AtomicBool,
 }
 
 impl Run {
+    /// One process, with both output streams still writing.
+    pub(super) fn new(child: Child, stdin: Option<ChildStdin>) -> Self {
+        Self {
+            child: Mutex::new(child),
+            exit: Mutex::new(None),
+            stdin: Mutex::new(stdin),
+            log: Mutex::new(Log {
+                chunks: Vec::new(),
+                open: 2,
+            }),
+            wake: Condvar::new(),
+            terminated: AtomicBool::new(false),
+        }
+    }
+
     pub(super) fn lock_log(&self) -> Result<MutexGuard<'_, Log>> {
         self.log
             .lock()
             .map_err(|_| Error::internal("a session's output lock was poisoned"))
+    }
+
+    /// Wait for output after the cursor, or for the output to end.
+    ///
+    /// The wait lives here rather than in the session so the condvar stays private: a caller with a
+    /// guard it can park on is a caller that can park wrong.
+    pub(super) fn wait_for_output(
+        &self,
+        log: MutexGuard<'_, Log>,
+        after_seq: u64,
+        max_bytes: usize,
+    ) -> Result<SessionOutput> {
+        let mut log = log;
+        loop {
+            let page = log.page(after_seq, max_bytes);
+            if !page.chunks.is_empty() || page.eof {
+                return Ok(page);
+            }
+            log = self
+                .wake
+                .wait(log)
+                .map_err(|_| Error::internal("a session's output lock was poisoned").at("read"))?;
+        }
     }
 
     pub(super) fn lock_stdin(&self) -> Result<MutexGuard<'_, Option<ChildStdin>>> {
@@ -110,9 +148,9 @@ pub(super) struct Log {
     ///
     /// Nothing is dropped, so a chunk's sequence number is its index and a page is a slice rather than
     /// a search. A local backend never reports a gap, because it never discards output.
-    pub(super) chunks: Vec<OutputChunk>,
+    chunks: Vec<OutputChunk>,
     /// Streams still writing; zero means the output has finished.
-    pub(super) open: usize,
+    open: usize,
 }
 
 impl Log {

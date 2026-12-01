@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
 use async_trait::async_trait;
 
-use super::process::{Log, Run, pump, spawn_error};
+use super::process::{Run, pump, spawn_error};
 use super::session::LocalSession;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{Confine, Session, SessionInfo, SessionManager, SessionSpec, SessionStream};
@@ -118,17 +118,7 @@ impl SessionManager for LocalManager {
             return Err(Error::internal("a spawned process has no standard error pipe").at("argv"));
         };
 
-        let run = Arc::new(Run {
-            child: Mutex::new(child),
-            exit: Mutex::new(None),
-            stdin: Mutex::new(stdin),
-            log: Mutex::new(Log {
-                chunks: Vec::new(),
-                open: 2,
-            }),
-            wake: Condvar::new(),
-            terminated: AtomicBool::new(false),
-        });
+        let run = Arc::new(Run::new(child, stdin));
         // Detached rather than joined: a grandchild that inherited a pipe keeps it open after this
         // process ends, and a `close` that waited for the pump would wait for the grandchild.
         let out = Arc::clone(&run);
@@ -136,13 +126,8 @@ impl SessionManager for LocalManager {
         thread::spawn(move || pump(stdout, SessionStream::Stdout, out));
         thread::spawn(move || pump(stderr, SessionStream::Stderr, err));
 
-        let session = LocalSession {
-            id: spec.id,
-            argv: spec.argv,
-            pid,
-            run,
-        };
-        sessions.insert(session.id.clone(), session.clone());
+        let session = LocalSession::new(spec.id, spec.argv, pid, run);
+        sessions.insert(session.key().to_owned(), session.clone());
         Ok(Box::new(session))
     }
 
@@ -150,11 +135,12 @@ impl SessionManager for LocalManager {
         let sessions = self.lock_sessions()?;
         let mut listed = Vec::with_capacity(sessions.len());
         for session in sessions.values() {
-            let exit = session.run.poll_exit()?;
+            let exit = session.process().poll_exit()?;
+            let (id, argv, pid) = session.snapshot();
             listed.push(SessionInfo {
-                id: session.id.clone(),
-                argv: session.argv.clone(),
-                pid: Some(session.pid),
+                id,
+                argv,
+                pid: Some(pid),
                 running: exit.is_none(),
                 exit,
             });
@@ -169,7 +155,7 @@ impl SessionManager for LocalManager {
                 Error::not_found(format!("no session named {id:?} in this boundary")).at("id"),
             );
         };
-        session.run.terminate()
+        session.process().terminate()
     }
 
     async fn close(&self) -> Result<()> {
@@ -181,7 +167,7 @@ impl SessionManager for LocalManager {
         // reports: one stuck process is not a reason to leave the rest running.
         let mut failure: Option<Error> = None;
         for session in sessions.values() {
-            if let Err(error) = session.run.terminate()
+            if let Err(error) = session.process().terminate()
                 && failure.is_none()
             {
                 failure = Some(error);

@@ -23,10 +23,35 @@ const EXIT_POLL: Duration = Duration::from_millis(5);
 /// so `list`, `terminate` and `close` act on the sessions a caller started.
 #[derive(Clone)]
 pub struct LocalSession {
-    pub(super) id: String,
-    pub(super) argv: Vec<String>,
-    pub(super) pid: u32,
-    pub(super) run: Arc<Run>,
+    id: String,
+    argv: Vec<String>,
+    pid: u32,
+    run: Arc<Run>,
+}
+
+impl LocalSession {
+    /// One handle on one running process.
+    ///
+    /// A constructor rather than a struct literal, so the fields stay private: the manager starts a
+    /// process and hands it over, and has no business reading what the session keeps about it.
+    pub(super) fn new(id: String, argv: Vec<String>, pid: u32, run: Arc<Run>) -> Self {
+        Self { id, argv, pid, run }
+    }
+
+    /// The handle's own id, for the manager's table.
+    pub(super) fn key(&self) -> &str {
+        &self.id
+    }
+
+    /// What the manager records for a listing, without reading the session's fields.
+    pub(super) fn snapshot(&self) -> (String, Vec<String>, u32) {
+        (self.id.clone(), self.argv.clone(), self.pid)
+    }
+
+    /// The process this handle speaks for.
+    pub(super) fn process(&self) -> &Run {
+        &self.run
+    }
 }
 
 #[async_trait]
@@ -44,17 +69,8 @@ impl Session for LocalSession {
     /// This is what a blocking pipe read does, so it is also why the host is driven from a blocking
     /// task: a quiet process is a call that has not returned yet.
     async fn read(&self, after_seq: u64, max_bytes: usize) -> Result<SessionOutput> {
-        let mut log = self.run.lock_log()?;
-        loop {
-            let page = log.page(after_seq, max_bytes);
-            if !page.chunks.is_empty() || page.eof {
-                return Ok(page);
-            }
-            log =
-                self.run.wake.wait(log).map_err(|_| {
-                    Error::internal("a session's output lock was poisoned").at("read")
-                })?;
-        }
+        let log = self.run.lock_log()?;
+        self.run.wait_for_output(log, after_seq, max_bytes)
     }
 
     async fn write(&self, bytes: &[u8]) -> Result<()> {
