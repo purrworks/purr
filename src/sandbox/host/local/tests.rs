@@ -8,10 +8,11 @@
 use super::process::boundary;
 use super::*;
 use crate::error::ErrorKind;
-use crate::sandbox::{
-    ExitReason, Files, NetMode, NetPolicy, OutputChunk, Sandbox, Session, SessionSpec,
-    SessionStream,
-};
+use crate::sandbox::{Files, NetMode, NetPolicy, Sandbox, SessionSpec};
+
+// Named only by the tests that run a program, so they are imported where such a program exists.
+#[cfg(unix)]
+use crate::sandbox::{ExitReason, OutputChunk, Session, SessionStream};
 
 /// The manager most tests start from: a confine that asks for no boundary at all.
 async fn open() -> Arc<dyn SessionManager> {
