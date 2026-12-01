@@ -77,6 +77,7 @@ use async_trait::async_trait;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::error::{Error, ErrorKind, Result};
+use crate::inference::driver::transport::{Client, header, request_id, transport};
 use crate::inference::{
     Decider, DecisionRequest, DecisionResponse, EmbedRequest, EmbedResponse, Embedder,
     GenerateResponse, Generator, ModelRef, ModelRequest, Output, Provider, ProviderOptions, Stream,
@@ -87,7 +88,7 @@ use crate::inference::{
 #[derive(Debug, Clone)]
 pub struct Driver {
     config: Config,
-    agent: reqwest::Client,
+    client: Client,
 }
 
 impl Driver {
@@ -99,28 +100,8 @@ impl Driver {
     /// would accept.
     pub fn new(config: Config) -> Result<Self> {
         config.validate()?;
-        // No deadline on the client: `reqwest`'s client-level timeout is a total one that covers
-        // reading the body, so it would cut a stream while its frames were still arriving. Each
-        // request carries the deadline its kind needs — see `post` below — and a stream is bounded by
-        // its idle window instead.
-        let agent = reqwest::Client::builder().build().map_err(|error| {
-            Error::invalid(format!("the HTTP client could not be built: {error}")).at("endpoint")
-        })?;
-        Ok(Self { config, agent })
-    }
-
-    /// One request, with the deadline its kind deserves.
-    ///
-    /// A whole call is bounded by `timeout`; a stream is bounded by `stream_idle_timeout` instead and
-    /// carries no total deadline, because a total deadline counts the time spent receiving a body that
-    /// is arriving perfectly well.
-    fn post(&self, url: String, streaming: bool) -> reqwest::RequestBuilder {
-        let builder = self.agent.post(url);
-        if streaming {
-            builder
-        } else {
-            builder.timeout(self.config.timeout)
-        }
+        let client = Client::new(config.timeout)?;
+        Ok(Self { config, client })
     }
 
     /// What this driver was built with, for a caller that logs its own wiring.
@@ -157,15 +138,15 @@ impl Driver {
             )
         };
 
-        let mut builder = self.post(url, false).headers(self.header_map()?);
+        let mut builder = self.client.post(url, false).headers(self.header_map()?);
         builder = match prepared.form {
             Some(form) => builder.multipart(form),
             None => builder.json(&prepared.body),
         };
         let response = builder.send().await.map_err(transport)?;
         let status = response.status();
-        let request_id = header(&response, "x-request-id");
-        let retry_after = header(&response, "retry-after");
+        let request_id = request_id(response.headers());
+        let retry_after = header(response.headers(), "retry-after");
         let text = response.text().await.map_err(transport)?;
         if !status.is_success() {
             let mut error = http::status_error(status.as_u16(), &text);
@@ -206,6 +187,7 @@ impl Driver {
         let url = self.config.endpoint.url(Resource::Embeddings);
 
         let response = self
+            .client
             .post(url, false)
             .headers(self.header_map()?)
             .json(&prepared.body)
@@ -213,8 +195,8 @@ impl Driver {
             .await
             .map_err(transport)?;
         let status = response.status();
-        let request_id = header(&response, "x-request-id");
-        let retry_after = header(&response, "retry-after");
+        let request_id = request_id(response.headers());
+        let retry_after = header(response.headers(), "retry-after");
         let text = response.text().await.map_err(transport)?;
         if !status.is_success() {
             let mut error = http::status_error(status.as_u16(), &text);
@@ -246,6 +228,7 @@ impl Driver {
         let url = self.config.endpoint.url(Resource::Decisions);
 
         let response = self
+            .client
             .post(url, false)
             .headers(self.header_map()?)
             .json(&prepared.body)
@@ -253,8 +236,8 @@ impl Driver {
             .await
             .map_err(transport)?;
         let status = response.status();
-        let request_id = header(&response, "x-request-id");
-        let retry_after = header(&response, "retry-after");
+        let request_id = request_id(response.headers());
+        let retry_after = header(response.headers(), "retry-after");
         let text = response.text().await.map_err(transport)?;
         if !status.is_success() {
             let mut error = http::status_error(status.as_u16(), &text);
@@ -291,6 +274,7 @@ impl Driver {
         let url = self.config.endpoint.url(Resource::AudioSpeech);
 
         let response = self
+            .client
             .post(url, false)
             .headers(self.header_map()?)
             .json(&prepared.body)
@@ -298,8 +282,8 @@ impl Driver {
             .await
             .map_err(transport)?;
         let status = response.status();
-        let request_id = header(&response, "x-request-id");
-        let retry_after = header(&response, "retry-after");
+        let request_id = request_id(response.headers());
+        let retry_after = header(response.headers(), "retry-after");
         // Read as bytes rather than text, because a success is audio and `text()` would refuse
         // bytes that are not UTF-8. A refusal is still JSON, so the status path lossily decodes.
         let bytes = response.bytes().await.map_err(transport)?;
@@ -333,6 +317,7 @@ impl Driver {
         let url = self.config.endpoint.url(Resource::AudioTranscriptions);
 
         let response = self
+            .client
             .post(url, false)
             .headers(self.header_map()?)
             .multipart(prepared.form)
@@ -340,8 +325,8 @@ impl Driver {
             .await
             .map_err(transport)?;
         let status = response.status();
-        let request_id = header(&response, "x-request-id");
-        let retry_after = header(&response, "retry-after");
+        let request_id = request_id(response.headers());
+        let retry_after = header(response.headers(), "retry-after");
         let text = response.text().await.map_err(transport)?;
         if !status.is_success() {
             // A refusal here can arrive as `text/plain` holding a JSON envelope, which the status
@@ -370,6 +355,7 @@ impl Driver {
         let url = self.config.endpoint.url(Resource::Responses);
 
         let response = self
+            .client
             .post(url, false)
             .headers(self.header_map()?)
             .json(&prepared.body)
@@ -379,8 +365,8 @@ impl Driver {
         let status = response.status();
         // The headers are read before the body is consumed, because they are gone afterwards and both
         // of them are facts a caller acts on.
-        let request_id = header(&response, "x-request-id");
-        let retry_after = header(&response, "retry-after");
+        let request_id = request_id(response.headers());
+        let retry_after = header(response.headers(), "retry-after");
         let text = response.text().await.map_err(transport)?;
 
         if !status.is_success() {
@@ -415,6 +401,7 @@ impl Driver {
         let url = self.config.endpoint.url(Resource::Responses);
 
         let response = self
+            .client
             .post(url, true)
             .headers(self.header_map()?)
             .header("accept", "text/event-stream")
@@ -423,8 +410,8 @@ impl Driver {
             .await
             .map_err(transport)?;
         let status = response.status();
-        let request_id = header(&response, "x-request-id");
-        let retry_after = header(&response, "retry-after");
+        let request_id = request_id(response.headers());
+        let retry_after = header(response.headers(), "retry-after");
         if !status.is_success() {
             let text = response.text().await.map_err(transport)?;
             let mut error = http::status_error(status.as_u16(), &text);
@@ -688,37 +675,12 @@ fn insert(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-/// One response header, when it is there and readable.
-fn header(response: &reqwest::Response, name: &str) -> Option<String> {
-    response
-        .headers()
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
-}
-
 /// Milliseconds since the epoch, for turning a date-shaped `Retry-After` into a delay.
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or_default()
-}
-
-/// A transport failure, as one of this crate's kinds.
-///
-/// A timeout is the caller's deadline; a connection that never opened is the provider being
-/// unreachable; anything else on the wire is reported as unavailable, because a kind this driver
-/// invents for a case it cannot name would be a kind nobody can branch on.
-fn transport(error: reqwest::Error) -> Error {
-    let kind = if error.is_timeout() {
-        ErrorKind::Timeout
-    } else if error.is_decode() {
-        ErrorKind::Unusable
-    } else {
-        ErrorKind::Unavailable
-    };
-    Error::new(kind, error.to_string())
 }
 
 #[cfg(test)]
@@ -742,21 +704,6 @@ mod tests {
         assert_eq!(model.vendor(), "openai");
         assert_eq!(model.name(), "meta-llama/Llama-3.3-70B-Instruct");
         assert_eq!(model.as_str(), "openai/meta-llama/Llama-3.3-70B-Instruct");
-    }
-
-    #[test]
-    fn a_whole_call_carries_the_deadline_and_a_stream_carries_none() {
-        // `reqwest`'s client-level timeout is a total deadline that covers reading the body, so a
-        // stream carrying one would be cut while its frames were still arriving: the idle window is
-        // what bounds a stream. `Request` exposes the deadline it will use, so this is checked rather
-        // than remembered.
-        let built = driver(Auth::Bearer("sk-1".to_owned())).unwrap();
-        let url = built.config.endpoint.url(Resource::Responses);
-        let whole = built.post(url.clone(), false).build().unwrap();
-        assert_eq!(whole.timeout(), Some(&built.config.timeout));
-
-        let streamed = built.post(url, true).build().unwrap();
-        assert_eq!(streamed.timeout(), None, "a stream has no total deadline");
     }
 
     #[test]

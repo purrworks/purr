@@ -22,4 +22,7 @@ mod frames;
 #[cfg(feature = "openai")]
 pub mod openai;
 
+#[cfg(any(feature = "openai", feature = "anthropic"))]
+mod transport;
+
 pub use auth::Auth;

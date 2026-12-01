@@ -90,12 +90,17 @@ skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources �
 ```
 
 Implementations sit in the capability they serve, behind a feature, and each one names only the
-routes it actually answers. `Auth` is the one type above the vendor line, because a header name
-belongs to the credential rather than to the host that receives it:
+routes it actually answers. `Auth`, `frames` and `transport` sit above the vendor line: a header
+name belongs to the credential rather than to the host that receives it, while the stream loop and
+HTTP rules do not change with the vendor. `transport` owns the client, its per-call deadline,
+response-header reading and transport-failure mapping so a second driver cannot drift from the
+first:
 
 ```text
 skill/index/         directory         a catalogue built by walking a directory
 inference/driver/    Auth              a credential shape: a bearer token, or a named header
+                     frames            one frame source and stream loop for every vendor
+                     transport         one HTTP client, deadline, response-header and failure rule
                      openai            text (whole or streamed), images, speech, transcription, embeddings, decisions
                      anthropic         one conversation, whole or streamed: prose, tool calls, thinking
 ```

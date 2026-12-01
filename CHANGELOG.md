@@ -7,6 +7,12 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
+- The vendor drivers now share one transport rule in `inference::driver::transport`: client
+  construction, per-call deadlines, response-header reading and transport-error mapping no longer
+  live in two copies. `request_id` tries `request-id` and then falls back to `x-request-id` in both
+  drivers, so OpenAI calls through a gateway keep the host's request id too. No public API changed;
+  the only behaviour change is that header fallback.
+
 - A streamed call is no longer bounded by the whole-call deadline. `reqwest`'s client-level timeout is
   a **total** one that runs until the response body has finished, so a driver that set it on the client
   cut any stream longer than `timeout` — 120 seconds by default — while its frames were still arriving,

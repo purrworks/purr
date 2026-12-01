@@ -78,8 +78,10 @@ skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources �
              index/   Directory          从 SKILL.md 目录读出的目录册，BM25 排序
                       Live · Refresh     同一份目录册，在读取过程中重建并整体替换
 inference/driver/
-             Auth     凭据的形状：一个 bearer token，或一个指名的 header
-             openai   Driver · Config · Endpoint
+             Auth       凭据的形状：一个 bearer token，或一个指名的 header
+             frames     所有供应商共用的一套帧来源与流循环
+             transport  一套 HTTP 客户端、截止期限、响应 header 与失败规则
+             openai     Driver · Config · Endpoint
                       ResponsesOptions   一个文本回合，走 POST /responses
                       EmbeddingsOptions  一批文档，走 POST /embeddings
                       DecisionsOptions   一批带类型的问题，走 POST /decisions
@@ -88,7 +90,9 @@ inference/driver/
                       MessagesOptions    一次对话，走 POST /messages：散文、工具调用、思考
 ```
 
-`Auth` 在供应商那一行之上，因为 header 的名字属于凭据，不属于收下它的 host。
+`Auth`、`frames` 与 `transport` 都在供应商那一行之上：header 的名字属于凭据，不属于收下它的
+host，而流循环和 HTTP 规则不随供应商改变。`transport` 收下客户端、每次调用的截止期限、响应
+header 的读法与传输失败的归类，让第二个驱动不会悄悄偏离第一个。
 
 依赖只有一个方向：
 
