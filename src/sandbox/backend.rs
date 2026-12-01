@@ -42,13 +42,37 @@ pub struct SessionOutput {
     pub next_seq: u64,
     /// The chunks after the requested cursor.
     pub chunks: Vec<OutputChunk>,
-    /// Whether the process has finished writing.
+    /// Whether this host has no more output to give.
+    ///
+    /// Not "the process exited": a backend may stop reading while something else still holds a pipe,
+    /// and [`SessionOutput::tail_lost`] is how it says so. Once this is true for a session it stays
+    /// true — the host keeps nothing after it stops reading.
     pub eof: bool,
     /// Output before this position was dropped and can no longer be read.
     ///
     /// A backend with a bounded buffer says so rather than skipping quietly, because a gap that is
     /// not named is a caller that believes it has everything. Local backends always give `None`.
     pub dropped_before: Option<u64>,
+    /// The position from which output will never be readable, because the process ended while
+    /// something else still held its pipes open.
+    ///
+    /// A session read forward — the way `collect` drains one — may rely on four things:
+    ///
+    /// - it appears only on the last page of the session;
+    /// - its value is at or after the `next_seq` of the page that carries it;
+    /// - a page that carries it carries no chunk at or after that value;
+    /// - once a page has carried it, every later page carries the same value and no chunks.
+    ///
+    /// This is the counterpart to `eof`, not a guess about the future: once a page carries it, the
+    /// backend has stopped keeping what its pipes deliver. It is the mirror of
+    /// [`SessionOutput::dropped_before`] at the other end of the log: that one names a prefix a
+    /// backend had to discard, this one names a tail it had to abandon. `None` is an output that
+    /// ended with its process.
+    ///
+    /// A child that backgrounds a grandchild — `sh -c "sleep 30 &"` — exits with both write ends
+    /// still held, so waiting for the pipes to close would park the reader on a process that is
+    /// already gone.
+    pub tail_lost: Option<u64>,
 }
 
 /// How much one `read` asks for when a caller drains a session.
@@ -67,6 +91,16 @@ pub trait Session: Send + Sync {
     fn pid(&self) -> Option<u32>;
 
     /// Read output after `after_seq`, up to `max_bytes`.
+    ///
+    /// The cursor is what makes output replayable, so the output outlives the process that wrote it:
+    /// a session that has ended still answers, and still answers from the beginning, until the last
+    /// handle to it is dropped. What bounds the cost of keeping one is `Resources.max_output_bytes`,
+    /// and a cursor that fell past the bound is told so by
+    /// [`dropped_before`](SessionOutput::dropped_before) rather than handed a gap.
+    ///
+    /// There is no call that discards the output early, and the trade is deliberate: output that a
+    /// `clear` could delete is output a caller may still ask for, which is the same reason a terminal
+    /// scrolls rather than forgets. A caller that does not need it drops the handle.
     async fn read(&self, after_seq: u64, max_bytes: usize) -> Result<SessionOutput>;
 
     /// Write to its input.
@@ -81,8 +115,11 @@ pub trait Session: Send + Sync {
     /// Wait for it to end.
     async fn wait(&self) -> Result<SessionExit>;
 
-    /// Release the handle. Terminates a still-running session, because a handle
-    /// that outlived its process is worse than a handle that ended it.
+    /// Release the handle. Terminates this session's process if it is still running, because a
+    /// handle that outlived its process is worse than a handle that ended it.
+    ///
+    /// It ends the one process the session owns, not anything that process started: see
+    /// [`SessionManager::close`].
     async fn close(&self) -> Result<()>;
 }
 
@@ -100,7 +137,9 @@ impl dyn Session {
     /// # Errors
     ///
     /// A read failed, the exit could not be collected, or the session returned neither output nor a
-    /// new cursor.
+    /// new cursor. A page that names a [`tail_lost`](SessionOutput::tail_lost) ends the read as an
+    /// `eof` page does: the backend has stopped keeping what its pipes deliver, so waiting for
+    /// another page would be the hang this loop exists to avoid.
     pub async fn collect(self: Box<Self>) -> Result<(SessionExit, SessionOutput)> {
         let mut collected = SessionOutput::default();
         let exit = loop {
@@ -117,9 +156,13 @@ impl dyn Session {
                 );
             }
 
+            // A page that names a tail is an end even when the backend did not also claim `eof`:
+            // it has stopped keeping output, so there is no page after it to wait for.
+            let ended = page.eof || page.tail_lost.is_some();
+
             // Reading forever is worse than failing: a backend that returns neither output nor a new
             // cursor has nothing to say, and looping would hang the caller with no diagnosis.
-            if page.next_seq == asked && page.chunks.is_empty() && !page.eof {
+            if !ended && page.next_seq == asked && page.chunks.is_empty() {
                 return Err(Error::internal(
                     "the session returned neither output nor a new cursor",
                 )
@@ -127,8 +170,14 @@ impl dyn Session {
             }
 
             collected.next_seq = page.next_seq;
+            // The earliest loss is the one that describes the whole: a later page cannot lose output
+            // that an earlier one already reported as gone.
+            collected.tail_lost = match (collected.tail_lost, page.tail_lost) {
+                (Some(seen), Some(lost)) => Some(seen.min(lost)),
+                (seen, lost) => seen.or(lost),
+            };
             collected.chunks.extend(page.chunks);
-            if page.eof {
+            if ended {
                 break self.wait().await?;
             }
         };
@@ -180,7 +229,10 @@ pub trait SessionManager: Send + Sync {
     /// Terminate one session by id.
     async fn terminate(&self, id: &str) -> Result<()>;
 
-    /// Release the boundary and every session still inside it. Idempotent.
+    /// Release the boundary and the sessions inside it. Idempotent.
+    ///
+    /// A session is one process this manager started, so a process that process started is not one
+    /// of them and is not reached here: see [`Session::close`].
     async fn close(&self) -> Result<()>;
 }
 
@@ -232,6 +284,7 @@ mod tests {
                     chunks: vec![chunk(0, b"first ")],
                     eof: false,
                     dropped_before: None,
+                    tail_lost: None,
                 }
             } else {
                 SessionOutput {
@@ -239,6 +292,7 @@ mod tests {
                     chunks: vec![chunk(1, b"second")],
                     eof: true,
                     dropped_before: None,
+                    tail_lost: None,
                 }
             })
         }
@@ -384,6 +438,7 @@ mod tests {
                     }],
                     eof: false,
                     dropped_before: Some(39),
+                    tail_lost: None,
                 });
             }
             Ok(SessionOutput {
@@ -391,6 +446,7 @@ mod tests {
                 chunks: Vec::new(),
                 eof: true,
                 dropped_before: None,
+                tail_lost: None,
             })
         }
 
@@ -433,6 +489,66 @@ mod tests {
         assert_eq!(output.chunks.len(), 1);
     }
 
+    /// A session whose final page names a tail without also claiming `eof`.
+    struct TailWithoutEof;
+
+    #[async_trait]
+    impl Session for TailWithoutEof {
+        fn id(&self) -> &str {
+            "tail"
+        }
+
+        fn pid(&self) -> Option<u32> {
+            None
+        }
+
+        async fn read(&self, after_seq: u64, _max: usize) -> Result<SessionOutput> {
+            Ok(SessionOutput {
+                next_seq: after_seq,
+                chunks: Vec::new(),
+                eof: false,
+                dropped_before: None,
+                tail_lost: Some(after_seq),
+            })
+        }
+
+        async fn write(&self, _bytes: &[u8]) -> Result<()> {
+            Ok(())
+        }
+
+        async fn close_input(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn terminate(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn wait(&self) -> Result<SessionExit> {
+            Ok(SessionExit {
+                code: Some(0),
+                signal: None,
+                reason: ExitReason::Exited,
+            })
+        }
+
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_that_names_a_tail_ends_the_read_without_claiming_eof() {
+        // The failure this guards: `collect` read the end from `eof` alone, so a page that named a
+        // tail and carried no output was the "neither output nor a new cursor" error rather than the
+        // end the backend had just announced.
+        let session: Box<dyn Session> = Box::new(TailWithoutEof);
+        let (_, output) = session.collect().await.unwrap();
+        assert_eq!(output.tail_lost, Some(0), "the coordinate is carried up");
+        assert_eq!(output.next_seq, 0, "a lost tail adds no output");
+        assert!(output.eof, "a collected output that ended says so");
+    }
+
     /// A session that never makes progress.
     struct Stuck;
 
@@ -452,6 +568,7 @@ mod tests {
                 chunks: Vec::new(),
                 eof: false,
                 dropped_before: None,
+                tail_lost: None,
             })
         }
 

@@ -71,18 +71,18 @@ built, never a weaker boundary that runs anyway.
 
 ## Dependencies, and why each is here
 
-| Crate                                                 | Why                                                                                                                                                                                       |
-| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `serde`                                               | Every shape that travels has to be encodable.                                                                                                                                             |
-| `serde_json`                                          | `ToolArguments` keeps the bytes the model sent; `Metadata::attributes` is one value per key.                                                                                              |
-| `async-trait`                                         | An `async fn` in a trait is not object-safe on the pinned toolchain, and `Provider` has to hold a `dyn Generator`. The alternative is writing `Pin<Box<dyn Future>>` in every driver.     |
-| `tokio` (dev)                                         | `#[tokio::test]` runs the async tests.                                                                                                                                                    |
-| `yaml_serde` (feature `skill-directory`)              | `SKILL.md` frontmatter is YAML, and parsing it is the one thing a directory index cannot leave to a caller. Behind `dep:`, so a build that does not enable the feature does not carry it. |
-| `reqwest` (features `openai`, `anthropic`)            | A vendor's HTTP surface, with default features off: the default set selects native-tls, and which TLS stack a binary links is the binary's decision.                                      |
-| `eventsource-stream` (features `openai`, `anthropic`) | Server-sent events have edge cases (CRLF, multi-line `data:`, a boundary across reads); parsing them by hand is a bug per edge case.                                                      |
-| `futures-util` (features `openai`, `anthropic`)       | `.next()` over the event stream that crate produces.                                                                                                                                      |
-| `base64` (features `openai`, `anthropic`)             | Inline media travels as a data URL, and an answer's bytes arrive base64-encoded.                                                                                                          |
-| `tokio` (features `openai`, `anthropic`, and dev)     | The `time` module: a stream that says nothing is a timeout. Also `#[tokio::test]`.                                                                                                        |
+| Crate                                                              | Why                                                                                                                                                                                                                                                          |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `serde`                                                            | Every shape that travels has to be encodable.                                                                                                                                                                                                                |
+| `serde_json`                                                       | `ToolArguments` keeps the bytes the model sent; `Metadata::attributes` is one value per key.                                                                                                                                                                 |
+| `async-trait`                                                      | An `async fn` in a trait is not object-safe on the pinned toolchain, and `Provider` has to hold a `dyn Generator`. The alternative is writing `Pin<Box<dyn Future>>` in every driver.                                                                        |
+| `tokio` (dev)                                                      | `#[tokio::test]` runs the async tests.                                                                                                                                                                                                                       |
+| `yaml_serde` (feature `skill-directory`)                           | `SKILL.md` frontmatter is YAML, and parsing it is the one thing a directory index cannot leave to a caller. Behind `dep:`, so a build that does not enable the feature does not carry it.                                                                    |
+| `reqwest` (features `openai`, `anthropic`)                         | A vendor's HTTP surface, with default features off: the default set selects native-tls, and which TLS stack a binary links is the binary's decision.                                                                                                         |
+| `eventsource-stream` (features `openai`, `anthropic`)              | Server-sent events have edge cases (CRLF, multi-line `data:`, a boundary across reads); parsing them by hand is a bug per edge case.                                                                                                                         |
+| `futures-util` (features `openai`, `anthropic`)                    | `.next()` over the event stream that crate produces.                                                                                                                                                                                                         |
+| `base64` (features `openai`, `anthropic`)                          | Inline media travels as a data URL, and an answer's bytes arrive base64-encoded.                                                                                                                                                                             |
+| `tokio` (features `openai`, `anthropic`, `sandbox-local`, and dev) | For a driver, the `time` module: a stream that says nothing is a timeout. For the host, `process` and `io-util` drain the pipes, `rt` runs the tasks, `sync` wakes a parked read, and `macros` races the child's exit against a kill. Also `#[tokio::test]`. |
 
 A dependency is a decision, so it is a row here and a line in `docs/architecture.md`, both languages.
 
@@ -137,11 +137,15 @@ status codes. Adding a `kind` variant is a vocabulary change, so change the voca
 
 ## Files and modules
 
-- **`mod.rs` and `lib.rs` declare and re-export; they do not implement.** A `mod.rs` holds the module
-  doc, the `mod` lines, the `pub use` lines, and nothing that does work: each concept gets a file
-  named after it, so a reader looking for "how a session is started" opens `session.rs` rather than
-  reading nine hundred lines that begin with a doc comment. `lib.rs` is the crate's front door and
-  obeys the same rule.
+- **`mod.rs` holds the front door, not the building.** A `mod.rs` holds the module doc, the `mod`
+  lines, the `pub use` lines, and the one type the directory **is** — `openai::Driver`,
+  `sandbox::host::local::Local` — declared there because that name is what the directory means. With
+  it stay the `impl` blocks that are the reason it is the front door: its constructors, and its
+  `Backend`/`Generator`/whatever trait impl. What may not live there is a second concept, another
+  type's `impl` block, or anything a named file already owns — those get a file named after them, so
+  a reader looking for "how a session is started" opens `session.rs` rather than reading nine hundred
+  lines that begin with a doc comment. Naming the front-door type after the generic layer instead
+  (`openai/driver.rs`) trades a clear name for a rule, and the rule loses.
 - **The unit is a concept, not a line count.** Rust keeps modules and files separate on purpose, and
   the real encapsulation boundary is visibility: splitting one type's methods across files does not
   make them safer, it makes its fields `pub(super)`. So the test is "can this part be named by one
@@ -154,7 +158,9 @@ status codes. Adding a `kind` variant is a vocabulary change, so change the voca
   for what it is not: there is no `utils`, and `common` is a name that says nothing about what is
   inside it.
 - Tests for a module live in its own `#[cfg(test)] mod tests`, or in a `tests.rs` beside it when the
-  module is a directory. They do not live in `mod.rs`.
+  module is a directory. They do not live in `mod.rs`. A test that needs a child module's private
+  helper moves into that child rather than widening the helper: a boundary paid for by a test is a
+  boundary the code does not need.
 
 ## Docs and comments
 

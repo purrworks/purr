@@ -27,10 +27,10 @@ an image over its image endpoints, speech or a transcript over its audio ones, a
 documents into vectors over its embeddings endpoint, and typed questions into verdicts over its
 decisions endpoint; `anthropic`, a driver that answers one conversation over
 `POST /v1/messages`, whole or streamed, with tool calls and the thinking a replay needs; and
-`local`, a sandbox host that starts a real process, gives it an allow-listed environment, reads its
-output by cursor and kills it — and confines nothing, which it declares rather than pretends.
-`local` is the one that is not behind a feature: it needs no crate, so every build has it, and a
-feature for code that costs nothing would be a name to write down for no answer.
+`sandbox-local`, a sandbox host that starts a real process, gives it an allow-listed environment,
+reads its output by cursor and kills it — and confines nothing, which it declares rather than
+pretends. Every one of them is a feature: an implementation binds something outside this crate, and
+for the host that something is a runtime, so enabling it means being on tokio.
 
 ## The modules
 
@@ -60,8 +60,8 @@ No loop, no store, no session service, and no tool: a tool is your code, and thi
 runs one rather than shipping any. Two drivers ship — `openai`, serving several endpoints of one
 vendor, and `anthropic`, serving the one endpoint that vendor is a conversation at — each behind a
 feature, and their code lives in `inference/driver/` beside the traits they implement. One sandbox
-host ships — `local`, which starts a process and confines nothing, and is the only one you do not
-enable.
+host ships — `sandbox-local`, which starts a process and confines nothing — behind a feature like
+the rest, because it needs a tokio runtime to run a session on.
 
 ## Where a type goes
 

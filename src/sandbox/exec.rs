@@ -65,7 +65,11 @@ pub struct Resources {
     /// Disk ceiling. No local backend reports this today.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_bytes: Option<u64>,
-    /// Cap on captured output.
+    /// Cap on the output one session keeps, both streams together.
+    ///
+    /// `None` leaves the host's own default in place, and `Some(0)` asks for no output to be kept at
+    /// all — a zero here is a measurement rather than the absence of one, unlike the ceilings above,
+    /// because the type already says which is which.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_bytes: Option<u64>,
 }

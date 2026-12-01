@@ -7,8 +7,8 @@ caller has to act on is named with the shape it changed.
 
 ### Added
 
-- `sandbox::host::local`: the first sandbox host, and the one every build has. `Local` implements
-  `Backend` over `std::process`, so a session is a real OS process: `LocalManager::start` builds the
+- `sandbox::host::local`: the first sandbox host. `Local` implements `Backend` over `tokio::process`,
+  so a session is a real OS process: `LocalManager::start` builds the
   command from `SessionSpec.argv`, sets its working directory and an environment that is only the
   `EnvPolicy` allow-list plus `EnvPolicy.inject`, and opens the three pipes. `LocalSession` reads the
   two output streams by cursor, writes and closes its input, terminates the process, and maps an exit
@@ -16,17 +16,80 @@ caller has to act on is named with the shape it changed.
   chunk's bytes end on a UTF-8 boundary, and a read waits for output rather than reporting an empty
   page.
 
-  It confines nothing, and says so: `capabilities()` reports `env_allow_list` and `signal` as `true`
-  and every other dimension as `false`, so `Sandbox::open` refuses a file boundary, a network posture
+  It confines nothing, and says so: `capabilities()` reports `env_allow_list`, `signal` and
+  `max_output_bytes` as `true` and every other dimension as `false`, so `Sandbox::open` refuses a file boundary, a network posture
   or a resource ceiling at construction instead of running without it. `tty` is `false` too — a pty is
   a kernel allocation rather than a flag on a pipe — and a session that asks for one is refused with
   `Unsupported` at `tty`.
 
-  This is the one implementation **not** behind a feature: it needs no crate, so `default = []` still
-  runs a command, and `cargo tree` gains no entry. It blocks the calling thread, which is the price of
-  reaching for nothing outside the standard library: a session is driven from a blocking task.
+  It is behind the feature `sandbox-local`, and that is what a caller has to do about it: enable the
+  feature, and be on a tokio runtime. A session is tasks — two drain the pipes into the log, one owns
+  the child for the session's life, and a parked read is woken by a chunk rather than by a clock — so
+  the host needs tokio, and a caller who does not want a process host does not compile one. A boundary
+  opened on one runtime cannot be driven from another, because the tasks live on the runtime that
+  spawned them. `default = []` still means a core build carries no implementation at all, and `openai`
+  or `anthropic` alone now compile tokio's process machinery too, because one crate serves all three
+  features.
+
+### Fixed
+
+- `sandbox::host::local`: four ways a working host could fail in the wrong shape. `close_input` now
+  answers `Conflict` at `stdin` when a write holds the input, instead of queueing behind a write that
+  is parked on a full pipe — the close was unavailable in exactly the case a caller reaches for it.
+  A poisoned exit lock no longer fails every later read: a panic in one task used to turn `list` and
+  `read` into `internal` for the life of the boundary, over a `SessionExit` that is a plain value and
+  cannot be half-written. `Backend::open` refuses a boundary outside a tokio runtime with
+  `Unsupported` at `runtime`, where `tokio::spawn` used to panic at the first session. And the half
+  second that `read` waits before calling a tail lost is documented as the judgement it is, rather
+  than left as a bare number.
 
 ### Changed
+
+- `sandbox::Enforcement`: output kept by a host is bounded, and now says so. `max_output_bytes`
+  declares whether a backend enforces `Resources.max_output_bytes`; a backend that does not is
+  refused at construction when a confine declares a cap, which is what `can_enforce` is for. The
+  local host keeps the cap, so it is no longer refused there — the field is the vocabulary that
+  removes the special case.
+
+- `sandbox::host::supervisor`: output is kept in a bounded log rather than in a `Vec` that grew with
+  the command. The room is the narrower of the confine's `Resources.max_output_bytes` and the
+  per-call request, one mebibyte when neither declares one, and `Some(0)` keeps nothing but the chunk
+  that just arrived. Past it the oldest chunks are dropped, and `SessionOutput.dropped_before` names
+  the first sequence number still held — but only on a page whose cursor is actually behind it, so a
+  reader that keeps up is never told about a gap it does not have. A chunk's sequence number is no
+  longer its index, because the front moves.
+
+- `sandbox::host::supervisor`: the half of a host that does not depend on a confinement now lives in
+  one place. A host supplies what it can enforce and how its confinement wraps the argv — `local`
+  answers "nothing" to both — and the supervisor supplies the rest: one process per session, its two
+  pipes read into a log by cursor, its exit reaped, and the manager's lifecycle. That is the seam a
+  second host needs, so `sandbox-exec` on macOS or `bwrap` on Linux supplies a prefix and a set of
+  claims rather than another copy of the process plumbing. No public path or signature changed:
+  `sandbox::host::local::Local` is still the host, and it is still built with `Local::new()`.
+
+- `sandbox::host::local`'s contract now says what it always meant: a session owns one process, not a
+  process tree, so a descendant the host did not start outlives `Session::close` and
+  `SessionManager::close`. On Unix `kill` reaches one pid and the child sits in no process group of
+  its own; on Windows the child is started without a Job Object. `SessionManager::close`'s doc said
+  "every session still inside it" — the sessions are its own processes, so it now says "the sessions
+  inside it" and names the descendants it does not reach. `ExitReason::Signaled` is documented as
+  Unix-only, with `SessionExit::signal` always `None` on Windows, and `ExitReason::TimedOut` as one
+  the local host refuses to produce. Nothing public changed shape.
+
+- `sandbox::SessionOutput` carries `tail_lost: Option<u64>`: the position from which output will never
+  be readable, because the process ended while something else still held its pipes. A child that
+  backgrounds a grandchild — `sh -c "sleep 30 &"` — exits with both pipe ends still held, so waiting
+  for the pipes to close parked the reader on a process that was already gone and
+  `dyn Session::collect` never returned. `eof` still means "this host will not read any more"; the new
+  field says what that cost, and its shape mirrors `dropped_before` at the other end of the log — a
+  prefix a backend discarded is named, and so is a tail it abandoned. `None` is an output that ended
+  with its process. The guarantee is kept rather than asserted: once a page names the coordinate the
+  pumps stop keeping what their pipes deliver, so a later read there returns nothing instead of the
+  bytes the page called lost, and `eof` never goes back to false. Bytes already taken are handed over
+  first, so a short-lived process is not truncated by the rule.
+- `sandbox::host::local` no longer exports `LocalManager` and `LocalSession`. Both are built only by
+  that host and reached only through `Backend::open` and `SessionManager::start`, so the names
+  advertised two types a caller could neither construct nor name to any effect.
 
 - A local session that ends no longer lingers. `LocalSession::terminate` now reaps the process it
   killed, so `Session::wait` answers at once instead of polling and the application keeps no zombie

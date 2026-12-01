@@ -1,42 +1,45 @@
 //! One boundary's sessions: the table, its lifetime and the processes they run.
 
 use std::collections::BTreeMap;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread;
 
 use async_trait::async_trait;
+use tokio::process::Command;
 
-use super::process::{Run, pump, spawn_error};
-use super::session::LocalSession;
+use super::Spawn;
+use super::process::{Run, pump, reap, spawn_error};
+use super::session;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{
     Confine, ExecOptions, Session, SessionInfo, SessionManager, SessionSpec, SessionStream,
 };
 
-/// One boundary's worth of local processes.
+/// One boundary's worth of processes.
 ///
 /// Held behind an `Arc` because a handle is shared: `close` takes `&self` rather than consuming the
 /// manager, so two holders may both ask for it.
-pub struct LocalManager {
+pub(super) struct Manager {
     confine: Confine,
-    sessions: Mutex<BTreeMap<String, LocalSession>>,
+    spawn: Arc<dyn Spawn>,
+    sessions: Mutex<BTreeMap<String, session::Session>>,
     closed: AtomicBool,
 }
 
-impl LocalManager {
+impl Manager {
     /// Built by [`Backend::open`](crate::sandbox::Backend::open) and nowhere else, so a boundary
     /// exists only after the check in `Sandbox::open` has read what this host can enforce.
-    pub(super) fn new(confine: Confine) -> Self {
+    pub(super) fn new(confine: Confine, spawn: Arc<dyn Spawn>) -> Self {
         Self {
             confine,
+            spawn,
             sessions: Mutex::new(BTreeMap::new()),
             closed: AtomicBool::new(false),
         }
     }
 
-    fn lock_sessions(&self) -> Result<MutexGuard<'_, BTreeMap<String, LocalSession>>> {
+    fn lock_sessions(&self) -> Result<MutexGuard<'_, BTreeMap<String, session::Session>>> {
         self.sessions
             .lock()
             .map_err(|_| Error::internal("the session table's lock was poisoned"))
@@ -55,11 +58,12 @@ impl LocalManager {
     }
 }
 
-/// The option this host would accept and never keep, if the spec asks for one.
+/// The option this supervisor would accept and never keep, if the spec asks for one.
 ///
 /// Each answer is a field path and what sits at it: a deadline, a ceiling or input before the start is
-/// a fact about a running process, and a host with no clock and no OS limit can only break it by
-/// starting the session anyway.
+/// a fact about a running process, and a supervisor with no clock and no OS limit can only break it by
+/// starting the session anyway. It is the supervisor's refusal rather than one host's, because no host
+/// built on it can keep what the supervisor cannot.
 fn unkept_option(options: &ExecOptions) -> Option<(&'static str, &'static str)> {
     let resources = options.resources;
     let found = if options.timeout_millis.is_some() {
@@ -72,8 +76,6 @@ fn unkept_option(options: &ExecOptions) -> Option<(&'static str, &'static str)> 
         ("options.resources.memory_bytes", "a memory ceiling")
     } else if resources.disk_bytes.is_some() {
         ("options.resources.disk_bytes", "a disk ceiling")
-    } else if resources.max_output_bytes.is_some() {
-        ("options.resources.max_output_bytes", "an output cap")
     } else {
         return None;
     };
@@ -81,7 +83,7 @@ fn unkept_option(options: &ExecOptions) -> Option<(&'static str, &'static str)> 
 }
 
 #[async_trait]
-impl SessionManager for LocalManager {
+impl SessionManager for Manager {
     /// Start one session, in this boundary's environment.
     ///
     /// The child inherits nothing: `EnvPolicy.allow` is the whole of what it sees, an empty list is an
@@ -97,9 +99,13 @@ impl SessionManager for LocalManager {
     /// An allow-list entry this host does not have is absent rather than an error, because a variable
     /// that is not passed through is exactly what "not passed through" means.
     ///
-    /// A per-call `timeout_millis`, `stdin` and the `Resources` ceilings are refused rather than
-    /// dropped: this host has no clock of its own and no OS limit, so a session started with one
-    /// would run past it, and ending a process early is the caller's own `terminate`.
+    /// A per-call `timeout_millis`, `stdin` and the CPU, memory and disk ceilings are refused rather
+    /// than dropped: this supervisor has no clock of its own and no OS limit, so a session started with
+    /// one would run past it, and ending a process early is the caller's own `terminate`.
+    ///
+    /// `Resources.max_output_bytes` is the exception, because the supervisor does keep a log: the bound
+    /// is the narrower of the boundary's ceiling and the call's request, or one mebibyte — the
+    /// supervisor's own default — when neither says one.
     ///
     /// Starting is also where a boundary forgets: a session in the table that has ended is dropped
     /// here, so the manager holds the sessions that could still produce something to read rather than
@@ -118,7 +124,8 @@ impl SessionManager for LocalManager {
             ))
             .at(field));
         }
-        let Some((program, arguments)) = spec.argv.split_first() else {
+        let argv = self.spawn.argv(&spec)?;
+        let Some((program, arguments)) = argv.split_first() else {
             return Err(Error::invalid("a session needs a command").at("argv"));
         };
 
@@ -131,7 +138,7 @@ impl SessionManager for LocalManager {
         // Nothing else removes an entry, so without this a long-lived boundary would keep one child and
         // every byte its output ever held for every session it started; the rule is that a session is
         // forgotten once it has ended and the caller has had its chance to read the exit.
-        sessions.retain(|_, session| !matches!(session.process().poll_exit(), Ok(Some(_))));
+        sessions.retain(|_, session| !matches!(session.process().exit(), Ok(Some(_))));
         if sessions.contains_key(&spec.id) {
             return Err(Error::new(
                 ErrorKind::Conflict,
@@ -176,16 +183,30 @@ impl SessionManager for LocalManager {
         let Some(stderr) = child.stderr.take() else {
             return Err(Error::internal("a spawned process has no standard error pipe").at("argv"));
         };
+        let Some(pid) = pid else {
+            return Err(Error::internal("a spawned process has no process id").at("argv"));
+        };
 
-        let run = Arc::new(Run::new(child, stdin));
-        // Detached rather than joined: a grandchild that inherited a pipe keeps it open after this
-        // process ends, and a `close` that waited for the pump would wait for the grandchild.
+        // The cap is the narrower of this boundary's ceiling and what the call asked for, and the
+        // host's default stands in when neither declares one: a log with no cap is a log whose size is
+        // decided by whatever the command prints.
+        let cap = self
+            .confine
+            .resources
+            .narrowed_to(&spec.options.resources)
+            .max_output_bytes
+            .unwrap_or(super::log::DEFAULT_CAP);
+        let (run, killed) = Run::new(stdin, cap);
+        // Spawned rather than joined: a grandchild that inherited a pipe keeps it open after this
+        // process ends, and a `close` that waited for a pump would wait for the grandchild.
         let out = Arc::clone(&run);
+        tokio::spawn(pump(stdout, SessionStream::Stdout, out));
         let err = Arc::clone(&run);
-        thread::spawn(move || pump(stdout, SessionStream::Stdout, out));
-        thread::spawn(move || pump(stderr, SessionStream::Stderr, err));
+        tokio::spawn(pump(stderr, SessionStream::Stderr, err));
+        // The one task that holds the child, so the only one that ends or reaps it.
+        tokio::spawn(reap(child, killed, Arc::clone(&run)));
 
-        let session = LocalSession::new(spec.id, spec.argv, pid, run);
+        let session = session::Session::new(spec.id, argv, pid, run);
         sessions.insert(session.key().to_owned(), session.clone());
         Ok(Box::new(session))
     }
@@ -199,7 +220,7 @@ impl SessionManager for LocalManager {
         let sessions = self.lock_sessions()?;
         let mut listed = Vec::with_capacity(sessions.len());
         for session in sessions.values() {
-            let exit = session.process().poll_exit()?;
+            let exit = session.process().exit()?;
             let (id, argv, pid) = session.snapshot();
             listed.push(SessionInfo {
                 id,
@@ -213,13 +234,18 @@ impl SessionManager for LocalManager {
     }
 
     async fn terminate(&self, id: &str) -> Result<()> {
-        let sessions = self.lock_sessions()?;
-        let Some(session) = sessions.get(id) else {
-            return Err(
-                Error::not_found(format!("no session named {id:?} in this boundary")).at("id"),
-            );
+        // The process is cloned out and the table's lock released before the wait, because the wait is
+        // an await and a guard held across one cannot cross a thread.
+        let run = {
+            let sessions = self.lock_sessions()?;
+            let Some(session) = sessions.get(id) else {
+                return Err(
+                    Error::not_found(format!("no session named {id:?} in this boundary")).at("id"),
+                );
+            };
+            Arc::clone(session.process())
         };
-        session.process().terminate()
+        run.terminate().await
     }
 
     /// Release the boundary and every session still inside it, ending each process.
@@ -230,18 +256,27 @@ impl SessionManager for LocalManager {
         // Stored before the table's lock, so a `start` that takes that lock afterwards reads it and
         // refuses; a `start` already holding it inserts, and the loop below ends what it inserted.
         self.closed.store(true, Ordering::SeqCst);
-        let mut sessions = self.lock_sessions()?;
+        // The table is emptied before anything is awaited: the boundary is gone, so nothing in it can
+        // be reached again, and its lock is not held across a wait.
+        let runs: Vec<Arc<Run>> = {
+            let mut sessions = self.lock_sessions()?;
+            let runs = sessions
+                .values()
+                .map(|session| Arc::clone(session.process()))
+                .collect();
+            sessions.clear();
+            runs
+        };
         // Every session is ended even when one refuses, and the first failure is what `close`
         // reports: one stuck process is not a reason to leave the rest running.
         let mut failure: Option<Error> = None;
-        for session in sessions.values() {
-            if let Err(error) = session.process().terminate()
+        for run in runs {
+            if let Err(error) = run.terminate().await
                 && failure.is_none()
             {
                 failure = Some(error);
             }
         }
-        sessions.clear();
         match failure {
             Some(error) => Err(error),
             None => Ok(()),

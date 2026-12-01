@@ -1,4 +1,4 @@
-//! The host every build has: it starts a real process and confines nothing.
+//! The host behind `sandbox-local`: it starts a real process and confines nothing.
 //!
 //! Two limits follow from that, and both are declared rather than worked around. A pty is a kernel
 //! allocation on a master device, not a flag on a pipe, so [`Local`] reports `tty: false` and refuses
@@ -6,50 +6,63 @@
 //! network, or a resource boundary is the operating system's to draw, and this host draws none:
 //! `Sandbox::open` reads that from `capabilities` and refuses the confinement at construction.
 //!
-//! Every method here blocks the calling thread. `Session` is async for the backends that can be, and
-//! this one has no runtime to be async on: `std::process` and `std::io` are blocking, and the crate's
-//! only asynchronous dependency arrives with a driver feature. A caller that awaits these methods on
-//! an executor's own thread stalls it, so a session is driven from a blocking task.
+//! A session here is driven by a tokio runtime: the two pipes are drained by tasks, the child is owned
+//! by a third, and a `read` is woken by a chunk rather than by a clock. A handle is therefore at home on
+//! the runtime that started it, and `SessionManager::start` is called from inside one.
+//!
+//! One session owns one process, not a process tree. A descendant this host did not start outlives
+//! the session that produced it, on both platforms: on Unix `kill` reaches a single pid and this host
+//! puts the child in no process group of its own, and on Windows the child is started without a Job
+//! Object. Ending a session therefore ends the one process it was given, which is what a terminal
+//! does, and nothing that process started.
 
-mod manager;
-mod process;
-mod session;
 #[cfg(test)]
 mod tests;
-
-pub use manager::LocalManager;
-pub use session::LocalSession;
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::error::{Error, Result};
+use super::supervisor::{Spawn, Supervisor};
+use crate::error::Result;
 use crate::sandbox::{
     Backend, BackendCapabilities, Confine, Enforcement, SessionFeatures, SessionManager,
+    SessionSpec,
 };
 
 /// The host that starts a process, with no boundary around it.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Local;
+pub struct Local {
+    supervisor: Supervisor,
+}
 
 impl Local {
     /// The host, as a value.
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self {
+            supervisor: Supervisor::new(Arc::new(Plain)),
+        }
     }
 }
 
-#[async_trait]
-impl Backend for Local {
+impl Default for Local {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// This host's half of the supervisor: no confinement, and no claims.
+struct Plain;
+
+impl Spawn for Plain {
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
-            // The one `true` is the environment, which this host sets on the child itself. Everything
-            // else stays `false`, which is what makes `Sandbox::open` refuse a boundary rather than
-            // run without it.
+            // Two are `true`: the environment, which the supervisor sets on the child itself, and the
+            // output cap, which it keeps by dropping the oldest chunks. Everything else stays `false`,
+            // which is what makes `Sandbox::open` refuse a boundary rather than run without it.
             enforcement: Enforcement {
                 env_allow_list: true,
+                max_output_bytes: true,
                 ..Enforcement::default()
             },
             features: SessionFeatures {
@@ -59,22 +72,20 @@ impl Backend for Local {
         }
     }
 
+    fn argv(&self, spec: &SessionSpec) -> Result<Vec<String>> {
+        // Nothing goes in front of the command line, because this host confines by starting the
+        // process as it was asked for.
+        Ok(spec.argv.clone())
+    }
+}
+
+#[async_trait]
+impl Backend for Local {
+    fn capabilities(&self) -> BackendCapabilities {
+        self.supervisor.capabilities()
+    }
+
     async fn open(&self, confine: &Confine) -> Result<Arc<dyn SessionManager>> {
-        // `Enforcement` has no flag for a deadline or an output cap, so the two bounds it cannot
-        // declare are refused here rather than claimed and then dropped.
-        if confine.exec.timeout_millis.is_some() {
-            return Err(Error::unsupported(
-                "this host has no clock of its own, so it cannot keep a deadline",
-            )
-            .at("exec.timeout_millis"));
-        }
-        if confine.resources.max_output_bytes.is_some() {
-            return Err(Error::unsupported(
-                "this host keeps every byte a session prints, so it cannot cap the output",
-            )
-            .at("resources.max_output_bytes"));
-        }
-        let manager: Arc<dyn SessionManager> = Arc::new(LocalManager::new(confine.clone()));
-        Ok(manager)
+        self.supervisor.open(confine).await
     }
 }

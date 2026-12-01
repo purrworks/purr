@@ -34,6 +34,10 @@ pub struct Enforcement {
     /// The disk ceiling is enforced.
     #[serde(default)]
     pub disk_cap: bool,
+    /// The output cap is enforced: output past it is dropped rather than kept,
+    /// and the page a caller reads says what it missed.
+    #[serde(default)]
+    pub max_output_bytes: bool,
     /// Writes are confined to the write set at the OS level (a profile, namespace
     /// mounts). A backend without an OS boundary reports `false`, and then a
     /// confine that restricts writes is refused at construction: checking a
@@ -81,6 +85,9 @@ impl Enforcement {
         }
         if confine.resources.disk_bytes.is_some() && !self.disk_cap {
             return unsupported("a disk ceiling");
+        }
+        if confine.resources.max_output_bytes.is_some() && !self.max_output_bytes {
+            return unsupported("an output cap");
         }
         Ok(())
     }
