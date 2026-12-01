@@ -450,7 +450,9 @@ never a reader, and two reads in one turn answer from one list. A source that ca
 the tools it served before — a network blip must not erase a tool mid-conversation — and says so twice:
 in `Refresh.failed` at the call, and in `Registry::status` until a later refresh replaces it. A source
 that has never been listed reports `Listing::Never`, which is not the same fact as a source that
-listed nothing.
+listed nothing. A clone of a registry copies that snapshot rather than sharing it: it starts out serving
+the same tools, and the two are independent afterwards — sharing the cell would be sharing half a
+registry, because a refresh rebuilds it from the source list the refreshing registry holds.
 
 Name collisions are stated rather than left to whichever source was read first. The process's own
 tools are the first contributor and the sources follow in the order they were added, and a later

@@ -838,22 +838,53 @@ async fn a_refresh_waiting_on_a_source_does_not_gate_a_reader() {
 }
 
 #[tokio::test]
-async fn a_clone_shares_the_snapshot_a_refresh_lands_in() {
-    // A clone is a second handle, not a second registry: two snapshots that could diverge would mean two
-    // answers to "what can the model call" inside one conversation.
+async fn a_clone_copies_the_snapshot_rather_than_sharing_it() {
+    // A clone is a value: it starts out serving the same tools, and a refresh on the original is not a
+    // refresh of it. Sharing the cell would share half a registry, not all of one.
     let source = Arc::new(Controlled::new("remote"));
     source.serves([says("search", "from the source")]);
     let mut registry = Registry::new();
     registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
+    registry.refresh().await;
     let clone = registry.clone();
 
+    source.serves([
+        says("search", "from the source"),
+        says("fetch", "from the source"),
+    ]);
     registry.refresh().await;
 
     assert_eq!(
         tool_names(&clone),
         ["search"],
-        "a refresh on the original is visible through the clone"
+        "the clone keeps what it had and takes nothing the original found"
     );
+    assert_eq!(tool_names(&registry), ["fetch", "search"]);
+}
+
+#[tokio::test]
+async fn a_clone_that_adds_a_source_keeps_it_when_the_original_refreshes() {
+    // The failure this guards: a clone that shared the snapshot but copied the source list lost its own
+    // source's tools the moment the original refreshed — nothing on its report said so, and `status`
+    // turned a listed source back into `Never`.
+    let source = Arc::new(Controlled::new("remote"));
+    source.serves([says("search", "from the source")]);
+    let mut registry = Registry::new();
+    registry.register(says("local", "from this process"));
+    let mut worker = registry.clone();
+    worker.add_source(Arc::clone(&source) as Arc<dyn Source>);
+
+    worker.refresh().await;
+    registry.refresh().await;
+
+    assert_eq!(tool_names(&worker), ["local", "search"]);
+    assert_eq!(worker.status()[0].listing, Listing::Succeeded);
+    assert_eq!(
+        tool_names(&registry),
+        ["local"],
+        "the original never had the source, and gains nothing from the clone"
+    );
+    assert!(registry.status().is_empty());
 }
 
 #[tokio::test]

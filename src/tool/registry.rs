@@ -21,9 +21,10 @@
 //! source that takes a second to answer therefore delays the next prompt and never a reader, and a
 //! query answers from one snapshot even if a refresh lands while it runs.
 //!
-//! The same shape is what makes [`Clone`] cheap: a clone shares the snapshot, so a refresh on either is
-//! a refresh both see. Two snapshots that could diverge would be two answers to "what can the model
-//! call" inside one conversation.
+//! [`Clone`] copies that snapshot rather than sharing it. A clone starts out serving the same tools and
+//! the two are independent afterwards: sharing the cell would be sharing half a registry, because a
+//! refresh rebuilds it from the source list *this* registry holds, so a clone that added a source would
+//! lose those tools the next time the original refreshed — with nothing on its own report saying so.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -90,9 +91,9 @@ pub trait Tool: Send + Sync {
 /// pressing a key are all policies of the application, and a library that owned a thread would be
 /// owning a runtime. Nothing here retries either — a source below the seam owns its own reconnection.
 ///
-/// A clone shares the snapshot and copies the list of sources. `register`, `extend` and `add_source`
-/// take `&mut self` because adding a tool to one registry is not an edit to another, while what is
-/// serving is shared by design.
+/// A clone is a copy: it starts out serving the same tools, and after that the two registries are
+/// independent, so a refresh on one is not a refresh of the other. `register`, `extend` and `add_source`
+/// take `&mut self` because editing one registry is not an edit to another.
 pub struct Registry {
     /// The tools this process holds. What `register` and `extend` fill.
     ///
@@ -196,9 +197,9 @@ impl Registry {
                         listing: Listing::Succeeded,
                         listed: tools,
                     },
-                    Err(error) => carried(previous.entry(index, source), source, error),
+                    Err(error) => carried(previous.entries.get(index), source, error),
                 },
-                Err(error) => carried(previous.entry(index, source), source, error),
+                Err(error) => carried(previous.entries.get(index), source, error),
             });
         }
 
@@ -251,7 +252,7 @@ impl Registry {
             .iter()
             .enumerate()
             .map(|(index, source)| {
-                let entry = snapshot.entry(index, source);
+                let entry = snapshot.entries.get(index);
                 SourceStatus {
                     source: entry
                         .map_or_else(|| source.name().to_owned(), |entry| entry.source.clone()),
@@ -387,13 +388,18 @@ impl Default for Registry {
 }
 
 impl Clone for Registry {
-    /// A second handle on the same registry: the snapshot is shared, so a refresh on either is a refresh
-    /// both see. The source list is copied, because `register` and `add_source` edit one registry.
+    /// A copy: it starts out serving the same tools, and the two registries are independent afterwards.
+    ///
+    /// The snapshot is deep-cloned rather than shared. Sharing the cell would share half a registry: a
+    /// refresh rebuilds the snapshot from the source list *this* registry holds, so a clone that added a
+    /// source would lose those tools the next time the original refreshed, and `status` would turn that
+    /// source back into [`Listing::Never`] without a [`Refresh`] ever saying a tool went away.
     fn clone(&self) -> Self {
+        let snapshot = self.snapshot();
         Self {
             local: self.local.clone(),
             sources: self.sources.clone(),
-            snapshot: Arc::clone(&self.snapshot),
+            snapshot: Arc::new(RwLock::new(Arc::new(Snapshot::clone(&snapshot)))),
         }
     }
 }
@@ -423,7 +429,7 @@ impl std::fmt::Debug for Registry {
 }
 
 /// What is serving at one moment: what each source said, by the index it was added at.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Snapshot {
     /// One entry per source that has been asked, in the order the sources are consulted.
     ///
@@ -432,20 +438,8 @@ struct Snapshot {
     entries: Vec<Entry>,
 }
 
-impl Snapshot {
-    /// What one source said the last time it was asked.
-    ///
-    /// Only its own answer: a registry cloned before a source was added shares the snapshot with the
-    /// original, so the entry at an index may belong to a different source, and lending one source
-    /// another's listing would attach tools to a provenance that never offered them.
-    fn entry(&self, index: usize, source: &Arc<dyn Source>) -> Option<&Entry> {
-        self.entries
-            .get(index)
-            .filter(|entry| entry.source == source.name())
-    }
-}
-
 /// One source's last answer.
+#[derive(Clone)]
 struct Entry {
     /// The name the source gave when it was asked.
     source: String,

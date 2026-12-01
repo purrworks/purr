@@ -63,13 +63,16 @@ caller has to act on is named with the shape it changed.
   while skipping the declared-needs check and the binding narrowing that `call` exists to perform —
   the one rule this module keeps.
 
-- `tool::Registry` now holds a snapshot rather than a `Vec`, so `Clone` shares it: a clone and the
-  original see the same refresh, because two snapshots that could diverge would be two answers to
-  "what can the model call" inside one conversation. `register` and `extend` still publish a tool
-  immediately — a registered tool is a value the process holds, not a listing — and a source replaces a
-  registered tool of the same name, whichever of the two was added first: the process's own tools are
-  the first contributor, so a caller cannot shadow a source's tool from `register`, and a source that
-  should not offer a name filters it out of its own `list`.
+- `tool::Registry` now holds a snapshot rather than a `Vec`, and `Clone` copies it: a clone starts out
+  serving the same tools and the two registries are independent afterwards, so a refresh on one is not a
+  refresh of the other. Sharing the cell would have shared half a registry — a refresh rebuilds the
+  snapshot from the source list the refreshing registry holds, so a clone that added a source would lose
+  those tools the next time the original refreshed, with nothing on its own report saying so.
+  `register` and `extend` still publish a tool immediately — a registered tool is a value the process
+  holds, not a listing — and a source replaces a registered tool of the same name, whichever of the two
+  was added first: the process's own tools are the first contributor, so a caller cannot shadow a
+  source's tool from `register`, and a source that should not offer a name filters it out of its own
+  `list`.
 
 - `sandbox::host::supervisor`: the bounded log has tests at the sizes it actually sees — a cap that is
   a whole number of pump-sized chunks, a chunk larger than the cap, and two readers where one keeps up
