@@ -135,6 +135,21 @@ status codes. Adding a `kind` variant is a vocabulary change, so change the voca
 - Unit tests live in `#[cfg(test)] mod tests` beside the code. A claim about the crate rather than a
   function, such as the layering rule, goes in `tests/` as an integration test.
 
+## Files and modules
+
+- **`mod.rs` and `lib.rs` declare and re-export; they do not implement.** A `mod.rs` holds the module
+  doc, the `mod` lines, the `pub use` lines, and nothing that does work: each concept gets a file
+  named after it, so a reader looking for "how a session is started" opens `session.rs` rather than
+  reading nine hundred lines that begin with a doc comment. `lib.rs` is the crate's front door and
+  obeys the same rule. A file that grows past what one concept explains is a sign a second concept
+  arrived, and the answer is a second file rather than a longer one.
+- A private helper belongs in the file it serves. Only what more than one sibling imports earns its
+  own module, and then it is named for what it is — `transport.rs`, `frames.rs`, `model.rs` — never
+  for what it is not: there is no `utils`, and `common` is a name that says nothing about what is
+  inside it.
+- Tests for a module live in its own `#[cfg(test)] mod tests`, or in a `tests.rs` beside it when the
+  module is a directory. They do not live in `mod.rs`.
+
 ## Docs and comments
 
 - A new module, or a new top-level type other modules import, is a change to the shape:
