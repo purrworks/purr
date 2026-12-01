@@ -55,9 +55,11 @@ impl Enforcement {
                 format!("this sandbox backend cannot enforce {what}"),
             ))
         };
-        let bounds_writes = confine.files.read_only || !confine.files.write.is_empty();
-        if bounds_writes && !self.filesystem_bounds {
-            return unsupported("a file write boundary");
+        let bounds_files = confine.files.read_only
+            || !confine.files.write.is_empty()
+            || !confine.files.read.is_empty();
+        if bounds_files && !self.filesystem_bounds {
+            return unsupported("a file boundary");
         }
         if confine.net.mode != NetMode::Default && !self.net_modes.contains(&confine.net.mode) {
             return unsupported(&format!("network mode {:?}", confine.net.mode));

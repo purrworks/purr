@@ -44,7 +44,26 @@ async fn a_local_backend_cannot_enforce_a_file_boundary() {
         panic!("a host with no OS file boundary must refuse one");
     };
     assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
-    assert!(error.message.contains("file write boundary"), "{error}");
+    assert!(error.message.contains("file boundary"), "{error}");
+}
+
+#[tokio::test]
+async fn a_local_backend_cannot_enforce_a_read_boundary() {
+    // The failure this guards: a read list is a boundary too, so a host with no OS file boundary that
+    // accepted it would report a confinement while drawing nothing.
+    let sandbox = Sandbox::new(Local::new());
+    let confine = Confine {
+        files: Files {
+            read: vec!["/data".to_owned()],
+            ..Files::default()
+        },
+        ..Confine::default()
+    };
+    let Err(error) = sandbox.open(&confine).await else {
+        panic!("a host with no OS file boundary must refuse a read list");
+    };
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert!(error.message.contains("file boundary"), "{error}");
 }
 
 #[tokio::test]
