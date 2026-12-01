@@ -37,6 +37,9 @@ caller has to act on is named with the shape it changed.
   prefix a backend discarded is named, and so is a tail it abandoned. `None` is an output that ended
   with its process. Bytes the pumps have already taken are handed over first, so a short-lived process
   is not truncated by the rule.
+- `sandbox::host::local` no longer exports `LocalManager` and `LocalSession`. Both are built only by
+  that host and reached only through `Backend::open` and `SessionManager::start`, so the names
+  advertised two types a caller could neither construct nor name to any effect.
 
 - A local session that ends no longer lingers. `LocalSession::terminate` now reaps the process it
   killed, so `Session::wait` answers at once instead of polling and the application keeps no zombie

@@ -17,8 +17,10 @@ mod session;
 #[cfg(test)]
 mod tests;
 
-pub use manager::LocalManager;
-pub use session::LocalSession;
+// Crate-visible rather than public: both are built only by this host and reached only through the
+// traits `Backend::open` and `SessionManager::start` hand back, so exporting them would advertise two
+// types a caller can neither construct nor name to any effect.
+pub(crate) use manager::LocalManager;
 
 use std::sync::Arc;
 
