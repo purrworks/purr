@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use super::process::boundary;
+use super::super::supervisor::boundary;
 use super::*;
 use crate::error::ErrorKind;
 use crate::sandbox::{

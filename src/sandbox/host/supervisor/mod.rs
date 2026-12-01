@@ -1,0 +1,78 @@
+//! The half of a host that every host shares: a process, its pipes, its log and its lifecycle.
+//!
+//! A supervisor starts one process per session, keeps what it prints by cursor, reaps its exit, and
+//! owns the manager that holds the sessions it started. None of that changes when the confinement
+//! does, so it is written once: what a host supplies is [`Spawn`] — what it can enforce, and how its
+//! confinement goes in front of the argv — and the supervisor supplies everything else. `local` is the
+//! host whose answer to both halves is "nothing": it wraps no command and draws no boundary. A host
+//! that runs `sandbox-exec -f profile sh -c …` on macOS or `bwrap --ro-bind … sh -c …` on Linux
+//! supplies that prefix here and keeps every other line.
+//!
+//! Every method here blocks the calling thread: `std::process` and `std::io` are blocking, and a build
+//! that enables no driver has no asynchronous dependency, so a session is driven from a blocking task.
+
+mod exit;
+mod log;
+mod manager;
+mod process;
+mod session;
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use crate::error::{Error, Result};
+use crate::sandbox::{Backend, BackendCapabilities, Confine, SessionManager, SessionSpec};
+use manager::Manager;
+
+/// The chunk-cut rule, for the tests that assert it beside the host rather than here.
+#[cfg(test)]
+pub(super) use process::boundary;
+
+/// What one host brings to a supervisor: its claims, and its command line.
+pub(crate) trait Spawn: Send + Sync {
+    /// What this host can enforce, declared before anything is opened.
+    fn capabilities(&self) -> BackendCapabilities;
+
+    /// The whole command line: this host's confinement goes in front of the spec's argv.
+    fn argv(&self, spec: &SessionSpec) -> Result<Vec<String>>;
+}
+
+/// One process, its pipes, its log and its exits, for any host that confines by wrapping a command.
+pub(crate) struct Supervisor {
+    spawn: Arc<dyn Spawn>,
+}
+
+impl Supervisor {
+    /// A supervisor that runs what `spawn` builds and claims what `spawn` claims.
+    pub(crate) fn new(spawn: Arc<dyn Spawn>) -> Self {
+        Self { spawn }
+    }
+}
+
+#[async_trait]
+impl Backend for Supervisor {
+    fn capabilities(&self) -> BackendCapabilities {
+        self.spawn.capabilities()
+    }
+
+    async fn open(&self, confine: &Confine) -> Result<Arc<dyn SessionManager>> {
+        // `Enforcement` has no flag for a deadline or an output cap, so the two bounds no host built
+        // on this supervisor can declare are refused here rather than claimed and then dropped.
+        if confine.exec.timeout_millis.is_some() {
+            return Err(Error::unsupported(
+                "this host has no clock of its own, so it cannot keep a deadline",
+            )
+            .at("exec.timeout_millis"));
+        }
+        if confine.resources.max_output_bytes.is_some() {
+            return Err(Error::unsupported(
+                "this host keeps every byte a session prints, so it cannot cap the output",
+            )
+            .at("resources.max_output_bytes"));
+        }
+        let manager: Arc<dyn SessionManager> =
+            Arc::new(Manager::new(confine.clone(), Arc::clone(&self.spawn)));
+        Ok(manager)
+    }
+}

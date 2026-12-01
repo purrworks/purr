@@ -8,21 +8,21 @@ use async_trait::async_trait;
 
 use super::process::{EXIT_POLL, Input, Run, input_error};
 use crate::error::{Error, ErrorKind, Result};
-use crate::sandbox::{Session, SessionExit, SessionOutput};
+use crate::sandbox::{SessionExit, SessionOutput};
 
 /// One process, and every handle that ends it.
 ///
 /// A clone is a second handle on the same process rather than a second process: the manager holds one
 /// so `list`, `terminate` and `close` act on the sessions a caller started.
 #[derive(Clone)]
-pub struct LocalSession {
+pub(super) struct Session {
     id: String,
     argv: Vec<String>,
     pid: u32,
     run: Arc<Run>,
 }
 
-impl LocalSession {
+impl Session {
     /// One handle on one running process.
     ///
     /// A constructor rather than a struct literal, so the fields stay private: the manager starts a
@@ -48,7 +48,7 @@ impl LocalSession {
 }
 
 #[async_trait]
-impl Session for LocalSession {
+impl crate::sandbox::Session for Session {
     fn id(&self) -> &str {
         &self.id
     }
@@ -59,8 +59,8 @@ impl Session for LocalSession {
 
     /// Wait for output after the cursor, or for the output to end.
     ///
-    /// This is what a blocking pipe read does, so it is also why the host is driven from a blocking
-    /// task: a quiet process is a call that has not returned yet.
+    /// This is what a blocking pipe read does, so it is also why the supervisor is driven from a
+    /// blocking task: a quiet process is a call that has not returned yet.
     async fn read(&self, after_seq: u64, max_bytes: usize) -> Result<SessionOutput> {
         let log = self.run.lock_log()?;
         self.run.wait_for_output(log, after_seq, max_bytes)

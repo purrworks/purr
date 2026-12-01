@@ -10,3 +10,4 @@
 //! therefore no feature: a build that enables nothing else can still run a command.
 
 pub mod local;
+mod supervisor;

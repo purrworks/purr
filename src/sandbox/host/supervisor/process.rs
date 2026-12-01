@@ -1,13 +1,15 @@
 //! The process one session runs on: its pipes, its output log and its exit.
 
 use std::io;
-use std::process::{Child, ChildStdin, ExitStatus};
+use std::process::{Child, ChildStdin};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
+use super::exit::exit_of;
+use super::log::Log;
 use crate::error::{Error, ErrorKind, Result};
-use crate::sandbox::{ExitReason, OutputChunk, SessionExit, SessionOutput, SessionStream};
+use crate::sandbox::{SessionExit, SessionOutput, SessionStream};
 
 /// How long a waiter sleeps before looking again.
 ///
@@ -43,7 +45,7 @@ pub(super) struct Run {
     log: Mutex<Log>,
     /// Wakes a `read` when output arrives or a stream ends.
     wake: Condvar,
-    /// Whether this host ended the process, which is what tells `Terminated` from `Signaled`.
+    /// Whether this supervisor ended the process, which is what tells `Terminated` from `Signaled`.
     terminated: AtomicBool,
     /// How many pumps are inside a `read` right now.
     ///
@@ -71,10 +73,7 @@ impl Run {
             child: Mutex::new(child),
             exit: Mutex::new(None),
             stdin: Mutex::new(stdin),
-            log: Mutex::new(Log {
-                chunks: Vec::new(),
-                open: 2,
-            }),
+            log: Mutex::new(Log::new()),
             wake: Condvar::new(),
             terminated: AtomicBool::new(false),
             reading: AtomicUsize::new(0),
@@ -92,7 +91,7 @@ impl Run {
     fn bytes_in_flight(&self, log: &Log) -> bool {
         // A pump inside `read` holds nothing, and neither does one that has finished; only the state
         // in between can carry bytes this host has not been handed yet.
-        self.reading.load(Ordering::SeqCst) < log.open
+        self.reading.load(Ordering::SeqCst) < log.open_streams()
     }
 
     /// Wait for output after the cursor, or for the output to end.
@@ -167,8 +166,7 @@ impl Run {
                 // it was given a lie.
                 return;
             }
-            let seq = log.chunks.len() as u64;
-            log.chunks.push(OutputChunk { seq, stream, bytes });
+            log.push(stream, bytes);
         }
         self.wake.notify_all();
     }
@@ -176,7 +174,7 @@ impl Run {
     /// Say that one stream has ended.
     fn end_stream(&self) {
         if let Ok(mut log) = self.log.lock() {
-            log.open = log.open.saturating_sub(1);
+            log.end_stream();
         }
         self.wake.notify_all();
     }
@@ -243,49 +241,6 @@ impl Run {
     }
 }
 
-/// What the two pumps have taken off the pipes so far.
-pub(super) struct Log {
-    /// Every chunk, in the order it was read.
-    ///
-    /// Nothing is dropped, so a chunk's sequence number is its index and a page is a slice rather than
-    /// a search. A local backend never reports a gap, because it never discards output.
-    chunks: Vec<OutputChunk>,
-    /// Streams still writing; zero means the output has finished.
-    open: usize,
-}
-
-impl Log {
-    /// One page of what the pumps have taken so far.
-    ///
-    /// `eof` is the pipes' answer: both have closed. Whether the *process* has ended is the reader's
-    /// question, because a child exits before its pumps have drained what is already in the pipe.
-    fn page(&self, after_seq: u64, max_bytes: usize, abandoned: bool) -> SessionOutput {
-        let start = usize::try_from(after_seq).unwrap_or(usize::MAX);
-        let mut chunks: Vec<OutputChunk> = Vec::new();
-        let mut taken = 0;
-        for chunk in self.chunks.get(start..).unwrap_or_default() {
-            // One chunk always fits, however large it is: a page that carried nothing would read as a
-            // session with nothing to say while it is saying something.
-            if !chunks.is_empty() && taken + chunk.bytes.len() > max_bytes {
-                break;
-            }
-            taken += chunk.bytes.len();
-            chunks.push(chunk.clone());
-        }
-        let next_seq = chunks.last().map_or(after_seq, |chunk| chunk.seq + 1);
-        let drained = start.saturating_add(chunks.len()) >= self.chunks.len();
-        SessionOutput {
-            next_seq,
-            // An abandoned tail ends the output as far as a caller is concerned: the pipes are still
-            // open, and nothing that arrives on them will be kept.
-            eof: drained && (self.open == 0 || abandoned),
-            tail_lost: abandoned.then_some(after_seq),
-            chunks,
-            dropped_before: None,
-        }
-    }
-}
-
 /// The input side of one process, and what became of it.
 ///
 /// The states are kept apart because they mean different things to a caller: a spec that asked for no
@@ -334,52 +289,12 @@ pub(super) fn pump(mut pipe: impl io::Read, stream: SessionStream, run: Arc<Run>
 /// A chunk's bytes end on a UTF-8 boundary, so a caller decoding one chunk never has to wait for the
 /// next. A sequence a pipe read cut in half waits for the rest of itself; bytes that are not UTF-8 at
 /// all are output too, so they are cut where decoding stopped understanding them.
-pub(super) fn boundary(bytes: &[u8]) -> usize {
+pub(in crate::sandbox::host) fn boundary(bytes: &[u8]) -> usize {
     match std::str::from_utf8(bytes) {
         Ok(_) => bytes.len(),
         Err(error) => match error.error_len() {
             Some(length) => error.valid_up_to() + length,
             None => error.valid_up_to(),
-        },
-    }
-}
-
-/// A finished process, as an exit.
-///
-/// On Unix a death by signal has no code, and the signal is the only field that says which; a signal
-/// this host sent is a termination, and one nobody here sent is the operating system's report.
-#[cfg(unix)]
-fn exit_of(status: ExitStatus, terminated: bool) -> SessionExit {
-    use std::os::unix::process::ExitStatusExt;
-
-    match status.signal() {
-        Some(signal) => SessionExit {
-            code: None,
-            signal: Some(signal),
-            reason: if terminated {
-                ExitReason::Terminated
-            } else {
-                ExitReason::Signaled
-            },
-        },
-        None => SessionExit {
-            code: status.code(),
-            signal: None,
-            reason: ExitReason::Exited,
-        },
-    }
-}
-
-/// A finished process, as an exit, where the platform reports a code and no signal.
-#[cfg(not(unix))]
-fn exit_of(status: ExitStatus, terminated: bool) -> SessionExit {
-    SessionExit {
-        code: status.code(),
-        signal: None,
-        reason: if terminated {
-            ExitReason::Terminated
-        } else {
-            ExitReason::Exited
         },
     }
 }

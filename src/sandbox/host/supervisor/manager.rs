@@ -8,35 +8,38 @@ use std::thread;
 
 use async_trait::async_trait;
 
+use super::Spawn;
 use super::process::{Run, pump, spawn_error};
-use super::session::LocalSession;
+use super::session;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{
     Confine, ExecOptions, Session, SessionInfo, SessionManager, SessionSpec, SessionStream,
 };
 
-/// One boundary's worth of local processes.
+/// One boundary's worth of processes.
 ///
 /// Held behind an `Arc` because a handle is shared: `close` takes `&self` rather than consuming the
 /// manager, so two holders may both ask for it.
-pub struct LocalManager {
+pub(super) struct Manager {
     confine: Confine,
-    sessions: Mutex<BTreeMap<String, LocalSession>>,
+    spawn: Arc<dyn Spawn>,
+    sessions: Mutex<BTreeMap<String, session::Session>>,
     closed: AtomicBool,
 }
 
-impl LocalManager {
+impl Manager {
     /// Built by [`Backend::open`](crate::sandbox::Backend::open) and nowhere else, so a boundary
     /// exists only after the check in `Sandbox::open` has read what this host can enforce.
-    pub(super) fn new(confine: Confine) -> Self {
+    pub(super) fn new(confine: Confine, spawn: Arc<dyn Spawn>) -> Self {
         Self {
             confine,
+            spawn,
             sessions: Mutex::new(BTreeMap::new()),
             closed: AtomicBool::new(false),
         }
     }
 
-    fn lock_sessions(&self) -> Result<MutexGuard<'_, BTreeMap<String, LocalSession>>> {
+    fn lock_sessions(&self) -> Result<MutexGuard<'_, BTreeMap<String, session::Session>>> {
         self.sessions
             .lock()
             .map_err(|_| Error::internal("the session table's lock was poisoned"))
@@ -55,11 +58,12 @@ impl LocalManager {
     }
 }
 
-/// The option this host would accept and never keep, if the spec asks for one.
+/// The option this supervisor would accept and never keep, if the spec asks for one.
 ///
 /// Each answer is a field path and what sits at it: a deadline, a ceiling or input before the start is
-/// a fact about a running process, and a host with no clock and no OS limit can only break it by
-/// starting the session anyway.
+/// a fact about a running process, and a supervisor with no clock and no OS limit can only break it by
+/// starting the session anyway. It is the supervisor's refusal rather than one host's, because no host
+/// built on it can keep what the supervisor cannot.
 fn unkept_option(options: &ExecOptions) -> Option<(&'static str, &'static str)> {
     let resources = options.resources;
     let found = if options.timeout_millis.is_some() {
@@ -81,7 +85,7 @@ fn unkept_option(options: &ExecOptions) -> Option<(&'static str, &'static str)> 
 }
 
 #[async_trait]
-impl SessionManager for LocalManager {
+impl SessionManager for Manager {
     /// Start one session, in this boundary's environment.
     ///
     /// The child inherits nothing: `EnvPolicy.allow` is the whole of what it sees, an empty list is an
@@ -98,7 +102,7 @@ impl SessionManager for LocalManager {
     /// that is not passed through is exactly what "not passed through" means.
     ///
     /// A per-call `timeout_millis`, `stdin` and the `Resources` ceilings are refused rather than
-    /// dropped: this host has no clock of its own and no OS limit, so a session started with one
+    /// dropped: this supervisor has no clock of its own and no OS limit, so a session started with one
     /// would run past it, and ending a process early is the caller's own `terminate`.
     ///
     /// Starting is also where a boundary forgets: a session in the table that has ended is dropped
@@ -118,7 +122,8 @@ impl SessionManager for LocalManager {
             ))
             .at(field));
         }
-        let Some((program, arguments)) = spec.argv.split_first() else {
+        let argv = self.spawn.argv(&spec)?;
+        let Some((program, arguments)) = argv.split_first() else {
             return Err(Error::invalid("a session needs a command").at("argv"));
         };
 
@@ -185,7 +190,7 @@ impl SessionManager for LocalManager {
         thread::spawn(move || pump(stdout, SessionStream::Stdout, out));
         thread::spawn(move || pump(stderr, SessionStream::Stderr, err));
 
-        let session = LocalSession::new(spec.id, spec.argv, pid, run);
+        let session = session::Session::new(spec.id, argv, pid, run);
         sessions.insert(session.key().to_owned(), session.clone());
         Ok(Box::new(session))
     }
