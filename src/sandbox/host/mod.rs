@@ -8,10 +8,11 @@
 //! is not a sandbox and does not pretend to be one — every boundary it cannot keep is reported as
 //! `false`, so `Sandbox::open` refuses a confinement rather than running without it.
 //!
-//! The feature is the cost of the runtime: a session is driven by tokio tasks, and a caller who does
-//! not want a process host should not compile one. Enabling the feature also puts tokio into the
-//! dependency graph, which is why it is a name a caller writes down rather than something every build
-//! carries.
+//! The feature is the cost of the runtime: a session is driven by tokio tasks on a runtime with its I/O
+//! and time drivers enabled — I/O for the pipes, and time for the deadline the tail rule waits on — and
+//! a caller who does not want a process host should not compile one. Enabling the feature also puts
+//! tokio into the dependency graph, which is why it is a name a caller writes down rather than something
+//! every build carries.
 //!
 //! What every host that confines by wrapping a command shares — the spawn, the pipes, the log by
 //! cursor, the exit and the manager's lifecycle — sits in `supervisor` beside it, so a second host
