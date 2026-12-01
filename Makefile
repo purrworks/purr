@@ -57,20 +57,26 @@ fmt-docs: $(PRETTIER)
 	@$(PRETTIER) --write $(PRETTIER_FLAGS) $(PRETTIER_GLOBS) --log-level warn
 
 # No features first: a lint that only fires without the implementations, or only with them, is a lint
-# about the feature set rather than about the code.
+# about the feature set rather than about the code. The third run is the one no other covers:
+# `--no-default-features` and `--all-features` both leave `sandbox-local` either off or in company, and
+# a feature that no run compiles alone is a feature nobody knows is broken.
 lint:
 	cargo clippy --all-targets --no-default-features -- -D warnings
 	cargo clippy --all-targets --all-features -- -D warnings
+	cargo clippy --all-targets --no-default-features --features sandbox-local -- -D warnings
 
 # Twice, on purpose: the first run is what proves the core stands alone, and it is the run that a
 # gate over the full feature set would not make. A core module that reached for a feature-gated
-# dependency compiles with every feature on and fails here.
+# dependency compiles with every feature on and fails here. The third run is the host alone, for the
+# reason `lint` gives.
 test:
 	cargo test --no-default-features
 	cargo test --all-features
+	cargo test --no-default-features --features sandbox-local
 
 # Twice, for the same reason as the tests: a broken intra-doc link or a missing document is a property
-# of one feature set, and the core's set is the one that has to stand alone.
+# of one feature set, and the core's set is the one that has to stand alone. A link to a gated module
+# resolves only in the set that has it, which is what the third run is for.
 # Not part of `ci`: a benchmark measures the machine it runs on, and a gate that failed on a
 # busy runner would be a gate nobody trusted. Run it when a change touches the catalogue.
 bench:
@@ -79,6 +85,7 @@ bench:
 doc:
 	cargo doc --no-deps --no-default-features
 	cargo doc --no-deps --all-features
+	cargo doc --no-deps --no-default-features --features sandbox-local
 
 # Licenses, advisories and duplicate crates. The configuration is `deny.toml`, which
 # states what this crate will ship rather than what it happens to resolve today.
