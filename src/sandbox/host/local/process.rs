@@ -1,0 +1,247 @@
+//! The process one session runs on: its pipes, its output log and its exit.
+
+use std::io;
+use std::process::{Child, ChildStdin, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+use crate::error::{Error, ErrorKind, Result};
+use crate::sandbox::{ExitReason, OutputChunk, SessionExit, SessionOutput, SessionStream};
+
+/// How much one read takes off a pipe, and so the largest chunk a page can carry.
+const CHUNK_BYTES: usize = 8 * 1024;
+
+/// What every handle on one process shares.
+pub(super) struct Run {
+    /// The child, behind a lock held only for the calls that need it: `kill`, `try_wait`, and nothing
+    /// blocking.
+    pub(super) child: Mutex<Child>,
+    /// The exit, once it has been reaped. `try_wait` on a reaped process answers from the child's own
+    /// cache, but the reason a signal ended it is only readable here.
+    pub(super) exit: Mutex<Option<SessionExit>>,
+    /// The input side, `None` once it has been closed or when the spec asked for none.
+    pub(super) stdin: Mutex<Option<ChildStdin>>,
+    /// The output read so far.
+    pub(super) log: Mutex<Log>,
+    /// Wakes a `read` when output arrives or a stream ends.
+    pub(super) wake: Condvar,
+    /// Whether this host ended the process, which is what tells `Terminated` from `Signaled`.
+    pub(super) terminated: AtomicBool,
+}
+
+impl Run {
+    pub(super) fn lock_log(&self) -> Result<MutexGuard<'_, Log>> {
+        self.log
+            .lock()
+            .map_err(|_| Error::internal("a session's output lock was poisoned"))
+    }
+
+    pub(super) fn lock_stdin(&self) -> Result<MutexGuard<'_, Option<ChildStdin>>> {
+        self.stdin
+            .lock()
+            .map_err(|_| Error::internal("a session's input lock was poisoned"))
+    }
+
+    /// Add one chunk of output, at the next sequence number.
+    fn push(&self, stream: SessionStream, bytes: Vec<u8>) {
+        if let Ok(mut log) = self.log.lock() {
+            let seq = log.chunks.len() as u64;
+            log.chunks.push(OutputChunk { seq, stream, bytes });
+        }
+        self.wake.notify_all();
+    }
+
+    /// Say that one stream has ended.
+    fn end_stream(&self) {
+        if let Ok(mut log) = self.log.lock() {
+            log.open = log.open.saturating_sub(1);
+        }
+        self.wake.notify_all();
+    }
+
+    /// The exit, when the process has been reaped; `None` while it runs.
+    pub(super) fn poll_exit(&self) -> Result<Option<SessionExit>> {
+        let mut exit = self
+            .exit
+            .lock()
+            .map_err(|_| Error::internal("a session's exit lock was poisoned"))?;
+        if let Some(exit) = *exit {
+            return Ok(Some(exit));
+        }
+        let reaped = self
+            .lock_child()?
+            .try_wait()
+            .map_err(|error| Error::internal(format!("waiting for a session failed: {error}")))?;
+        let Some(status) = reaped else {
+            return Ok(None);
+        };
+        let collected = exit_of(status, self.terminated.load(Ordering::SeqCst));
+        *exit = Some(collected);
+        Ok(Some(collected))
+    }
+
+    /// End the process, if it is still running.
+    pub(super) fn terminate(&self) -> Result<()> {
+        let mut child = self.lock_child()?;
+        let running = child
+            .try_wait()
+            .map_err(|error| Error::internal(format!("waiting for a session failed: {error}")))?
+            .is_none();
+        if !running {
+            // Already gone: there is nothing to signal, and `poll_exit` records what it was.
+            return Ok(());
+        }
+        self.terminated.store(true, Ordering::SeqCst);
+        child
+            .kill()
+            .map_err(|error| Error::internal(format!("ending a session failed: {error}")))
+    }
+
+    fn lock_child(&self) -> Result<MutexGuard<'_, Child>> {
+        self.child
+            .lock()
+            .map_err(|_| Error::internal("a session's process lock was poisoned"))
+    }
+}
+
+/// What the two pumps have taken off the pipes so far.
+pub(super) struct Log {
+    /// Every chunk, in the order it was read.
+    ///
+    /// Nothing is dropped, so a chunk's sequence number is its index and a page is a slice rather than
+    /// a search. A local backend never reports a gap, because it never discards output.
+    pub(super) chunks: Vec<OutputChunk>,
+    /// Streams still writing; zero means the output has finished.
+    pub(super) open: usize,
+}
+
+impl Log {
+    pub(super) fn page(&self, after_seq: u64, max_bytes: usize) -> SessionOutput {
+        let start = usize::try_from(after_seq).unwrap_or(usize::MAX);
+        let mut chunks: Vec<OutputChunk> = Vec::new();
+        let mut taken = 0;
+        for chunk in self.chunks.get(start..).unwrap_or_default() {
+            // One chunk always fits, however large it is: a page that carried nothing would read as a
+            // session with nothing to say while it is saying something.
+            if !chunks.is_empty() && taken + chunk.bytes.len() > max_bytes {
+                break;
+            }
+            taken += chunk.bytes.len();
+            chunks.push(chunk.clone());
+        }
+        let next_seq = chunks.last().map_or(after_seq, |chunk| chunk.seq + 1);
+        SessionOutput {
+            next_seq,
+            eof: self.open == 0 && start.saturating_add(chunks.len()) >= self.chunks.len(),
+            chunks,
+            dropped_before: None,
+        }
+    }
+}
+
+/// Read one pipe to its end, cutting what arrives into chunks.
+pub(super) fn pump(mut pipe: impl io::Read, stream: SessionStream, run: Arc<Run>) {
+    let mut buffer = vec![0u8; CHUNK_BYTES];
+    let mut carry: Vec<u8> = Vec::new();
+    loop {
+        match pipe.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                carry.extend_from_slice(&buffer[..read]);
+                let cut = boundary(&carry);
+                if cut > 0 {
+                    run.push(stream, carry.drain(..cut).collect());
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    // Whatever a stream ended in the middle of is emitted rather than kept: there is no next read to
+    // finish it.
+    if !carry.is_empty() {
+        run.push(stream, carry);
+    }
+    run.end_stream();
+}
+
+/// Where these bytes can be cut without splitting a character.
+///
+/// A chunk's bytes end on a UTF-8 boundary, so a caller decoding one chunk never has to wait for the
+/// next. A sequence a pipe read cut in half waits for the rest of itself; bytes that are not UTF-8 at
+/// all are output too, so they are cut where decoding stopped understanding them.
+pub(super) fn boundary(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(error) => match error.error_len() {
+            Some(length) => error.valid_up_to() + length,
+            None => error.valid_up_to(),
+        },
+    }
+}
+
+/// A finished process, as an exit.
+///
+/// On Unix a death by signal has no code, and the signal is the only field that says which; a signal
+/// this host sent is a termination, and one nobody here sent is the operating system's report.
+#[cfg(unix)]
+fn exit_of(status: ExitStatus, terminated: bool) -> SessionExit {
+    use std::os::unix::process::ExitStatusExt;
+
+    match status.signal() {
+        Some(signal) => SessionExit {
+            code: None,
+            signal: Some(signal),
+            reason: if terminated {
+                ExitReason::Terminated
+            } else {
+                ExitReason::Signaled
+            },
+        },
+        None => SessionExit {
+            code: status.code(),
+            signal: None,
+            reason: ExitReason::Exited,
+        },
+    }
+}
+
+/// A finished process, as an exit, where the platform reports a code and no signal.
+#[cfg(not(unix))]
+fn exit_of(status: ExitStatus, terminated: bool) -> SessionExit {
+    SessionExit {
+        code: status.code(),
+        signal: None,
+        reason: if terminated {
+            ExitReason::Terminated
+        } else {
+            ExitReason::Exited
+        },
+    }
+}
+
+/// Why a process could not be started, said in terms of the argv that asked for it.
+pub(super) fn spawn_error(program: &str, error: &io::Error) -> Error {
+    let message = format!("{program}: {error}");
+    match error.kind() {
+        io::ErrorKind::NotFound => Error::not_found(message).at("argv"),
+        io::ErrorKind::PermissionDenied => Error::denied(message).at("argv"),
+        _ => Error::internal(message).at("argv"),
+    }
+}
+
+/// Why writing to a session failed.
+///
+/// A broken pipe is not a bug in this crate: the process on the other end has ended, and that is a
+/// state the caller can act on.
+pub(super) fn input_error(error: io::Error) -> Error {
+    if error.kind() == io::ErrorKind::BrokenPipe {
+        Error::new(
+            ErrorKind::Conflict,
+            "the session's input is closed: the process has ended",
+        )
+        .at("stdin")
+    } else {
+        Error::internal(format!("writing to a session's input failed: {error}")).at("stdin")
+    }
+}
