@@ -45,6 +45,11 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
+- `sandbox::host::supervisor`: the bounded log has tests at the sizes it actually sees — a cap that is
+  a whole number of pump-sized chunks, a chunk larger than the cap, and two readers where one keeps up
+  and one falls behind — plus `benches/log.rs`, which replays a real session's output through
+  `Session::read` so the numbers are the log's rather than the scheduler's.
+
 - `sandbox::Enforcement`: output kept by a host is bounded, and now says so. `max_output_bytes`
   declares whether a backend enforces `Resources.max_output_bytes`; a backend that does not is
   refused at construction when a confine declares a cap, which is what `can_enforce` is for. The

@@ -114,6 +114,9 @@ impl Log {
 mod tests {
     use super::*;
 
+    /// The size a pump reads with, restated here so a test that depends on it fails when it changes.
+    const CHUNK_TEST: usize = 8 * 1024;
+
     fn filled(cap: u64, chunks: usize) -> Log {
         let mut log = Log::new(cap);
         for _ in 0..chunks {
@@ -161,6 +164,79 @@ mod tests {
         assert_eq!(page.dropped_before, Some(2), "{page:?}");
         assert_eq!(page.chunks.len(), 1, "{page:?}");
         assert_eq!(page.chunks[0].seq, 2);
+    }
+
+    #[test]
+    fn a_cap_that_is_a_whole_number_of_chunks_holds_exactly_that_many() {
+        // The boundary the arithmetic has to get right at both ends: a cap of exactly two 8 KiB chunks
+        // keeps two, and the third arrival is what pushes the first out. An off-by-one here either
+        // exceeds the cap by a chunk or drops one it could have kept.
+        let chunk = vec![b'x'; CHUNK_TEST];
+        let mut log = Log::new(2 * CHUNK_TEST as u64);
+
+        log.push(SessionStream::Stdout, chunk.clone());
+        log.push(SessionStream::Stdout, chunk.clone());
+        assert_eq!(
+            log.page(0, usize::MAX, false).dropped_before,
+            None,
+            "both fit"
+        );
+
+        log.push(SessionStream::Stdout, chunk.clone());
+        let page = log.page(0, usize::MAX, false);
+        assert_eq!(page.dropped_before, Some(1), "{page:?}");
+        assert_eq!(
+            page.chunks.len(),
+            2,
+            "a cap of two chunks keeps two: {page:?}"
+        );
+        assert_eq!(
+            page.chunks
+                .iter()
+                .map(|chunk| chunk.bytes.len())
+                .sum::<usize>(),
+            2 * CHUNK_TEST
+        );
+    }
+
+    #[test]
+    fn a_chunk_larger_than_the_cap_is_the_one_thing_a_page_still_carries() {
+        // A pump reads up to 8 KiB, and a confine may declare a smaller cap than that. The chunk that
+        // arrived is a fact, so it is kept — and everything before it is not, which is what makes the
+        // overshoot one chunk rather than a bound that was never applied.
+        let mut log = Log::new(1024);
+        for _ in 0..5 {
+            log.push(SessionStream::Stdout, vec![b'x'; CHUNK_TEST]);
+        }
+        let page = log.page(0, usize::MAX, false);
+        assert_eq!(page.dropped_before, Some(4), "{page:?}");
+        assert_eq!(page.chunks.len(), 1, "{page:?}");
+        assert_eq!(page.chunks[0].bytes.len(), CHUNK_TEST);
+    }
+
+    #[test]
+    fn a_reader_that_keeps_up_is_unaffected_by_one_that_falls_behind() {
+        // Two cursors on one log, which is what two handles on one session are. Dropping the front for
+        // the reader that fell behind must not take anything from the reader that did not.
+        let mut log = Log::new(3 * 10);
+        for _ in 0..3 {
+            log.push(SessionStream::Stdout, vec![b'x'; 10]);
+        }
+        let current = log.page(0, usize::MAX, false);
+        assert_eq!(current.chunks.len(), 3);
+
+        for _ in 0..3 {
+            log.push(SessionStream::Stdout, vec![b'y'; 10]);
+        }
+
+        // The reader that stayed at the front lost the first three chunks; the one that moved on has
+        // the three it had plus the three that arrived, in order and with no gap.
+        let behind = log.page(0, usize::MAX, false);
+        assert_eq!(behind.dropped_before, Some(3), "{behind:?}");
+        let current = log.page(3, usize::MAX, false);
+        assert_eq!(current.dropped_before, None, "{current:?}");
+        let seqs: Vec<u64> = current.chunks.iter().map(|chunk| chunk.seq).collect();
+        assert_eq!(seqs, vec![3, 4, 5], "{current:?}");
     }
 
     #[test]

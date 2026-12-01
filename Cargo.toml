@@ -125,6 +125,11 @@ harness = false
 required-features = ["openai"]
 
 [[bench]]
+name = "log"
+harness = false
+required-features = ["sandbox-local"]
+
+[[bench]]
 name = "anthropic"
 harness = false
 required-features = ["anthropic"]

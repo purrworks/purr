@@ -81,6 +81,7 @@ test:
 # busy runner would be a gate nobody trusted. Run it when a change touches the catalogue.
 bench:
 	cargo bench --features skill-directory
+	cargo bench --features sandbox-local
 
 doc:
 	cargo doc --no-deps --no-default-features
