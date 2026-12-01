@@ -175,6 +175,10 @@ mod processes {
             let page = session.read(cursor, 4096).await.unwrap();
             if page.chunks.is_empty() {
                 assert!(page.eof, "a page with no chunks is the end of the output");
+                assert!(
+                    page.tail_lost.is_none(),
+                    "a session that ended cleanly lost nothing"
+                );
                 break;
             }
             for (offset, chunk) in page.chunks.iter().enumerate() {
@@ -738,35 +742,75 @@ mod processes {
         // what `collect` did: it never returned. The tail is what stopping costs, and it is named.
         let manager = open().await;
         let session = manager
-            .start(spec("orphan", &["/bin/sh", "-c", "sleep 30 & exit 0"]))
+            .start(spec("orphan", &["/bin/sh", "-c", "sleep 2 & exit 0"]))
             .await
             .unwrap();
 
-        let mut cursor = 0;
-        let mut pages = 0;
-        let page = loop {
-            let page = session.read(cursor, 4096).await.unwrap();
-            cursor = page.next_seq;
-            pages += 1;
-            assert!(
-                pages < 32,
-                "a read must not need a poll loop to reach the end"
-            );
-            if page.eof {
-                break page;
-            }
-        };
+        let (exit, output) = session.collect().await.unwrap();
+        assert_eq!(exit.reason, ExitReason::Exited, "{exit:?}");
+        assert!(output.eof, "the read ends even though the pipes stay open");
         assert_eq!(
-            page.tail_lost,
+            output.tail_lost,
             Some(0),
-            "the position the caller asked from is where the unreadable output starts: {page:?}"
+            "the position the caller asked from is where the unreadable output starts: {output:?}"
+        );
+        assert_eq!(
+            output.next_seq, 0,
+            "a lost tail adds no output, so the cursor stays where it started: {output:?}"
         );
         // `dropped_before` names a prefix a backend discarded and this names a tail it abandoned; the
         // two are different ends of the same log and must not be confused for one another.
-        assert_eq!(page.dropped_before, None, "{page:?}");
+        assert_eq!(output.dropped_before, None, "{output:?}");
 
         // The grandchild is still running; ending the boundary must take the session with it rather
         // than leave it to the process table.
+        manager.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_tail_is_named_at_the_cursor_the_reader_had_reached() {
+        // The failure this guards: the coordinate is the cursor the caller asked from, so a test
+        // that only ever reads from zero cannot tell it apart from a constant zero.
+        let manager = open().await;
+        let session = manager
+            .start(spec(
+                "cursor",
+                &["/bin/sh", "-c", "read x; sleep 2 & echo early"],
+            ))
+            .await
+            .unwrap();
+
+        // One byte and then the close: `read` returns what it got at end of input, which is what lets
+        // the child reach its `echo`.
+        session.write(b"x").await.unwrap();
+        session.close_input().await.unwrap();
+
+        let first = session.read(0, 4096).await.unwrap();
+        assert_eq!(
+            text(&first.chunks, SessionStream::Stdout),
+            b"early\n".to_vec(),
+            "the child writes this before it exits: {first:?}"
+        );
+        assert!(
+            !first.eof,
+            "the grandchild still holds the pipes: {first:?}"
+        );
+        let cursor = first.next_seq;
+        assert!(cursor > 0, "the first page moved the cursor: {first:?}");
+
+        let tail = session.read(cursor, 4096).await.unwrap();
+        assert!(tail.chunks.is_empty(), "{tail:?}");
+        assert!(tail.eof, "{tail:?}");
+        assert_eq!(
+            tail.tail_lost,
+            Some(cursor),
+            "the coordinate is where the reader stopped, not the start of the log: {tail:?}"
+        );
+        assert_ne!(
+            tail.tail_lost,
+            Some(0),
+            "a tail at zero would be the coincidence this test exists to rule out"
+        );
         manager.close().await.unwrap();
     }
 

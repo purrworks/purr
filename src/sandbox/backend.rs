@@ -473,6 +473,66 @@ mod tests {
         assert_eq!(output.chunks.len(), 1);
     }
 
+    /// A session whose final page names a tail without also claiming `eof`.
+    struct TailWithoutEof;
+
+    #[async_trait]
+    impl Session for TailWithoutEof {
+        fn id(&self) -> &str {
+            "tail"
+        }
+
+        fn pid(&self) -> Option<u32> {
+            None
+        }
+
+        async fn read(&self, after_seq: u64, _max: usize) -> Result<SessionOutput> {
+            Ok(SessionOutput {
+                next_seq: after_seq,
+                chunks: Vec::new(),
+                eof: false,
+                dropped_before: None,
+                tail_lost: Some(after_seq),
+            })
+        }
+
+        async fn write(&self, _bytes: &[u8]) -> Result<()> {
+            Ok(())
+        }
+
+        async fn close_input(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn terminate(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn wait(&self) -> Result<SessionExit> {
+            Ok(SessionExit {
+                code: Some(0),
+                signal: None,
+                reason: ExitReason::Exited,
+            })
+        }
+
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_that_names_a_tail_ends_the_read_without_claiming_eof() {
+        // The failure this guards: `collect` read the end from `eof` alone, so a page that named a
+        // tail and carried no output was the "neither output nor a new cursor" error rather than the
+        // end the backend had just announced.
+        let session: Box<dyn Session> = Box::new(TailWithoutEof);
+        let (_, output) = session.collect().await.unwrap();
+        assert_eq!(output.tail_lost, Some(0), "the coordinate is carried up");
+        assert_eq!(output.next_seq, 0, "a lost tail adds no output");
+        assert!(output.eof, "a collected output that ended says so");
+    }
+
     /// A session that never makes progress.
     struct Stuck;
 
