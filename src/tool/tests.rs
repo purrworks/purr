@@ -888,6 +888,116 @@ async fn a_clone_that_adds_a_source_keeps_it_when_the_original_refreshes() {
 }
 
 #[tokio::test]
+async fn a_source_whose_only_name_is_shadowed_serves_nothing_and_says_it_succeeded() {
+    // `tools` counts what a source answers for, not what it listed: a source that answered fine and lost
+    // its only name to a later source serves zero, and "succeeded with zero" is the honest report.
+    let first = Arc::new(Controlled::new("first"));
+    first.serves([says("shared", "from the first source")]);
+    let second = Arc::new(Controlled::new("second"));
+    second.serves([says("shared", "from the second source")]);
+    let mut registry = Registry::new();
+    registry.add_source(Arc::clone(&first) as Arc<dyn Source>);
+    registry.add_source(Arc::clone(&second) as Arc<dyn Source>);
+    registry.refresh().await;
+
+    let status = registry.status();
+    assert_eq!(status[0].source, "first");
+    assert_eq!(status[0].listing, Listing::Succeeded);
+    assert_eq!(status[0].tools, 0, "counted after collisions");
+    assert_eq!(status[1].tools, 1);
+}
+
+#[tokio::test]
+async fn a_first_listing_that_declares_a_capability_serves_nothing() {
+    // The refusal where there is no previous listing to keep: nothing is served, and the failure is still
+    // reported at the call and later. A refusal that only showed up as a missing tool would be retried as
+    // though a retry could help.
+    let source = Arc::new(Controlled::new("remote"));
+    source.serves([
+        says("search", "from the source"),
+        Arc::new(Needy {
+            calls: AtomicU32::new(0),
+        }) as Arc<dyn Tool>,
+    ]);
+    let mut registry = Registry::new();
+    registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
+
+    let refresh = registry.refresh().await;
+
+    assert!(
+        registry.definitions().is_empty(),
+        "a refused first listing has nothing to keep"
+    );
+    assert!(
+        refresh.is_empty(),
+        "and nothing served changed, so there is no change to report"
+    );
+    assert_eq!(refresh.failed.len(), 1);
+    assert_eq!(refresh.failed[0].source, "remote");
+    assert_eq!(refresh.failed[0].error.kind, ErrorKind::Unsupported);
+
+    let status = registry.status();
+    assert!(
+        matches!(&status[0].listing, Listing::Failed(_)),
+        "{status:?}"
+    );
+    assert_eq!(status[0].tools, 0);
+}
+
+#[tokio::test]
+async fn a_source_that_drops_a_name_hands_it_back_to_the_process() {
+    // The other direction of a source taking a registered name: the process's tool was shadowed rather
+    // than gone, so it is served again when the source stops offering that name.
+    let source = Arc::new(Controlled::new("remote"));
+    source.serves([says("shared", "from the source")]);
+    let mut registry = Registry::new();
+    registry.register(says("shared", "from this process"));
+    registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
+    registry.refresh().await;
+    assert_eq!(registry.definitions()[0].description, "from the source");
+
+    source.serves(Vec::<Arc<dyn Tool>>::new());
+    let refresh = registry.refresh().await;
+
+    assert_eq!(
+        registry.definitions()[0].description,
+        "from this process",
+        "the shadowed tool was there all along"
+    );
+    assert_eq!(
+        removed(&refresh),
+        ["shared"],
+        "the source no longer serves it"
+    );
+    assert_eq!(added(&refresh), ["shared"], "the process does again");
+    assert!(
+        changed(&refresh).is_empty(),
+        "a name that changed hands is not also a definition change"
+    );
+}
+
+#[tokio::test]
+async fn a_refresh_report_is_sorted_by_name_not_by_contributor() {
+    // The first source offers the later name, so contributor order and name order disagree: a report a
+    // program logs or diffs must be the stable one.
+    let first = Arc::new(Controlled::new("first"));
+    first.serves([says("zeta", "from the first source")]);
+    let second = Arc::new(Controlled::new("second"));
+    second.serves([says("alpha", "from the second source")]);
+    let mut registry = Registry::new();
+    registry.add_source(Arc::clone(&first) as Arc<dyn Source>);
+    registry.add_source(Arc::clone(&second) as Arc<dyn Source>);
+
+    let refresh = registry.refresh().await;
+    assert_eq!(added(&refresh), ["alpha", "zeta"]);
+
+    first.serves(Vec::<Arc<dyn Tool>>::new());
+    second.serves(Vec::<Arc<dyn Tool>>::new());
+    let refresh = registry.refresh().await;
+    assert_eq!(removed(&refresh), ["alpha", "zeta"]);
+}
+
+#[tokio::test]
 async fn a_static_source_answers_on_refresh_and_not_before() {
     // `add_source` connects to nothing, even a source that cannot fail: the seam answers on `refresh`,
     // and a caller that added a list still decides when the next turn reads it.

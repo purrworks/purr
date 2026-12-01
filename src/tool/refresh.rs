@@ -8,14 +8,14 @@
 use crate::Error;
 use crate::message::ToolName;
 
-/// What a refresh changed, and which sources it could not reach.
+/// What a refresh changed, and which sources it could not use.
 ///
 /// Names rather than tools: the caller already holds the definitions through
 /// [`Registry::definitions`](super::Registry::definitions), and a report is something a program logs,
 /// compares and branches on.
 ///
-/// Each list is ordered by contributor and then by name, so two identical refreshing runs produce
-/// identical reports.
+/// Each list is sorted by name, so two identical refreshing runs produce identical reports whatever
+/// order the sources answered in.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Refresh {
     /// Names that appeared.
@@ -29,10 +29,12 @@ pub struct Refresh {
     /// the snapshot still answers to that name. It appears in [`added`](Refresh::added) in the same
     /// report, because what changed is who serves it.
     pub removed: Vec<ToolName>,
-    /// Sources this refresh could not list, with the reason.
+    /// Sources this refresh asked and could not use, with the reason.
     ///
-    /// A failed source keeps serving the tools it served before, so a failure is not a change to what
-    /// the model sees — it is something the caller may want to log, retry later, or show a human.
+    /// Two causes, because both leave the attempt with nothing to serve: the source could not be
+    /// reached, or it answered and its listing was refused because a tool it offered declared a
+    /// capability. A failed source keeps serving the tools it served before, so this is not a change to
+    /// what the model sees — it is something the caller may want to log, retry later, or show a human.
     pub failed: Vec<SourceFailure>,
 }
 
@@ -48,12 +50,12 @@ impl Refresh {
     }
 }
 
-/// One source a refresh could not list.
+/// One source whose listing a refresh could not use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFailure {
     /// The name the source gave.
     pub source: String,
-    /// Why it could not be listed.
+    /// What went wrong: the failure the source returned, or the refusal of a listing it did return.
     pub error: Error,
 }
 
@@ -67,7 +69,8 @@ pub enum Listing {
     Never,
     /// It answered. Which tools it offered is [`SourceStatus::tools`].
     Succeeded,
-    /// It could not be reached. Anything it served before is still being served.
+    /// It was asked and produced nothing usable: it could not be reached, or its listing was refused
+    /// because a tool it offered declared a capability. Anything it served before is still being served.
     Failed(Error),
 }
 

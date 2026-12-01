@@ -63,6 +63,10 @@ pub trait Tool: Send + Sync {
 
     /// The capabilities it will read, by name. Declaring nothing is what makes a tool testable with
     /// no scaffolding at all.
+    ///
+    /// A tool that a [`Source`] lists must declare nothing, because a capability is a handle into this
+    /// process and a tool that answers from somewhere else cannot be given one: the registry refuses
+    /// such a listing rather than narrowing the handle — see [`Source::list`].
     fn needs(&self) -> &'static [&'static str] {
         &[]
     }
@@ -174,13 +178,18 @@ impl Registry {
     /// its own transport and its own runtime already are.
     ///
     /// A source that cannot be listed keeps the tools it served before and is reported in
-    /// [`Refresh::failed`]. A first-time failure serves nothing from it and says so. Either way the
-    /// answer is visible twice: at this call, and in [`status`](Registry::status) until a later refresh
-    /// replaces it — absence is never silent, because a tool that quietly stops existing is a
-    /// conversation that breaks for a reason nobody can see.
+    /// [`Refresh::failed`]. A first-time failure serves nothing from it and says so. A source that
+    /// answered and was refused — a tool it offered declared a capability — lands there the same way,
+    /// because the attempt produced nothing usable: `failed` is about this attempt rather than about
+    /// reachability, and a refusal reported only as a missing tool would be retried as though a retry
+    /// could help. Either way the answer is visible twice: at this call, and in
+    /// [`status`](Registry::status) until a later refresh replaces it — absence is never silent, because
+    /// a tool that quietly stops existing is a conversation that breaks for a reason nobody can see.
     ///
-    /// Two concurrent refreshes both build and the later swap wins, so the values are each computed
-    /// against the snapshot that was serving when it started.
+    /// Two concurrent refreshes both build and the later swap wins, and because each source's answer is
+    /// captured at its own moment, a swap can also put an older listing over a newer one for one source.
+    /// That is left to heal on the next refresh rather than prevented here: ordering two callers who both
+    /// asked is a sequence number kept for a race the caller created.
     pub async fn refresh(&self) -> Refresh {
         // Read before anything is awaited, so the report describes one attempt against one starting
         // point.

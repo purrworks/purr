@@ -84,6 +84,7 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
 tool         Tool · ToolMeta · Registry · Binding
              Capability · CapSet · CapView · Allow
              Source · Static · Refresh · SourceStatus
+             Listing · SourceFailure
 skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources · Warning
              index/   Directory          从 SKILL.md 目录读出的目录册，BM25 排序
                       Live · Refresh     同一份目录册，在读取过程中重建并整体替换
