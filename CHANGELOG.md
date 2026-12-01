@@ -5,6 +5,27 @@ caller has to act on is named with the shape it changed.
 
 ## Unreleased
 
+### Added
+
+- `sandbox::host::local`: the first sandbox host, and the one every build has. `Local` implements
+  `Backend` over `std::process`, so a session is a real OS process: `LocalManager::start` builds the
+  command from `SessionSpec.argv`, sets its working directory and an environment that is only the
+  `EnvPolicy` allow-list plus `EnvPolicy.inject`, and opens the three pipes. `LocalSession` reads the
+  two output streams by cursor, writes and closes its input, terminates the process, and maps an exit
+  code or a signal into `SessionExit`. Output from both streams is ordered by sequence number, a
+  chunk's bytes end on a UTF-8 boundary, and a read waits for output rather than reporting an empty
+  page.
+
+  It confines nothing, and says so: `capabilities()` reports `env_allow_list` and `signal` as `true`
+  and every other dimension as `false`, so `Sandbox::open` refuses a file boundary, a network posture
+  or a resource ceiling at construction instead of running without it. `tty` is `false` too — a pty is
+  a kernel allocation rather than a flag on a pipe — and a session that asks for one is refused with
+  `Unsupported` at `tty`.
+
+  This is the one implementation **not** behind a feature: it needs no crate, so `default = []` still
+  runs a command, and `cargo tree` gains no entry. It blocks the calling thread, which is the price of
+  reaching for nothing outside the standard library: a session is driven from a blocking task.
+
 ### Changed
 
 - The vendor drivers now share one URL-joining rule in `inference::driver::transport`: a base URL's

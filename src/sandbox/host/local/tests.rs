@@ -1,0 +1,582 @@
+//! What the local host promises, asserted against a real process.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "a test asserts, so a panic is how it reports the failure"
+)]
+
+use super::process::boundary;
+use super::*;
+use crate::error::ErrorKind;
+use crate::sandbox::{ExecPolicy, Files, NetMode, NetPolicy, Resources, Sandbox, SessionSpec};
+
+// Named only by the tests that run a program, so they are imported where such a program exists.
+#[cfg(unix)]
+use crate::sandbox::{ExecOptions, ExitReason, OutputChunk, Session, SessionStream};
+
+/// The manager most tests start from: a confine that asks for no boundary at all.
+async fn open() -> Arc<dyn SessionManager> {
+    Sandbox::new(Local::new())
+        .open(&Confine::default())
+        .await
+        .unwrap()
+}
+
+fn spec(id: &str, argv: &[&str]) -> SessionSpec {
+    SessionSpec {
+        id: id.to_owned(),
+        argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
+        stdin: true,
+        ..SessionSpec::default()
+    }
+}
+
+#[tokio::test]
+async fn a_local_backend_cannot_enforce_a_file_boundary() {
+    let sandbox = Sandbox::new(Local::new());
+    let confine = Confine {
+        files: Files::read_only(),
+        ..Confine::default()
+    };
+    let Err(error) = sandbox.open(&confine).await else {
+        panic!("a host with no OS file boundary must refuse one");
+    };
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert!(error.message.contains("file boundary"), "{error}");
+}
+
+#[tokio::test]
+async fn a_local_backend_cannot_enforce_a_read_boundary() {
+    // The failure this guards: a read list is a boundary too, so a host with no OS file boundary that
+    // accepted it would report a confinement while drawing nothing.
+    let sandbox = Sandbox::new(Local::new());
+    let confine = Confine {
+        files: Files {
+            read: vec!["/data".to_owned()],
+            ..Files::default()
+        },
+        ..Confine::default()
+    };
+    let Err(error) = sandbox.open(&confine).await else {
+        panic!("a host with no OS file boundary must refuse a read list");
+    };
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert!(error.message.contains("file boundary"), "{error}");
+}
+
+#[tokio::test]
+async fn a_local_backend_cannot_enforce_a_network_posture() {
+    let sandbox = Sandbox::new(Local::new());
+    let confine = Confine {
+        net: NetPolicy {
+            mode: NetMode::DenyAll,
+            ..NetPolicy::default()
+        },
+        ..Confine::default()
+    };
+    let Err(error) = sandbox.open(&confine).await else {
+        panic!("a host with no OS network boundary must refuse one");
+    };
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert!(error.message.contains("network mode"), "{error}");
+}
+
+#[tokio::test]
+async fn a_local_backend_cannot_enforce_a_deadline() {
+    // The failure this guards: a confine that declares a deadline and a host that keeps no clock is a
+    // session that runs as long as it likes while its configuration says otherwise.
+    let sandbox = Sandbox::new(Local::new());
+    let confine = Confine {
+        exec: ExecPolicy {
+            timeout_millis: Some(1_000),
+            ..ExecPolicy::default()
+        },
+        ..Confine::default()
+    };
+    let Err(error) = sandbox.open(&confine).await else {
+        panic!("a host with no clock must refuse a deadline rather than run past it");
+    };
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("exec.timeout_millis"));
+}
+
+#[tokio::test]
+async fn a_local_backend_cannot_enforce_an_output_cap() {
+    let sandbox = Sandbox::new(Local::new());
+    let confine = Confine {
+        resources: Resources {
+            max_output_bytes: Some(1 << 20),
+            ..Resources::default()
+        },
+        ..Confine::default()
+    };
+    let Err(error) = sandbox.open(&confine).await else {
+        panic!(
+            "a host that keeps every byte must refuse a cap rather than report one it never applied"
+        );
+    };
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("resources.max_output_bytes"));
+}
+
+#[tokio::test]
+async fn a_local_session_asking_for_a_pty_is_refused() {
+    // The failure this guards: a pty that was never allocated looks exactly like a pipe until a
+    // caller tries to resize it or read one merged stream out of it.
+    let manager = open().await;
+    let tty = SessionSpec {
+        tty: true,
+        ..spec("tty", &["/bin/sh", "-c", "true"])
+    };
+    let Err(error) = manager.start(tty).await else {
+        panic!("a host that cannot allocate a pty must refuse one");
+    };
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("tty"));
+}
+
+#[test]
+fn a_chunk_boundary_never_splits_a_character() {
+    assert_eq!(
+        boundary("café".as_bytes()),
+        5,
+        "complete characters are all output"
+    );
+    assert_eq!(boundary(&[0xC3]), 0, "half a character waits for the rest");
+    assert_eq!(boundary(&[b'c', 0xC3]), 1);
+    assert_eq!(
+        boundary(&[0xFF, b'a']),
+        1,
+        "bytes that are not UTF-8 are output too"
+    );
+}
+
+/// The tests that need a program to run.
+///
+/// A Unix shell and `sleep` are programs every Unix has, and naming one is cheaper than a fixture
+/// that compiles a helper binary; the host itself is not Unix-only, so what it does with a process
+/// is asserted where such a process exists.
+#[cfg(unix)]
+mod processes {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::sandbox::EnvPolicy;
+
+    /// Read a session to its end, checking the cursor the whole way.
+    ///
+    /// The cursor is the contract every `read` has to keep, so the assertions live in the helper
+    /// that several tests use rather than in one of them.
+    async fn drain(session: &dyn Session) -> Vec<OutputChunk> {
+        let mut chunks: Vec<OutputChunk> = Vec::new();
+        let mut cursor = 0;
+        loop {
+            let page = session.read(cursor, 4096).await.unwrap();
+            if page.chunks.is_empty() {
+                assert!(page.eof, "a page with no chunks is the end of the output");
+                break;
+            }
+            for (offset, chunk) in page.chunks.iter().enumerate() {
+                assert_eq!(
+                    chunk.seq,
+                    cursor + offset as u64,
+                    "a page continues at the cursor: {chunk:?}"
+                );
+            }
+            cursor = page.next_seq;
+            chunks.extend(page.chunks);
+            if page.eof {
+                break;
+            }
+        }
+        chunks
+    }
+
+    /// The bytes one stream produced, in order.
+    fn text(chunks: &[OutputChunk], stream: SessionStream) -> Vec<u8> {
+        chunks
+            .iter()
+            .filter(|chunk| chunk.stream == stream)
+            .flat_map(|chunk| chunk.bytes.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_local_manager_refuses_a_session_it_cannot_start() {
+        let manager = open().await;
+        let Err(error) = manager.start(SessionSpec::default()).await else {
+            panic!("a session with no command must be refused");
+        };
+        assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("argv"));
+
+        let running = manager
+            .start(spec("once", &["/bin/sleep", "30"]))
+            .await
+            .unwrap();
+        let Err(error) = manager.start(spec("once", &["/bin/sleep", "30"])).await else {
+            panic!("an id already in the table must be refused");
+        };
+        assert_eq!(error.kind, ErrorKind::Conflict, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("id"));
+
+        // A spec that asked for no input side has none, rather than a `write` that reports success
+        // into nothing.
+        let quiet = manager
+            .start(SessionSpec {
+                stdin: false,
+                ..spec("quiet", &["/bin/sleep", "30"])
+            })
+            .await
+            .unwrap();
+        let Err(error) = quiet.write(b"x").await else {
+            panic!("a session with no input side must refuse a write");
+        };
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+
+        quiet.close().await.unwrap();
+        running.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_local_session_that_asks_for_a_bound_is_refused() {
+        // The failure this guards: an option nothing reads is a bound the caller believes it set, and
+        // a session that runs past it looks exactly like one that kept it.
+        let manager = open().await;
+        let asked = |resources: Resources| ExecOptions {
+            resources,
+            ..ExecOptions::default()
+        };
+        let cases = [
+            (
+                "options.timeout_millis",
+                ExecOptions {
+                    timeout_millis: Some(1_000),
+                    ..ExecOptions::default()
+                },
+            ),
+            (
+                "options.stdin",
+                ExecOptions {
+                    stdin: Some(b"early".to_vec()),
+                    ..ExecOptions::default()
+                },
+            ),
+            (
+                "options.resources.cpu_millicores",
+                asked(Resources {
+                    cpu_millicores: 500,
+                    ..Resources::default()
+                }),
+            ),
+            (
+                "options.resources.memory_bytes",
+                asked(Resources {
+                    memory_bytes: Some(1 << 30),
+                    ..Resources::default()
+                }),
+            ),
+            (
+                "options.resources.disk_bytes",
+                asked(Resources {
+                    disk_bytes: Some(1 << 30),
+                    ..Resources::default()
+                }),
+            ),
+            (
+                "options.resources.max_output_bytes",
+                asked(Resources {
+                    max_output_bytes: Some(1 << 20),
+                    ..Resources::default()
+                }),
+            ),
+        ];
+
+        for (field, options) in cases {
+            let refused = manager
+                .start(SessionSpec {
+                    options,
+                    ..spec("bound", &["/bin/sleep", "30"])
+                })
+                .await;
+            let Err(error) = refused else {
+                panic!("this host cannot keep {field}, so it must refuse the session");
+            };
+            assert_eq!(error.kind, ErrorKind::Unsupported, "{field}: {error:?}");
+            assert_eq!(error.field.as_deref(), Some(field), "{field}: {error:?}");
+        }
+        assert!(
+            manager.list().await.unwrap().is_empty(),
+            "a refused session must leave no process behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_backend_can_enforce_an_environment_allow_list() {
+        let mut inject = BTreeMap::new();
+        inject.insert("PURR_KIT_INJECTED".to_owned(), "yes".to_owned());
+        let confine = Confine {
+            env: EnvPolicy {
+                allow: vec!["HOME".to_owned()],
+                inject,
+            },
+            ..Confine::default()
+        };
+        let manager = Sandbox::new(Local::new()).open(&confine).await.unwrap();
+        let session = manager.start(spec("env", &["/usr/bin/env"])).await.unwrap();
+        let (_, output) = session.collect().await.unwrap();
+
+        let printed = String::from_utf8(text(&output.chunks, SessionStream::Stdout)).unwrap();
+        let names: Vec<&str> = printed
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+            .collect();
+        // A test that read no environment at all would pass the loop below for the wrong reason.
+        assert!(names.contains(&"PURR_KIT_INJECTED"), "{printed}");
+        assert!(names.contains(&"HOME"), "{printed}");
+        let home = std::env::var("HOME").unwrap();
+        assert!(
+            printed.contains(&format!("HOME={home}")),
+            "a listed variable is passed through: {printed}"
+        );
+        for name in &names {
+            assert!(
+                *name == "HOME" || *name == "PURR_KIT_INJECTED",
+                "{name} is not on the allow-list, so the child must not see it:\n{printed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_session_reads_output_in_order() {
+        let manager = open().await;
+        let session = manager
+            .start(spec(
+                "order",
+                &[
+                    "/bin/sh",
+                    "-c",
+                    "printf first; printf second; printf third >&2",
+                ],
+            ))
+            .await
+            .unwrap();
+        let chunks = drain(session.as_ref()).await;
+
+        assert!(chunks.len() >= 2, "both streams are reported: {chunks:?}");
+        assert_eq!(
+            chunks[0].seq, 0,
+            "output starts at the beginning: {chunks:?}"
+        );
+        assert_eq!(
+            text(&chunks, SessionStream::Stdout),
+            b"firstsecond".to_vec(),
+            "one stream arrives in the order it was written"
+        );
+        assert_eq!(
+            text(&chunks, SessionStream::Stderr),
+            b"third".to_vec(),
+            "a chunk says which stream it came from"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_session_can_be_terminated() {
+        let manager = open().await;
+        let session = manager
+            .start(spec("sleep", &["/bin/sleep", "30"]))
+            .await
+            .unwrap();
+        session.terminate().await.unwrap();
+        let exit = session.wait().await.unwrap();
+        assert_eq!(exit.reason, ExitReason::Terminated, "{exit:?}");
+        assert_eq!(exit.code, None);
+        assert_eq!(exit.signal, Some(9), "SIGKILL is what this host sends");
+    }
+
+    /// Drive one blocking call to completion on a thread of its own.
+    ///
+    /// This host's methods block, so a current-thread runtime is enough: such a test needs a thread
+    /// parked inside the call, not an executor another task can be awaited on.
+    fn run_blocking<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[tokio::test]
+    async fn a_local_session_can_be_written_to() {
+        let manager = open().await;
+        let session = manager.start(spec("cat", &["/bin/cat"])).await.unwrap();
+        session.write(b"hello\n").await.unwrap();
+        session.close_input().await.unwrap();
+        let (exit, output) = session.collect().await.unwrap();
+        assert_eq!(
+            text(&output.chunks, SessionStream::Stdout),
+            b"hello\n".to_vec(),
+            "stdin reached the process"
+        );
+        assert_eq!(exit.reason, ExitReason::Exited, "{exit:?}");
+        assert_eq!(exit.code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_write_after_the_input_is_closed_is_a_conflict() {
+        // The failure this guards: a session that did have an input side reporting "no input side"
+        // reads as a feature the spec never asked for, so a caller cannot tell it closed the pipe
+        // itself.
+        let manager = open().await;
+        let session = manager.start(spec("closed", &["/bin/cat"])).await.unwrap();
+        session.close_input().await.unwrap();
+        let Err(error) = session.write(b"late").await else {
+            panic!("a write into a closed input must be refused");
+        };
+        assert_eq!(error.kind, ErrorKind::Conflict, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("stdin"));
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_local_manager_can_list_sessions() {
+        let manager = open().await;
+        let _first = manager
+            .start(spec("first", &["/bin/sleep", "30"]))
+            .await
+            .unwrap();
+        let _second = manager
+            .start(spec("second", &["/bin/sleep", "30"]))
+            .await
+            .unwrap();
+
+        let listed = manager.list().await.unwrap();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        let ids: Vec<&str> = listed.iter().map(|info| info.id.as_str()).collect();
+        assert_eq!(ids, vec!["first", "second"]);
+        assert_eq!(
+            listed[0].argv,
+            vec!["/bin/sleep".to_owned(), "30".to_owned()]
+        );
+        for info in &listed {
+            assert!(info.running, "{info:?}");
+            assert!(info.pid.is_some(), "{info:?}");
+            assert!(info.exit.is_none(), "{info:?}");
+        }
+        manager.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_local_manager_can_close_all_sessions() {
+        let manager = open().await;
+        let session = manager
+            .start(spec("sleep", &["/bin/sleep", "30"]))
+            .await
+            .unwrap();
+
+        manager.close().await.unwrap();
+        manager.close().await.unwrap();
+
+        assert!(
+            manager.list().await.unwrap().is_empty(),
+            "a closed manager sees inside no boundary"
+        );
+        let exit = session.wait().await.unwrap();
+        assert_eq!(
+            exit.reason,
+            ExitReason::Terminated,
+            "close ended the process the session still described: {exit:?}"
+        );
+        let Err(error) = manager.start(spec("late", &["/bin/sleep", "30"])).await else {
+            panic!("a closed manager must refuse a session");
+        };
+        assert_eq!(error.kind, ErrorKind::Conflict, "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_start_after_close_is_refused_under_the_table_lock() {
+        // The failure this guards: a `start` that reads the flag before the table's lock inserts into
+        // a table `close` has cleared, and the process it leaves runs inside no boundary at all.
+        let manager = open().await;
+        let session = manager
+            .start(spec("first", &["/bin/sleep", "30"]))
+            .await
+            .unwrap();
+        manager.close().await.unwrap();
+        session.wait().await.unwrap();
+
+        let Err(error) = manager.start(spec("late", &["/bin/sleep", "30"])).await else {
+            panic!("a boundary that has been released must refuse a session");
+        };
+        assert_eq!(error.kind, ErrorKind::Conflict, "{error:?}");
+        assert_eq!(
+            error.field, None,
+            "nothing about the request is wrong: the boundary is gone"
+        );
+    }
+
+    #[test]
+    fn a_close_ends_a_session_whose_input_is_blocked() {
+        // The failure this guards: `write` holds the input lock until the pipe drains, so a `close`
+        // that closed the input before ending the process waits for a child that never reads.
+        let manager = run_blocking(open());
+        let session: Arc<dyn Session> = Arc::from(
+            run_blocking(manager.start(spec("blocked", &["/bin/sleep", "1000"]))).unwrap(),
+        );
+
+        let writer = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || {
+                // More than a pipe buffer, so the write parks inside `write_all` instead of returning.
+                run_blocking(session.write(&vec![b'x'; 1 << 20]))
+            })
+        };
+        // Let the write reach the pipe, so `close` meets a writer that is already parked.
+        std::thread::sleep(Duration::from_millis(200));
+
+        let (sent, received) = std::sync::mpsc::channel();
+        {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || {
+                let _ = sent.send(run_blocking(session.close()));
+            });
+        }
+        let closed = received.recv_timeout(Duration::from_secs(5));
+        assert!(
+            closed.is_ok(),
+            "close must end the process rather than wait behind a blocked writer"
+        );
+        closed.unwrap().unwrap();
+
+        let Err(error) = writer.join().unwrap() else {
+            panic!("a write into an ended process has nowhere to go");
+        };
+        assert_eq!(error.kind, ErrorKind::Conflict, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("stdin"));
+        assert!(
+            error.message.contains("process has ended"),
+            "the writer was parked in the pipe, not turned away before it: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_session_can_be_closed() {
+        let manager = open().await;
+        let session = manager
+            .start(spec("sleep", &["/bin/sleep", "30"]))
+            .await
+            .unwrap();
+        session.close().await.unwrap();
+        session.close().await.unwrap();
+        let exit = session.wait().await.unwrap();
+        assert_eq!(
+            exit.reason,
+            ExitReason::Terminated,
+            "a handle that outlived its process would leak one: {exit:?}"
+        );
+        assert!(
+            manager.list().await.unwrap()[0].exit.is_some(),
+            "the manager sees the exit the handle produced"
+        );
+    }
+}

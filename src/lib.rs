@@ -11,14 +11,17 @@
 //! | [`inference::driver`] | Vendors, over a network, with one credential shape, one configuration shape, one model-reference rule, one URL-joining rule and one transport rule shared above them. Two ship: `openai` and `anthropic`, each behind its own feature. |
 //! | [`tool`] | Tool definitions in execution, the capabilities a tool declares, and a registry. |
 //! | [`sandbox`] | Four independent boundary dimensions, and what a backend can enforce. |
+//! | [`sandbox::host`] | Platforms. One ships: `local`, which starts a real process, gives it an allow-listed environment, and confines nothing — and declares that rather than pretending. |
 //! | [`skill`] | Instructions with a name, one line, and a path to the body. |
 //!
 //! What is absent is as deliberate as what is present. There is no loop, no storage and no session:
 //! the application owns the conversation and decides when to call a model or run a tool. An
 //! implementation of a seam — a driver, a sandbox host, a skill index — is a feature a caller enables,
 //! so a build that enables none of them carries no vendor interface at all. `openai` and `anthropic`
-//! are such features, and each carries the routes its own vendor serves. `docs/architecture.md`
-//! states the rules that decide where a type lives.
+//! are such features, and each carries the routes its own vendor serves. `sandbox::host::local` is the
+//! one exception, and it is an exception because it costs nothing: it needs no crate, so every build
+//! has it, and a feature for code that arrives for free would be a name to write down for no answer.
+//! `docs/architecture.md` states the rules that decide where a type lives.
 
 pub mod error;
 pub mod inference;

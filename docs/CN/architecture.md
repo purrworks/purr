@@ -37,11 +37,11 @@ anthropic = ["dep:reqwest", "dep:eventsource-stream", "dep:futures-util", "dep:b
 实现在它服务的能力**内部**，每个能力一个子目录——因为读者就是去那里找，也因为一个驱动和一个
 沙箱宿主彼此无话可说：
 
-| 目录                | 绑定什么           | 例子                         |
-| ------------------- | ------------------ | ---------------------------- |
-| `inference/driver/` | 供应商，经过网络   | 某个模型供应商的 HTTP 客户端 |
-| `sandbox/host/`     | 平台，经过操作系统 | 一种内核沙箱机制             |
-| `skill/index/`      | 指令存放的地方     | 一个装着 `SKILL.md` 的目录   |
+| 目录                | 绑定什么           | 例子                                    |
+| ------------------- | ------------------ | --------------------------------------- |
+| `inference/driver/` | 供应商，经过网络   | 某个模型供应商的 HTTP 客户端            |
+| `sandbox/host/`     | 平台，经过操作系统 | `local`：本机的一个进程，不限制任何东西 |
+| `skill/index/`      | 指令存放的地方     | 一个装着 `SKILL.md` 的目录              |
 
 `tool/` 没有这样的目录。工具是应用自己的代码——工具**就是**这个——所以这个 crate 只提供执行一个
 工具的机制，一个工具都不提供。
@@ -72,6 +72,7 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
              SessionSpec · Resources · Files · NetPolicy · EnvPolicy
              SessionManager · Session
              Backend · Sandbox
+             host/    Local              本机的一个进程，不限制任何东西
 tool         Tool · ToolMeta · Registry · Binding
              Capability · CapSet · CapView · Allow
 skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources · Warning
@@ -224,7 +225,8 @@ trait。
 | `serde_json`  | `ToolArguments` 要保留模型发来的字节。                                                                                                              |
 | `async-trait` | 在固定的工具链上，trait 里的 `async fn` 不是对象安全的，而 `Provider` 必须持有 `dyn Generator`；替代方案是在每个驱动里手写 `Pin<Box<dyn Future>>`。 |
 
-实现自己的依赖单独一行，藏在 feature 后面；`dep:` 让没启用的实现根本不在依赖图里：
+实现自己的依赖单独一行，藏在 feature 后面；`dep:` 让没启用的实现根本不在依赖图里。`local` 没有
+这样的行，因为它没有任何 crate：`std::process` 是标准库，没有需要打开的东西。
 
 | Feature               | Crate                | 为什么                                                                                                                                         |
 | --------------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -239,10 +241,13 @@ trait。
 feature 以 `dep:` 指名，这样就没有哪个能躺在 manifest 里无人可达。
 
 `tokio` 只是开发依赖，用于 `#[tokio::test]`。其余的依赖都随实现而来，由一个 feature 指名，
-只有开启那个 feature 时才编译。
+只有开启那个 feature 时才编译——`sandbox/host/local/` 是唯一的例外，它不碰标准库之外的东西，
+所以永远都在。
 
-缺少某个实现不是疏忽。一个什么都限制不了的进程宿主，不会以 `sandbox` 之名发布，因为读到这个名字
-的调用方会相信边界存在；宿主只在它能做到自己声称的事情、并且是在它声称的平台上时出现。
+缺少某个实现不是疏忽，已经有的这一个的形状也不是。`local` 是进程宿主，不是沙箱：它守不住的
+每一条边界都声明为 `false`，所以 `Sandbox::open` 会拒绝一个它只能假装enforce的边界。宿主只在它能
+做到自己声称的事情、并且是在它声称的平台上时出现；`local` 这个名字既说明了是哪个平台，也说明了
+它不做什么。
 
 **`utils` 模块。** 不存在这个模块。没有判断什么该放进去的标准，也就什么都挡不住。小工具
 跟着它服务的类型走。
@@ -282,6 +287,13 @@ seam 是**进程会话**，不是一次性调用：后端实现"启动、按游�
 一个后端实例服务一个边界，并声明它实际能enforce什么。调用方在打开任何东西之前，先拿边界去比对
 这个声明，所以机制守不住的边界会被当场拒绝，而不是在背后降级：一条被悄悄忽略的策略，看起来和
 一条被执行的策略完全一样。
+
+目前带着一个宿主：`sandbox::host::local`，而它的价值恰恰在于它声明了什么。它启动一个真实进程，
+设置工作目录和一份白名单环境变量，按游标读两条输出流，写它的输入，也能杀掉它。它把
+`env_allow_list` 和 `signal` 报成 `true`，每一条限制维度报成 `false`，`tty` 也报成 `false`：
+pseudo-terminal 是内核的一次分配，不是管道上的一个开关，所以要求 pty 的会话会被拒绝，而不是
+拿一根管道冒充终端。文件边界、网络姿态以及内存、CPU、磁盘上限在声明边界的地方就被拒绝，
+所以调用方可以跑一条命令，并且不会误以为它被关住了。
 
 ## 工具
 

@@ -45,11 +45,11 @@ Implementations live **inside the capability they serve**, in one subdirectory e
 because that is where a reader looks for them and because a driver and a sandbox host
 have nothing to say to each other:
 
-| Directory           | What it binds to                         | Example                               |
-| ------------------- | ---------------------------------------- | ------------------------------------- |
-| `inference/driver/` | a vendor, over a network                 | an HTTP client for one model provider |
-| `sandbox/host/`     | a platform, through the operating system | a kernel sandbox mechanism            |
-| `skill/index/`      | a place instructions are stored          | a directory of `SKILL.md` files       |
+| Directory           | What it binds to                         | Example                                                 |
+| ------------------- | ---------------------------------------- | ------------------------------------------------------- |
+| `inference/driver/` | a vendor, over a network                 | an HTTP client for one model provider                   |
+| `sandbox/host/`     | a platform, through the operating system | `local`: a process on this machine, confined by nothing |
+| `skill/index/`      | a place instructions are stored          | a directory of `SKILL.md` files                         |
 
 `tool/` has no such directory. Tools are the application's own code — that is what a
 tool _is_ — so this crate ships the mechanism that runs one and no tool at all.
@@ -82,6 +82,7 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
              SessionSpec · Resources · Files · NetPolicy · EnvPolicy
              SessionManager · Session
              Backend · Sandbox
+             host/    Local              a process on this machine, confined by nothing
 tool         Tool · ToolMeta · Registry · Binding
              Capability · CapSet · CapView · Allow
 skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources · Warning
@@ -89,8 +90,8 @@ skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources �
                       Live · Refresh     the same, rebuilt and swapped while it is being read
 ```
 
-Implementations sit in the capability they serve, behind a feature, and each one names only the
-routes it actually answers. `Auth`, `config`, `frames`, `model` and `transport` sit above the vendor
+Implementations sit in the capability they serve, and each one names only the routes it actually
+answers. `Auth`, `config`, `frames`, `model` and `transport` sit above the vendor
 line: a header name belongs to the credential rather than to the host that receives it, while the
 configuration shape, stream loop, model-reference rule, URL joining and HTTP rules do not change with
 the vendor.
@@ -109,14 +110,23 @@ inference/driver/    Auth              a credential shape: a bearer token, or a 
                      transport         one URL-joining, HTTP client, deadline, response-header and failure rule
                      openai            text (whole or streamed), images, speech, transcription, embeddings, decisions
                      anthropic         one conversation, whole or streamed: prose, tool calls, thinking
+sandbox/host/        local             a process on this machine, with no boundary around it
 ```
 
-Three implementations ship today: the directory index, and two vendor drivers. `openai` and `anthropic`
-are one vendor each, and each directory grows one route at a time; the routes a driver does not carry
-are absent from its option types, not stubbed behind them. `sandbox/host/` stays
-named because that is where a host goes when one is written: a tree that listed `seatbelt` would
-send a reader to enable a feature that does not exist, which is the failure a document about a tree
-nobody has always causes.
+Four implementations ship today: the directory index, two vendor drivers, and one sandbox host.
+`openai` and `anthropic` are one vendor each, and each directory grows one route at a time; the routes
+a driver does not carry are absent from its option types, not stubbed behind them. `local` starts a
+real process, passes it an allow-listed environment, reads its two streams by cursor, writes to its
+input and kills it; it refuses a pty, a file boundary, a network posture and a resource ceiling,
+because it can keep none of them. It is the one implementation **not** behind a feature: it needs no
+crate, so a build that enables nothing can still run a command, and a feature for code that costs
+nothing would be a name a caller has to write down for no answer. A host that brings something with it
+— a kernel mechanism, a container, a remote machine — is a feature, because that thing is not the
+standard library.
+
+A directory names what it has rather than what it might: a tree that listed `seatbelt` would send a
+reader to enable a feature that does not exist, which is the failure a document about a tree nobody
+has always causes.
 
 Dependencies point one way:
 
@@ -273,8 +283,9 @@ Always present, and three is the whole list:
 | `serde_json`  | `ToolArguments` keeps the bytes a model sent.                                                                                                                           |
 | `async-trait` | An `async fn` in a trait is not object-safe on the pinned toolchain, and `Provider` holds a `dyn Generator`; the alternative is `Pin<Box<dyn Future>>` in every driver. |
 
-An implementation adds its own row, behind a feature, and `dep:` keeps an implementation that is not
-enabled out of the dependency graph entirely:
+An implementation that needs a crate adds its own row here, behind a feature, and `dep:` keeps an
+implementation that is not enabled out of the dependency graph entirely. `local` has no row because it
+has no crate: `std::process` is the standard library, so there is nothing to turn on.
 
 | Feature               | Crate                | Why                                                                                                                                                                                        |
 | --------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -290,12 +301,14 @@ and every optional dependency must be named by a feature as `dep:`, so none can 
 unreachable.
 
 `tokio` is also a development dependency for `#[tokio::test]`. Anything else arrives with an
-implementation, is named by a feature, and is compiled only when that feature is on.
+implementation, is named by a feature, and is compiled only when that feature is on — except in
+`sandbox/host/local/`, which reaches for nothing outside the standard library and so arrives always.
 
-The absence of an implementation is not an oversight. A process host that cannot
-confine anything is not shipped under the name `sandbox`, because a caller who reads
-the name would believe the boundary is there; a host appears when it can enforce what
-it claims, on the platform it claims it for.
+The absence of an implementation is not an oversight, and neither is the shape of the one that is
+here. `local` is a process host, not a sandbox: it declares every boundary it cannot keep as `false`,
+and `Sandbox::open` therefore refuses a confinement it would only pretend to enforce. A host appears
+when it can enforce what it claims, on the platform it claims it for; the name `local` says which
+platform and says what it does not do.
 
 **A `utils` module.** No such module exists. There is no rule for what would
 belong in it, so nothing could be kept out. Small helpers stay with the type they
@@ -348,6 +361,16 @@ downgraded behind the caller's back: a policy that is quietly ignored looks exac
 like one that is enforced. The check lives in the sandbox rather than in each
 backend, because a mechanism that forgot to ask would be indistinguishable from one
 that asked and passed.
+
+One host ships, `sandbox::host::local`, and what it declares is the point of it. It
+starts a real process, sets its working directory and an allow-listed environment,
+reads the two output streams by cursor, writes its input and kills it. It reports
+`env_allow_list` and `signal` as `true`, every confinement dimension as `false`, and
+`tty` as `false`: a pty is a kernel allocation, not a flag on a pipe, so a session that
+asks for one is refused instead of being handed a pipe called a terminal. A file
+boundary, a network posture and a memory, CPU or disk ceiling are refused where the
+confinement is declared, which means a caller can run a command and cannot believe it
+is contained.
 
 ## Tools
 
