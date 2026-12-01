@@ -984,26 +984,26 @@ mod processes {
         // A command may print without limit, so the log keeps the newest output rather than all of it:
         // the room is the confine's cap, and the page says where the output a caller can still read
         // begins. A log that grew with its command would make the host's memory a property of whatever
-        // it was asked to run.
+        // it was asked to run. Sixteen kilobytes against a four-kilobyte cap, so more than one chunk is
+        // filled and the drop is something the page can name.
         let manager = Sandbox::new(Local::new())
             .open(&Confine {
                 resources: Resources {
-                    max_output_bytes: Some(64),
+                    max_output_bytes: Some(4096),
                     ..Resources::default()
                 },
                 ..Confine::default()
             })
             .await
             .unwrap();
-        // One chunk per line, because each write is flushed by the shell before the sleep: the pump
-        // reads what is there, and a single `write` of every line would arrive as one chunk that fits.
         let session = manager
             .start(spec(
                 "chatty",
                 &[
                     "/bin/sh",
                     "-c",
-                    "i=0; while [ $i -lt 40 ]; do echo a; sleep 0.02; i=$((i+1)); done",
+                    "i=0; while [ $i -lt 400 ]; do echo 0123456789012345678901234567890123456789; \
+                     i=$((i+1)); done",
                 ],
             ))
             .await
@@ -1030,12 +1030,12 @@ mod processes {
         );
         let held: usize = page.chunks.iter().map(|chunk| chunk.bytes.len()).sum();
         assert!(
-            held <= 64 + 2,
-            "the log kept {held} bytes under a 64-byte cap: {page:?}"
+            held <= 4096,
+            "the log kept {held} bytes under a 4096-byte cap: {page:?}"
         );
         assert!(
-            page.chunks.len() < 40,
-            "output was kept past the cap: {page:?}"
+            page.next_seq > dropped,
+            "the drop is observable only if the cursor is past chunks that are gone: {page:?}"
         );
         manager.close().await.unwrap();
     }

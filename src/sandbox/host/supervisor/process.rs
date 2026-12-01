@@ -12,7 +12,7 @@ use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, mpsc};
 use tokio::time::Instant;
 
 use super::exit::exit_of;
-use super::log::Log;
+use super::log::{CHUNK_BYTES, Log};
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{SessionExit, SessionOutput, SessionStream};
 
@@ -25,9 +25,6 @@ use crate::sandbox::{SessionExit, SessionOutput, SessionStream};
 /// alternative — trusting the first observation — is how a clean session was reported as a lost tail
 /// under load.
 const TAIL_GRACE: Duration = Duration::from_millis(500);
-
-/// How much one read takes off a pipe, and so the largest chunk a page can carry.
-const CHUNK_BYTES: usize = 8 * 1024;
 
 /// What every handle on one process shares.
 pub(super) struct Run {
@@ -126,7 +123,7 @@ impl Run {
         loop {
             let abandoned = self.abandoned.load(Ordering::SeqCst);
             let (page, in_flight) = {
-                let log = self.lock_log()?;
+                let mut log = self.lock_log()?;
                 (
                     log.page(after_seq, max_bytes, abandoned),
                     self.bytes_in_flight(&log),

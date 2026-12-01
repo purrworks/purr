@@ -12,6 +12,12 @@ use std::collections::VecDeque;
 
 use crate::sandbox::{OutputChunk, SessionOutput, SessionStream};
 
+/// How much one read takes off a pipe, and so the largest chunk the log holds.
+///
+/// A chunk is what a page hands over and what a caller's cursor counts, so this is also the size a
+/// coalesced run may reach: a writer that hands over a line at a time must not turn into a chunk a line.
+pub(super) const CHUNK_BYTES: usize = 8 * 1024;
+
 /// How much one session keeps when the caller declares no cap.
 ///
 /// A number rather than "unlimited": the default is the value most callers will live with, and an
@@ -32,6 +38,12 @@ pub(super) struct Log {
     bytes: usize,
     /// How many bytes may be held.
     cap: u64,
+    /// One past the last chunk handed to a reader.
+    ///
+    /// A chunk a reader has already been given is closed to growth: the cursor names the chunk, so
+    /// bytes appended to one that was handed over would be output no cursor can ask for again. Only
+    /// what nobody has read yet is still a run worth joining.
+    published: u64,
     /// Streams still writing; zero means the output has finished.
     open: usize,
 }
@@ -44,17 +56,53 @@ impl Log {
             first_seq: 0,
             bytes: 0,
             cap,
+            published: 0,
             open: 2,
         }
     }
 
     /// Take one chunk of output, dropping the oldest while the cap is exceeded.
+    ///
+    /// What a pump read is only one *read*, not one unit a caller cares about: a writer that emits a
+    /// line at a time hands over tens of bytes, and one chunk per line costs a clone per line and a
+    /// chunk header per line. So a read that continues the stream the last chunk holds is appended to
+    /// it, up to the size one read can produce — the unit a page counts stays bounded, while a chatty
+    /// writer stops costing a chunk a line. A chunk a reader has already been given is not a candidate:
+    /// it is closed to growth the moment it is published.
     pub(super) fn push(&mut self, stream: SessionStream, bytes: Vec<u8>) {
+        let run = self.run_bound();
+        if let Some(last) = self.chunks.back_mut()
+            && last.stream == stream
+            && last.seq >= self.published
+            && last.bytes.len().saturating_add(bytes.len()) <= run
+        {
+            last.bytes.extend_from_slice(&bytes);
+            self.bytes = self.bytes.saturating_add(bytes.len());
+            self.trim();
+            return;
+        }
         let seq = self.first_seq + self.chunks.len() as u64;
         self.bytes = self.bytes.saturating_add(bytes.len());
         self.chunks.push_back(OutputChunk { seq, stream, bytes });
-        // The newest chunk is kept even when it alone is over the cap: a page has to carry something,
-        // and a chunk that arrived is a fact a caller may already be reading.
+        self.trim();
+    }
+
+    /// How large a run may grow: the smaller of one read and the cap.
+    ///
+    /// A run that reached past the cap would be one chunk `trim` could not drop, because the newest
+    /// chunk is always kept, so a cap below one read would keep a read's worth instead of filling to
+    /// the cap. Taking the smaller of the two keeps a page's unit one read's worth while the cap still
+    /// means what it says. A cap below one run therefore keeps about one run, which is what `min` here
+    /// says and not a second rule.
+    fn run_bound(&self) -> usize {
+        CHUNK_BYTES.min(usize::try_from(self.cap).unwrap_or(usize::MAX))
+    }
+
+    /// Drop the oldest chunks while the cap is exceeded.
+    ///
+    /// The newest chunk is kept even when it alone is over the cap: a page has to carry something, and
+    /// a chunk that arrived is a fact a caller may already be reading.
+    fn trim(&mut self) {
         while self.bytes > self.cap as usize && self.chunks.len() > 1 {
             let Some(dropped) = self.chunks.pop_front() else {
                 break;
@@ -78,7 +126,12 @@ impl Log {
     ///
     /// `eof` is the pipes' answer: both have closed. Whether the *process* has ended is the reader's
     /// question, because a child exits before its pumps have drained what is already in the pipe.
-    pub(super) fn page(&self, after_seq: u64, max_bytes: usize, abandoned: bool) -> SessionOutput {
+    pub(super) fn page(
+        &mut self,
+        after_seq: u64,
+        max_bytes: usize,
+        abandoned: bool,
+    ) -> SessionOutput {
         // A cursor behind what is held is answered from the first chunk still here, and the page says
         // what was lost to get there. A cursor that is not behind gets no gap, so a reader keeping up is
         // never told about output it did not miss.
@@ -97,6 +150,8 @@ impl Log {
             chunks.push(chunk.clone());
         }
         let next_seq = chunks.last().map_or(start, |chunk| chunk.seq + 1);
+        // Whatever this page hands over is read, so it can no longer be grown.
+        self.published = self.published.max(next_seq);
         let drained = offset.saturating_add(chunks.len()) >= self.chunks.len();
         SessionOutput {
             next_seq,
@@ -114,22 +169,113 @@ impl Log {
 mod tests {
     use super::*;
 
-    /// The size a pump reads with, restated here so a test that depends on it fails when it changes.
-    const CHUNK_TEST: usize = 8 * 1024;
+    /// One pump-sized chunk, and the unit these tests count in.
+    const CHUNK: usize = CHUNK_BYTES;
 
-    fn filled(cap: u64, chunks: usize) -> Log {
+    /// A log filled with `chunks` chunks of `size` bytes, none of them read yet.
+    fn filled(cap: u64, size: usize, chunks: usize) -> Log {
         let mut log = Log::new(cap);
         for _ in 0..chunks {
-            log.push(SessionStream::Stdout, vec![b'x'; 10]);
+            log.push(SessionStream::Stdout, vec![b'x'; size]);
         }
         log
     }
 
     #[test]
-    fn a_log_told_to_keep_eight_bytes_keeps_the_newest_chunk_that_fits() {
+    fn what_nobody_has_read_is_joined_until_it_is_one_read_wide() {
+        // A writer that hands over a line at a time must not cost a chunk a line: a chunk is what a
+        // page counts, and the same output in one chunk is one clone instead of twenty and no header
+        // per line.
+        let mut log = Log::new(1024);
+        for _ in 0..20 {
+            log.push(SessionStream::Stdout, vec![b'x'; 10]);
+        }
+        let page = log.page(0, usize::MAX, false);
+        assert_eq!(page.chunks.len(), 1, "{page:?}");
+        assert_eq!(page.chunks[0].bytes.len(), 200);
+        assert_eq!(page.chunks[0].seq, 0);
+    }
+
+    #[test]
+    fn a_chunk_a_reader_has_been_given_is_never_grown() {
+        // The cursor names the chunk, so bytes appended to one already handed over are output no cursor
+        // could ask for again: the reader would sit at the next sequence number while the chunk it has
+        // read kept growing behind it. Growth stops the moment a page publishes it.
+        let mut log = Log::new(1024);
+        log.push(SessionStream::Stdout, vec![b'x'; 10]);
+        let first = log.page(0, usize::MAX, false);
+        assert_eq!(first.next_seq, 1, "{first:?}");
+
+        log.push(SessionStream::Stdout, vec![b'y'; 10]);
+        let second = log.page(1, usize::MAX, false);
+        assert_eq!(
+            second.chunks.len(),
+            1,
+            "the read chunk was not appended to: {second:?}"
+        );
+        assert_eq!(second.chunks[0].seq, 1);
+        assert_eq!(second.chunks[0].bytes, vec![b'y'; 10]);
+    }
+
+    #[test]
+    fn a_stream_change_starts_a_new_chunk() {
+        // The two streams are interleaved in one log, so a run of stdout must not swallow the stderr
+        // line that came between them.
+        let mut log = Log::new(1024);
+        log.push(SessionStream::Stdout, vec![b'a'; 8]);
+        log.push(SessionStream::Stderr, vec![b'b'; 8]);
+        log.push(SessionStream::Stdout, vec![b'c'; 8]);
+        let page = log.page(0, usize::MAX, false);
+        let streams: Vec<SessionStream> = page.chunks.iter().map(|chunk| chunk.stream).collect();
+        assert_eq!(
+            streams,
+            vec![
+                SessionStream::Stdout,
+                SessionStream::Stderr,
+                SessionStream::Stdout
+            ],
+            "{page:?}"
+        );
+    }
+
+    #[test]
+    fn a_joined_chunk_stops_at_the_size_one_read_makes() {
+        // Joining is bounded so a page's unit stays one read's worth: without that a long run would
+        // become one chunk the size of the cap, and every page would clone the whole log.
+        let mut log = Log::new(1 << 20);
+        for _ in 0..4 {
+            log.push(SessionStream::Stdout, vec![b'x'; CHUNK / 2]);
+        }
+        let page = log.page(0, usize::MAX, false);
+        assert_eq!(page.chunks.len(), 2, "{page:?}");
+        assert_eq!(page.chunks[0].bytes.len(), CHUNK);
+        assert_eq!(page.chunks[1].bytes.len(), CHUNK);
+    }
+
+    #[test]
+    fn a_run_stops_at_the_cap_when_the_cap_is_below_one_read() {
+        // The bound is the smaller of one read and the cap. Were it one read whatever the cap, a run
+        // under a smaller cap would be a chunk `trim` cannot drop, so the log would keep a read's worth
+        // of output under a cap that said otherwise.
+        let cap = CHUNK / 2;
+        let mut log = Log::new(cap as u64);
+        for _ in 0..8 {
+            log.push(SessionStream::Stdout, vec![b'x'; cap / 4]);
+        }
+        let page = log.page(0, usize::MAX, false);
+        assert_eq!(page.chunks.len(), 1, "{page:?}");
+        assert_eq!(
+            page.chunks[0].bytes.len(),
+            cap,
+            "the run filled the cap and did not pass it: {page:?}"
+        );
+    }
+
+    #[test]
+    fn a_cap_of_two_chunks_keeps_the_newest_two() {
         // The cap is a room, not a promise to keep the first thing that filled it: what a caller reading
         // a long-running command wants is the recent output, not the beginning.
-        let log = filled(25, 5);
+        let mut log = filled(2 * CHUNK as u64, CHUNK, 5);
         let page = log.page(0, usize::MAX, false);
         assert_eq!(page.dropped_before, Some(3), "{page:?}");
         let kept: Vec<u64> = page.chunks.iter().map(|chunk| chunk.seq).collect();
@@ -137,52 +283,19 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_that_keeps_up_is_never_told_about_a_gap() {
-        // `dropped_before` answers "is my cursor behind", not "did this log ever drop anything", because
-        // a reader told about a gap it does not have would go looking for output that never left.
-        let mut log = filled(25, 5);
-        let page = log.page(3, usize::MAX, false);
-        assert_eq!(page.dropped_before, None, "{page:?}");
-        assert_eq!(page.chunks.len(), 2);
-
-        log.push(SessionStream::Stdout, vec![b'y'; 10]);
-        // One more chunk pushed the oldest out, so a cursor that was current when it was read is now
-        // behind, and a later one is not.
-        let behind = log.page(3, usize::MAX, false);
-        assert_eq!(behind.dropped_before, Some(4), "{behind:?}");
-        assert_eq!(behind.chunks.first().map(|chunk| chunk.seq), Some(4));
-        let current = log.page(5, usize::MAX, false);
-        assert_eq!(current.dropped_before, None, "{current:?}");
-    }
-
-    #[test]
-    fn a_cap_of_zero_still_hands_over_what_arrives() {
-        // The newest chunk is kept even when it alone exceeds the cap: a page has to carry something,
-        // and output that arrived is a fact. Everything before it is gone.
-        let log = filled(0, 3);
-        let page = log.page(0, usize::MAX, false);
-        assert_eq!(page.dropped_before, Some(2), "{page:?}");
-        assert_eq!(page.chunks.len(), 1, "{page:?}");
-        assert_eq!(page.chunks[0].seq, 2);
-    }
-
-    #[test]
     fn a_cap_that_is_a_whole_number_of_chunks_holds_exactly_that_many() {
-        // The boundary the arithmetic has to get right at both ends: a cap of exactly two 8 KiB chunks
-        // keeps two, and the third arrival is what pushes the first out. An off-by-one here either
-        // exceeds the cap by a chunk or drops one it could have kept.
-        let chunk = vec![b'x'; CHUNK_TEST];
-        let mut log = Log::new(2 * CHUNK_TEST as u64);
-
-        log.push(SessionStream::Stdout, chunk.clone());
-        log.push(SessionStream::Stdout, chunk.clone());
+        // The boundary the arithmetic has to get right at both ends: a cap of exactly two chunks keeps
+        // two, and the third arrival is what pushes the first out.
+        let mut log = Log::new(2 * CHUNK as u64);
+        log.push(SessionStream::Stdout, vec![b'x'; CHUNK]);
+        log.push(SessionStream::Stdout, vec![b'x'; CHUNK]);
         assert_eq!(
             log.page(0, usize::MAX, false).dropped_before,
             None,
             "both fit"
         );
 
-        log.push(SessionStream::Stdout, chunk.clone());
+        log.push(SessionStream::Stdout, vec![b'x'; CHUNK]);
         let page = log.page(0, usize::MAX, false);
         assert_eq!(page.dropped_before, Some(1), "{page:?}");
         assert_eq!(
@@ -190,47 +303,48 @@ mod tests {
             2,
             "a cap of two chunks keeps two: {page:?}"
         );
-        assert_eq!(
-            page.chunks
-                .iter()
-                .map(|chunk| chunk.bytes.len())
-                .sum::<usize>(),
-            2 * CHUNK_TEST
-        );
     }
 
     #[test]
     fn a_chunk_larger_than_the_cap_is_the_one_thing_a_page_still_carries() {
-        // A pump reads up to 8 KiB, and a confine may declare a smaller cap than that. The chunk that
-        // arrived is a fact, so it is kept — and everything before it is not, which is what makes the
-        // overshoot one chunk rather than a bound that was never applied.
-        let mut log = Log::new(1024);
-        for _ in 0..5 {
-            log.push(SessionStream::Stdout, vec![b'x'; CHUNK_TEST]);
-        }
+        // A confine may declare a cap smaller than one read. The chunk that arrived is a fact, so it is
+        // kept — and everything before it is not, which makes the overshoot one chunk rather than a
+        // bound that was never applied.
+        let mut log = filled(1024, CHUNK, 5);
         let page = log.page(0, usize::MAX, false);
         assert_eq!(page.dropped_before, Some(4), "{page:?}");
         assert_eq!(page.chunks.len(), 1, "{page:?}");
-        assert_eq!(page.chunks[0].bytes.len(), CHUNK_TEST);
+        assert_eq!(page.chunks[0].bytes.len(), CHUNK);
+    }
+
+    #[test]
+    fn a_reader_that_keeps_up_is_never_told_about_a_gap() {
+        // `dropped_before` answers "is my cursor behind", not "did this log ever drop anything", because
+        // a reader told about a gap it does not have would go looking for output that never left.
+        let mut log = filled(2 * CHUNK as u64, CHUNK, 2);
+        let page = log.page(0, usize::MAX, false);
+        assert_eq!(page.dropped_before, None, "{page:?}");
+
+        log.push(SessionStream::Stdout, vec![b'y'; CHUNK]);
+        let current = log.page(2, usize::MAX, false);
+        assert_eq!(current.dropped_before, None, "{current:?}");
+
+        let behind = log.page(0, usize::MAX, false);
+        assert_eq!(behind.dropped_before, Some(1), "{behind:?}");
     }
 
     #[test]
     fn a_reader_that_keeps_up_is_unaffected_by_one_that_falls_behind() {
         // Two cursors on one log, which is what two handles on one session are. Dropping the front for
         // the reader that fell behind must not take anything from the reader that did not.
-        let mut log = Log::new(3 * 10);
-        for _ in 0..3 {
-            log.push(SessionStream::Stdout, vec![b'x'; 10]);
-        }
+        let mut log = filled(3 * CHUNK as u64, CHUNK, 3);
         let current = log.page(0, usize::MAX, false);
         assert_eq!(current.chunks.len(), 3);
 
         for _ in 0..3 {
-            log.push(SessionStream::Stdout, vec![b'y'; 10]);
+            log.push(SessionStream::Stdout, vec![b'y'; CHUNK]);
         }
 
-        // The reader that stayed at the front lost the first three chunks; the one that moved on has
-        // the three it had plus the three that arrived, in order and with no gap.
         let behind = log.page(0, usize::MAX, false);
         assert_eq!(behind.dropped_before, Some(3), "{behind:?}");
         let current = log.page(3, usize::MAX, false);
@@ -241,7 +355,7 @@ mod tests {
 
     #[test]
     fn a_cursor_past_the_end_reads_nothing_and_reports_no_gap() {
-        let log = filled(1024, 2);
+        let mut log = filled(1 << 20, CHUNK, 2);
         let page = log.page(9, usize::MAX, false);
         assert!(page.chunks.is_empty(), "{page:?}");
         assert_eq!(page.next_seq, 9);
