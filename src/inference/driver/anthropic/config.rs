@@ -6,6 +6,7 @@
 //! empty key are the same class of mistake — they are wrong before any request exists.
 
 use crate::error::{Error, Result};
+use crate::inference::driver::transport::endpoint_url;
 
 /// The route inside an endpoint, one variant per operation the driver serves.
 ///
@@ -52,7 +53,7 @@ impl Endpoint {
     /// The full URL of one resource.
     #[must_use]
     pub(crate) fn url(&self, resource: Resource) -> String {
-        format!("{}/{}", self.base_url(), resource.path())
+        endpoint_url(&self.base_url(), resource.path(), None)
     }
 }
 

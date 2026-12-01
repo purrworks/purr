@@ -9,6 +9,23 @@ use reqwest::header::HeaderMap;
 
 use crate::error::{Error, ErrorKind, Result};
 
+/// Join an endpoint's base URL to one of its vendor-known resource paths.
+///
+/// Trailing slashes on the base are removed so exactly one slash separates it from the resource. A
+/// gateway's `api-version` is appended as a query parameter, never as another path segment.
+pub(crate) fn endpoint_url(
+    base_url: &str,
+    resource_path: &str,
+    api_version: Option<&str>,
+) -> String {
+    let mut url = format!("{}/{}", base_url.trim_end_matches('/'), resource_path);
+    if let Some(version) = api_version {
+        url.push_str("?api-version=");
+        url.push_str(version);
+    }
+    url
+}
+
 /// One driver's HTTP client, with the deadline a whole call carries.
 ///
 /// The underlying client has no total deadline: `reqwest`'s client-level timeout includes reading
@@ -89,6 +106,31 @@ mod tests {
 
     fn direct_client() -> reqwest::Client {
         reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[test]
+    fn a_base_url_and_resource_path_have_exactly_one_slash_between_them() {
+        for base_url in [
+            "https://gateway.internal/v1",
+            "https://gateway.internal/v1/",
+        ] {
+            assert_eq!(
+                endpoint_url(base_url, "messages", None),
+                "https://gateway.internal/v1/messages"
+            );
+        }
+    }
+
+    #[test]
+    fn an_api_version_is_a_query_parameter_rather_than_a_path_segment() {
+        assert_eq!(
+            endpoint_url(
+                "https://gateway.internal/v1/",
+                "responses",
+                Some("2026-01-01")
+            ),
+            "https://gateway.internal/v1/responses?api-version=2026-01-01"
+        );
     }
 
     #[test]

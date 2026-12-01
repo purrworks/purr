@@ -7,6 +7,10 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
+- The vendor drivers now share one URL-joining rule in `inference::driver::transport`: a base URL's
+  trailing slash is trimmed before the resource path is appended, and an OpenAI gateway's
+  `api-version` remains a query parameter rather than a path segment. Nothing public changed.
+
 - The vendor drivers' configuration shape moved into `inference::driver::config`. OpenAI's
   `organization`/`project` and Anthropic's `api_version` now live in each `Config`'s typed `extra`,
   rather than in a union that gives every driver meaningless fields. The public `openai::Config`,

@@ -92,12 +92,13 @@ skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources �
 Implementations sit in the capability they serve, behind a feature, and each one names only the
 routes it actually answers. `Auth`, `config`, `frames`, `model` and `transport` sit above the vendor
 line: a header name belongs to the credential rather than to the host that receives it, while the
-configuration shape, stream loop, model-reference rule and HTTP rules do not change with the vendor.
+configuration shape, stream loop, model-reference rule, URL joining and HTTP rules do not change with
+the vendor.
 `config` is generic over the vendor's `extra` type rather than a union of every vendor's fields, so
 no driver carries a knob its host cannot use. A model id may contain a slash, so `model` builds a
 reference from its vendor label and name separately rather than parsing the two halves back out of a
-formatted string. `transport` owns the client, its per-call deadline, response-header reading and
-transport-failure mapping so a second driver cannot drift from the first:
+formatted string. `transport` owns URL joining, the client, its per-call deadline, response-header
+reading and transport-failure mapping so a second driver cannot drift from the first:
 
 ```text
 skill/index/         directory         a catalogue built by walking a directory
@@ -105,7 +106,7 @@ inference/driver/    Auth              a credential shape: a bearer token, or a 
                      config            one configuration shape, with vendor-only fields in `extra`
                      frames            one frame source and stream loop for every vendor
                      model             one model-reference and vendor-check rule for every vendor
-                     transport         one HTTP client, deadline, response-header and failure rule
+                     transport         one URL-joining, HTTP client, deadline, response-header and failure rule
                      openai            text (whole or streamed), images, speech, transcription, embeddings, decisions
                      anthropic         one conversation, whole or streamed: prose, tool calls, thinking
 ```

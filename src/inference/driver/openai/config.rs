@@ -6,6 +6,7 @@
 //! mistake — they are wrong before any request exists.
 
 use crate::error::{Error, Result};
+use crate::inference::driver::transport::endpoint_url;
 
 /// The route inside an endpoint, one variant per operation the driver serves.
 ///
@@ -103,16 +104,11 @@ impl Endpoint {
     /// The full URL of one resource, query string included when the endpoint needs one.
     #[must_use]
     pub(crate) fn url(&self, resource: Resource) -> String {
-        let mut url = format!("{}/{}", self.base_url(), resource.path());
-        if let Self::Compatible {
-            api_version: Some(version),
-            ..
-        } = self
-        {
-            url.push_str("?api-version=");
-            url.push_str(version);
-        }
-        url
+        let api_version = match self {
+            Self::Compatible { api_version, .. } => api_version.as_deref(),
+            Self::OpenAi | Self::Azure(_) => None,
+        };
+        endpoint_url(&self.base_url(), resource.path(), api_version)
     }
 
     /// The `ModelRef` vendor this endpoint answers to by default.
