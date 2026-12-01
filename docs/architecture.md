@@ -87,6 +87,7 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
              host/    Local              a process on this machine, confined by nothing
 tool         Tool · ToolMeta · Registry · Binding
              Capability · CapSet · CapView · Allow
+             Source · Static · Refresh · SourceStatus
 skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources · Warning
              index/   Directory          a catalogue read from a directory, ranked by BM25
                       Live · Refresh     the same, rebuilt and swapped while it is being read
@@ -424,6 +425,37 @@ call, `call_batch` for the calls a model returned together. The batch is sequent
 the order it was given, because a model's tool messages correspond to its calls; a call that cannot
 run becomes a result with `is_error` set rather than an error for the batch, because failing the
 whole batch would hide the calls that worked.
+
+A registry is also where tools from elsewhere arrive. `Source` is that seam: it answers what it offers
+right now, and `Registry::refresh` asks every source, in the order they were added, and swaps in the
+whole snapshot it built. The crate ships one implementation — `Static`, a fixed list — and no client at
+all: an MCP server, a plugin directory and a database are sources an application writes, with whatever
+transport it already has below them.
+
+A source's tool declares no capabilities. A capability, as the section above says, is a handle into
+this process, and a tool that answers from somewhere else has nothing in this process to read it from;
+the registry refuses a listing that declares one, and the previous listing keeps serving, rather than
+narrowing a handle to a second process and calling the boundary held. That is a boundary rather than a
+limitation: a source that needs a credential to reach its tools holds it below the seam, where the
+transport lives.
+
+The schedule of a refresh is the caller's. There is no timer, no watcher, no listener and no retry
+here — a reconnect belongs to the transport below a source — because a library that owned a thread
+would be owning a runtime, and "when does this turn's tool list become true" is a policy like every
+other in this kit.
+
+What is served is a snapshot, for the reason the catalogue has one: a refresh builds the next snapshot
+outside any lock and swaps it in whole, so a source that takes a second delays the next prompt and
+never a reader, and two reads in one turn answer from one list. A source that cannot be listed keeps
+the tools it served before — a network blip must not erase a tool mid-conversation — and says so twice:
+in `Refresh.failed` at the call, and in `Registry::status` until a later refresh replaces it. A source
+that has never been listed reports `Listing::Never`, which is not the same fact as a source that
+listed nothing.
+
+Name collisions are stated rather than left to whichever source was read first: sources are consulted
+in the order they were added, and a later one replaces an earlier one's tool of the same name, which is
+the rule `register` already applies within the process's own list. A name that changes hands appears in
+both `removed` and `added`, because what changed is which contributor answers to it.
 
 ## Stability
 
