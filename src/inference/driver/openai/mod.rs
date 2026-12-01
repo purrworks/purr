@@ -18,9 +18,12 @@
 //!
 //! ```no_run
 //! # fn main() -> Result<(), purr_kit::Error> {
-//! use purr_kit::inference::driver::openai::{Auth, Config, Driver};
+//! use purr_kit::inference::driver::openai::{Auth, Config, Driver, Extra};
 //!
-//! let driver = Driver::new(Config::new(Auth::Bearer(std::env::var("OPENAI_API_KEY").unwrap_or_default())))?;
+//! let driver = Driver::new(Config::new(
+//!     Auth::Bearer(std::env::var("OPENAI_API_KEY").unwrap_or_default()),
+//!     Extra::default(),
+//! ))?;
 //! let provider = driver.provider();
 //! # let _ = provider;
 //! # Ok(())
@@ -49,7 +52,7 @@ pub use audio::{
     AudioResponseFormat, AudioSpeechOptions, AudioTranscriptionOptions, Granularity,
     TranscriptionResponseFormat, Voice,
 };
-pub use config::{Azure, Config, Endpoint};
+pub use config::{Azure, Config, Endpoint, Extra};
 pub use decisions::DecisionsOptions;
 pub use embeddings::EmbeddingsOptions;
 pub use images::{
@@ -77,6 +80,7 @@ use async_trait::async_trait;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::error::{Error, ErrorKind, Result};
+use crate::inference::driver::transport::{Client, header, request_id, transport};
 use crate::inference::{
     Decider, DecisionRequest, DecisionResponse, EmbedRequest, EmbedResponse, Embedder,
     GenerateResponse, Generator, ModelRef, ModelRequest, Output, Provider, ProviderOptions, Stream,
@@ -87,7 +91,7 @@ use crate::inference::{
 #[derive(Debug, Clone)]
 pub struct Driver {
     config: Config,
-    agent: reqwest::Client,
+    client: Client,
 }
 
 impl Driver {
@@ -99,28 +103,8 @@ impl Driver {
     /// would accept.
     pub fn new(config: Config) -> Result<Self> {
         config.validate()?;
-        // No deadline on the client: `reqwest`'s client-level timeout is a total one that covers
-        // reading the body, so it would cut a stream while its frames were still arriving. Each
-        // request carries the deadline its kind needs — see `post` below — and a stream is bounded by
-        // its idle window instead.
-        let agent = reqwest::Client::builder().build().map_err(|error| {
-            Error::invalid(format!("the HTTP client could not be built: {error}")).at("endpoint")
-        })?;
-        Ok(Self { config, agent })
-    }
-
-    /// One request, with the deadline its kind deserves.
-    ///
-    /// A whole call is bounded by `timeout`; a stream is bounded by `stream_idle_timeout` instead and
-    /// carries no total deadline, because a total deadline counts the time spent receiving a body that
-    /// is arriving perfectly well.
-    fn post(&self, url: String, streaming: bool) -> reqwest::RequestBuilder {
-        let builder = self.agent.post(url);
-        if streaming {
-            builder
-        } else {
-            builder.timeout(self.config.timeout)
-        }
+        let client = Client::new(config.timeout)?;
+        Ok(Self { config, client })
     }
 
     /// What this driver was built with, for a caller that logs its own wiring.
@@ -157,15 +141,15 @@ impl Driver {
             )
         };
 
-        let mut builder = self.post(url, false).headers(self.header_map()?);
+        let mut builder = self.client.post(url, false).headers(self.header_map()?);
         builder = match prepared.form {
             Some(form) => builder.multipart(form),
             None => builder.json(&prepared.body),
         };
         let response = builder.send().await.map_err(transport)?;
         let status = response.status();
-        let request_id = header(&response, "x-request-id");
-        let retry_after = header(&response, "retry-after");
+        let request_id = request_id(response.headers());
+        let retry_after = header(response.headers(), "retry-after");
         let text = response.text().await.map_err(transport)?;
         if !status.is_success() {
             let mut error = http::status_error(status.as_u16(), &text);
@@ -206,6 +190,7 @@ impl Driver {
         let url = self.config.endpoint.url(Resource::Embeddings);
 
         let response = self
+            .client
             .post(url, false)
             .headers(self.header_map()?)
             .json(&prepared.body)
@@ -213,8 +198,8 @@ impl Driver {
             .await
             .map_err(transport)?;
         let status = response.status();
-        let request_id = header(&response, "x-request-id");
-        let retry_after = header(&response, "retry-after");
+        let request_id = request_id(response.headers());
+        let retry_after = header(response.headers(), "retry-after");
         let text = response.text().await.map_err(transport)?;
         if !status.is_success() {
             let mut error = http::status_error(status.as_u16(), &text);
@@ -246,6 +231,7 @@ impl Driver {
         let url = self.config.endpoint.url(Resource::Decisions);
 
         let response = self
+            .client
             .post(url, false)
             .headers(self.header_map()?)
             .json(&prepared.body)
@@ -253,8 +239,8 @@ impl Driver {
             .await
             .map_err(transport)?;
         let status = response.status();
-        let request_id = header(&response, "x-request-id");
-        let retry_after = header(&response, "retry-after");
+        let request_id = request_id(response.headers());
+        let retry_after = header(response.headers(), "retry-after");
         let text = response.text().await.map_err(transport)?;
         if !status.is_success() {
             let mut error = http::status_error(status.as_u16(), &text);
@@ -291,6 +277,7 @@ impl Driver {
         let url = self.config.endpoint.url(Resource::AudioSpeech);
 
         let response = self
+            .client
             .post(url, false)
             .headers(self.header_map()?)
             .json(&prepared.body)
@@ -298,8 +285,8 @@ impl Driver {
             .await
             .map_err(transport)?;
         let status = response.status();
-        let request_id = header(&response, "x-request-id");
-        let retry_after = header(&response, "retry-after");
+        let request_id = request_id(response.headers());
+        let retry_after = header(response.headers(), "retry-after");
         // Read as bytes rather than text, because a success is audio and `text()` would refuse
         // bytes that are not UTF-8. A refusal is still JSON, so the status path lossily decodes.
         let bytes = response.bytes().await.map_err(transport)?;
@@ -333,6 +320,7 @@ impl Driver {
         let url = self.config.endpoint.url(Resource::AudioTranscriptions);
 
         let response = self
+            .client
             .post(url, false)
             .headers(self.header_map()?)
             .multipart(prepared.form)
@@ -340,8 +328,8 @@ impl Driver {
             .await
             .map_err(transport)?;
         let status = response.status();
-        let request_id = header(&response, "x-request-id");
-        let retry_after = header(&response, "retry-after");
+        let request_id = request_id(response.headers());
+        let retry_after = header(response.headers(), "retry-after");
         let text = response.text().await.map_err(transport)?;
         if !status.is_success() {
             // A refusal here can arrive as `text/plain` holding a JSON envelope, which the status
@@ -370,6 +358,7 @@ impl Driver {
         let url = self.config.endpoint.url(Resource::Responses);
 
         let response = self
+            .client
             .post(url, false)
             .headers(self.header_map()?)
             .json(&prepared.body)
@@ -379,8 +368,8 @@ impl Driver {
         let status = response.status();
         // The headers are read before the body is consumed, because they are gone afterwards and both
         // of them are facts a caller acts on.
-        let request_id = header(&response, "x-request-id");
-        let retry_after = header(&response, "retry-after");
+        let request_id = request_id(response.headers());
+        let retry_after = header(response.headers(), "retry-after");
         let text = response.text().await.map_err(transport)?;
 
         if !status.is_success() {
@@ -415,6 +404,7 @@ impl Driver {
         let url = self.config.endpoint.url(Resource::Responses);
 
         let response = self
+            .client
             .post(url, true)
             .headers(self.header_map()?)
             .header("accept", "text/event-stream")
@@ -423,8 +413,8 @@ impl Driver {
             .await
             .map_err(transport)?;
         let status = response.status();
-        let request_id = header(&response, "x-request-id");
-        let retry_after = header(&response, "retry-after");
+        let request_id = request_id(response.headers());
+        let retry_after = header(response.headers(), "retry-after");
         if !status.is_success() {
             let text = response.text().await.map_err(transport)?;
             let mut error = http::status_error(status.as_u16(), &text);
@@ -456,10 +446,10 @@ impl Driver {
         let mut headers = HeaderMap::new();
         let (name, value) = self.config.auth.header();
         insert(&mut headers, name, &value)?;
-        if let Some(organization) = &self.config.organization {
+        if let Some(organization) = &self.config.extra.organization {
             insert(&mut headers, "openai-organization", organization)?;
         }
-        if let Some(project) = &self.config.project {
+        if let Some(project) = &self.config.extra.project {
             insert(&mut headers, "openai-project", project)?;
         }
         for (name, value) in &self.config.headers {
@@ -640,41 +630,13 @@ pub(crate) fn model_of(request: &ModelRequest, config: &Config) -> Result<ModelR
     resolve_model(request.model.as_ref(), config)
 }
 
-/// The model a call resolves to, refusing a name this driver cannot route.
-///
-/// Shared by every route: the vendor half of a `ModelRef` is what says this driver was meant at all.
+/// The model an embedding or decision call resolves to, through the rule every driver shares.
 pub(crate) fn resolve_model(model: Option<&ModelRef>, config: &Config) -> Result<ModelRef> {
-    let model = match model {
-        Some(model) => model.clone(),
-        None => {
-            let id = config.default_model.as_ref().ok_or_else(|| {
-                Error::invalid("the request names no model, and this driver has no default")
-                    .at("model")
-            })?;
-            answering_model(config.vendor(), id.as_str())?
-        }
-    };
-    if model.vendor() != config.vendor() {
-        // The route is wrong, and the answer is a local coordinate rather than the 404 the server
-        // would eventually give for a model it has never heard of.
-        return Err(Error::invalid(format!(
-            "this driver answers to {:?}, and the request names {model}",
-            config.vendor()
-        ))
-        .at("model"));
-    }
-    Ok(model)
-}
-
-/// The reference a provider's own model name becomes, without losing a slash inside it.
-///
-/// A model id may contain a separator — `meta-llama/Llama-3.3-70B-Instruct` is a real one — so
-/// formatting `vendor/name` and parsing it back would report the whole string as the vendor half.
-/// This builds the two halves separately, which is why a response model is never round-tripped
-/// through a formatted reference.
-pub(crate) fn answering_model(vendor: &str, name: &str) -> Result<ModelRef> {
-    let id = crate::inference::ModelId::new(name)?;
-    ModelRef::new(format!("{vendor}/{}", id.as_str()))
+    crate::inference::driver::model::resolve_model(
+        model,
+        config.vendor(),
+        config.default_model.as_ref(),
+    )
 }
 
 /// One header, or the error naming which one could not be built.
@@ -688,37 +650,12 @@ fn insert(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-/// One response header, when it is there and readable.
-fn header(response: &reqwest::Response, name: &str) -> Option<String> {
-    response
-        .headers()
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
-}
-
 /// Milliseconds since the epoch, for turning a date-shaped `Retry-After` into a delay.
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or_default()
-}
-
-/// A transport failure, as one of this crate's kinds.
-///
-/// A timeout is the caller's deadline; a connection that never opened is the provider being
-/// unreachable; anything else on the wire is reported as unavailable, because a kind this driver
-/// invents for a case it cannot name would be a kind nobody can branch on.
-fn transport(error: reqwest::Error) -> Error {
-    let kind = if error.is_timeout() {
-        ErrorKind::Timeout
-    } else if error.is_decode() {
-        ErrorKind::Unusable
-    } else {
-        ErrorKind::Unavailable
-    };
-    Error::new(kind, error.to_string())
 }
 
 #[cfg(test)]
@@ -731,32 +668,7 @@ mod tests {
     use super::*;
 
     fn driver(auth: Auth) -> Result<Driver> {
-        Driver::new(Config::new(auth))
-    }
-
-    #[test]
-    fn an_answering_model_name_with_a_slash_is_not_a_vendor_change() {
-        // Providers publish ids with separators in them. Joining `vendor/name` and parsing it back
-        // would take the first half as the vendor, and a wrong vendor is a wrong bill.
-        let model = answering_model("openai", "meta-llama/Llama-3.3-70B-Instruct").unwrap();
-        assert_eq!(model.vendor(), "openai");
-        assert_eq!(model.name(), "meta-llama/Llama-3.3-70B-Instruct");
-        assert_eq!(model.as_str(), "openai/meta-llama/Llama-3.3-70B-Instruct");
-    }
-
-    #[test]
-    fn a_whole_call_carries_the_deadline_and_a_stream_carries_none() {
-        // `reqwest`'s client-level timeout is a total deadline that covers reading the body, so a
-        // stream carrying one would be cut while its frames were still arriving: the idle window is
-        // what bounds a stream. `Request` exposes the deadline it will use, so this is checked rather
-        // than remembered.
-        let built = driver(Auth::Bearer("sk-1".to_owned())).unwrap();
-        let url = built.config.endpoint.url(Resource::Responses);
-        let whole = built.post(url.clone(), false).build().unwrap();
-        assert_eq!(whole.timeout(), Some(&built.config.timeout));
-
-        let streamed = built.post(url, true).build().unwrap();
-        assert_eq!(streamed.timeout(), None, "a stream has no total deadline");
+        Driver::new(Config::new(auth, Extra::default()))
     }
 
     #[test]
@@ -775,9 +687,9 @@ mod tests {
 
     #[test]
     fn the_organisation_and_project_ride_along_when_set() {
-        let mut config = Config::new(Auth::Bearer("sk-1".to_owned()));
-        config.organization = Some("org-1".to_owned());
-        config.project = Some("proj-1".to_owned());
+        let mut config = Config::new(Auth::Bearer("sk-1".to_owned()), Extra::default());
+        config.extra.organization = Some("org-1".to_owned());
+        config.extra.project = Some("proj-1".to_owned());
         config
             .headers
             .insert("x-gateway".to_owned(), "yes".to_owned());
@@ -792,7 +704,7 @@ mod tests {
     fn a_header_that_cannot_cross_the_wire_is_refused_where_the_driver_is_built() {
         // A dropped header is a request that reaches a gateway without the routing hint it needs, and
         // the failure would surface as a 404 rather than as the typing mistake it is.
-        let mut config = Config::new(Auth::Bearer("sk-1".to_owned()));
+        let mut config = Config::new(Auth::Bearer("sk-1".to_owned()), Extra::default());
         config.headers.insert("x key".to_owned(), "v".to_owned());
         let error = Driver::new(config).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);

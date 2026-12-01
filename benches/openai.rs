@@ -32,7 +32,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use purr_kit::inference::driver::openai::{Auth, Config, Driver, Include, ResponsesOptions};
+use purr_kit::inference::driver::openai::{Auth, Config, Driver, Extra, Include, ResponsesOptions};
 use purr_kit::inference::{ModelRef, ModelRequest};
 use purr_kit::message::{Content, Message, Part, Role, ToolArguments, ToolCall, ToolName};
 use serde_json::{Value, json};
@@ -128,7 +128,11 @@ fn delta(sequence: u64, text: &str) -> String {
 }
 
 fn main() {
-    let driver = Driver::new(Config::new(Auth::Bearer("bench".to_owned()))).unwrap();
+    let driver = Driver::new(Config::new(
+        Auth::Bearer("bench".to_owned()),
+        Extra::default(),
+    ))
+    .unwrap();
     let provider = driver.provider();
     let vendor = driver.config().vendor();
 

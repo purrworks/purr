@@ -88,7 +88,7 @@ pub(crate) fn parse(
 
     let model = match body["model"].as_str() {
         Some(answered) if !answered.is_empty() => {
-            crate::inference::driver::openai::answering_model(vendor, answered)?
+            crate::inference::driver::model::answering_model(vendor, answered)?
         }
         Some(_) | None => requested.clone(),
     };

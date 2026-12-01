@@ -8,12 +8,15 @@
 //!
 //! ```no_run
 //! # fn main() -> Result<(), purr_kit::Error> {
-//! use purr_kit::inference::driver::anthropic::{Anthropic, Auth, Config};
+//! use purr_kit::inference::driver::anthropic::{Anthropic, Auth, Config, Extra};
 //!
-//! let config = Config::new(Auth::Header {
-//!     name: "x-api-key".to_owned(),
-//!     value: std::env::var("ANTHROPIC_API_KEY").unwrap_or_default(),
-//! });
+//! let config = Config::new(
+//!     Auth::Header {
+//!         name: "x-api-key".to_owned(),
+//!         value: std::env::var("ANTHROPIC_API_KEY").unwrap_or_default(),
+//!     },
+//!     Extra::default(),
+//! );
 //! let driver = Anthropic::new(config)?;
 //! let provider = driver.provider();
 //! # let _ = provider;
@@ -29,7 +32,7 @@
 //! # The version header
 //!
 //! `anthropic-version` is not optional. A request without it is a 400 rather than a request the host
-//! fills a default in for, so [`Config::api_version`] carries one and every request sends it.
+//! fills a default in for, so [`Extra::api_version`] carries one and every request sends it.
 //!
 //! # What this driver does not do
 //!
@@ -53,12 +56,13 @@ use serde::Deserialize;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::anthropic::config::Resource;
+use crate::inference::driver::transport::{Client, header, request_id, transport};
 use crate::inference::{
     GenerateResponse, Generator, ModelRef, ModelRequest, Provider, ProviderOptions, Stream,
 };
 
 pub use crate::inference::driver::Auth;
-pub use config::{Config, Endpoint};
+pub use config::{Config, Endpoint, Extra};
 pub use messages::{
     CacheControl, Effort, MessagesOptions, OutputFormat, ServiceTier, Speed, Thinking,
     ThinkingDisplay, ToolChoice,
@@ -70,7 +74,7 @@ pub use messages::{messages_body_for_bench, messages_parse_for_bench, stream_ass
 #[derive(Debug, Clone)]
 pub struct Anthropic {
     config: Config,
-    agent: reqwest::Client,
+    client: Client,
 }
 
 impl Anthropic {
@@ -82,28 +86,8 @@ impl Anthropic {
     /// request the host would accept.
     pub fn new(config: Config) -> Result<Self> {
         config.validate()?;
-        // No deadline on the client: `reqwest`'s client-level timeout is a total one that covers
-        // reading the body, so it would cut a stream while its frames were still arriving. Each
-        // request carries the deadline its kind needs — see `post` below — and a stream is bounded by
-        // its idle window instead.
-        let agent = reqwest::Client::builder().build().map_err(|error| {
-            Error::invalid(format!("the HTTP client could not be built: {error}")).at("endpoint")
-        })?;
-        Ok(Self { config, agent })
-    }
-
-    /// One request, with the deadline its kind deserves.
-    ///
-    /// A whole call is bounded by `timeout`; a stream is bounded by `stream_idle_timeout` instead and
-    /// carries no total deadline, because a total deadline counts the time spent receiving a body that
-    /// is arriving perfectly well.
-    fn post(&self, url: String, streaming: bool) -> reqwest::RequestBuilder {
-        let builder = self.agent.post(url);
-        if streaming {
-            builder
-        } else {
-            builder.timeout(self.config.timeout)
-        }
+        let client = Client::new(config.timeout)?;
+        Ok(Self { config, client })
     }
 
     /// What this driver was built with, for a caller that logs its own wiring.
@@ -128,6 +112,7 @@ impl Anthropic {
         let url = self.config.endpoint.url(Resource::Messages);
 
         let response = self
+            .client
             .post(url, false)
             .headers(self.header_map()?)
             .json(&prepared.body)
@@ -174,6 +159,7 @@ impl Anthropic {
         let url = self.config.endpoint.url(Resource::Messages);
 
         let response = self
+            .client
             .post(url, true)
             .headers(self.header_map()?)
             .header("accept", "text/event-stream")
@@ -217,7 +203,11 @@ impl Anthropic {
         insert(&mut headers, name, &value)?;
         // Sent on every request rather than only when a caller named a version: without it the host
         // answers 400, so it is part of the wire rather than a knob.
-        insert(&mut headers, "anthropic-version", &self.config.api_version)?;
+        insert(
+            &mut headers,
+            "anthropic-version",
+            &self.config.extra.api_version,
+        )?;
         for (name, value) in &self.config.headers {
             insert(&mut headers, name, value)?;
         }
@@ -243,39 +233,13 @@ impl Generator for Anthropic {
 /// The routes this driver's generator serves.
 const ACCEPTS: &[&str] = &[MessagesOptions::ID];
 
-/// The model a call resolves to, refusing a name this driver cannot route.
-///
-/// The vendor half of a `ModelRef` is what says this driver was meant at all, so a request naming
-/// another vendor is refused locally rather than spending a request on a 404.
+/// The model a call resolves to, through the fallback and vendor check every driver shares.
 pub(crate) fn model_of(request: &ModelRequest, config: &Config) -> Result<ModelRef> {
-    let model = match &request.model {
-        Some(model) => model.clone(),
-        None => {
-            let id = config.default_model.as_ref().ok_or_else(|| {
-                Error::invalid("the request names no model, and this driver has no default")
-                    .at("model")
-            })?;
-            answering_model(config.vendor(), id.as_str())?
-        }
-    };
-    if model.vendor() != config.vendor() {
-        return Err(Error::invalid(format!(
-            "this driver answers to {:?}, and the request names {model}",
-            config.vendor()
-        ))
-        .at("model"));
-    }
-    Ok(model)
-}
-
-/// The reference a host's own model name becomes, without losing a slash inside it.
-///
-/// A model id may contain a separator — a gateway may publish `vendor/name` — so formatting
-/// `vendor/name` and parsing it back would report the whole string as the vendor half. This builds the
-/// two halves separately.
-pub(crate) fn answering_model(vendor: &str, name: &str) -> Result<ModelRef> {
-    let id = crate::inference::ModelId::new(name)?;
-    ModelRef::new(format!("{vendor}/{}", id.as_str()))
+    crate::inference::driver::model::resolve_model(
+        request.model.as_ref(),
+        config.vendor(),
+        config.default_model.as_ref(),
+    )
 }
 
 /// The envelope every refusal arrives in.
@@ -393,39 +357,6 @@ fn insert(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-/// The provider's request id, under either name the hosts use.
-///
-/// The vendor names it `request-id`, gateways speaking the same wire commonly send `x-request-id`.
-/// The two are different headers, not different spellings, so both are read; without the fallback a
-/// gateway deployment would report no request id at all and a log could not be joined to the host's.
-fn request_id(headers: &HeaderMap) -> Option<String> {
-    header(headers, "request-id").or_else(|| header(headers, "x-request-id"))
-}
-
-/// One response header, when it is there and readable.
-fn header(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
-}
-
-/// A transport failure, as one of this crate's kinds.
-///
-/// A timeout is the caller's deadline; a payload that would not decode is unusable; anything else is
-/// the host being unreachable. A kind invented for a case this driver cannot name would be a kind
-/// nobody can branch on.
-fn transport(error: reqwest::Error) -> Error {
-    let kind = if error.is_timeout() {
-        ErrorKind::Timeout
-    } else if error.is_decode() {
-        ErrorKind::Unusable
-    } else {
-        ErrorKind::Unavailable
-    };
-    Error::new(kind, error.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     #![expect(
@@ -437,30 +368,14 @@ mod tests {
     use crate::inference::{DecisionRequest, EmbedRequest};
 
     fn provider() -> Provider {
-        let config = Config::new(Auth::Header {
-            name: "x-api-key".to_owned(),
-            value: "sk-ant-1".to_owned(),
-        });
+        let config = Config::new(
+            Auth::Header {
+                name: "x-api-key".to_owned(),
+                value: "sk-ant-1".to_owned(),
+            },
+            Extra::default(),
+        );
         Anthropic::new(config).unwrap().provider()
-    }
-
-    #[test]
-    fn a_whole_call_carries_the_deadline_and_a_stream_carries_none() {
-        // `reqwest`'s client-level timeout is a total deadline that covers reading the body, so a
-        // stream carrying one would be cut while its frames were still arriving: the idle window is
-        // what bounds a stream. `Request` exposes the deadline it will use, so this is checked rather
-        // than remembered.
-        let config = Config::new(Auth::Header {
-            name: "x-api-key".to_owned(),
-            value: "sk-ant-1".to_owned(),
-        });
-        let built = Anthropic::new(config).unwrap();
-        let url = built.config.endpoint.url(Resource::Messages);
-        let whole = built.post(url.clone(), false).build().unwrap();
-        assert_eq!(whole.timeout(), Some(&built.config.timeout));
-
-        let streamed = built.post(url, true).build().unwrap();
-        assert_eq!(streamed.timeout(), None, "a stream has no total deadline");
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@
 //! | [`error`] | One failure shape, with a coordinate in the request. |
 //! | [`message`] | Messages, their parts, and the tool definitions that ride beside them. |
 //! | [`inference`] | Model identity, capabilities, the call shapes, the driver traits, and what a call cost. |
-//! | [`inference::driver`] | Vendors, over a network, and the one credential shape they share. Two ship: `openai` and `anthropic`, each behind its own feature. |
+//! | [`inference::driver`] | Vendors, over a network, with one credential shape, one configuration shape, one model-reference rule, one URL-joining rule and one transport rule shared above them. Two ship: `openai` and `anthropic`, each behind its own feature. |
 //! | [`tool`] | Tool definitions in execution, the capabilities a tool declares, and a registry. |
 //! | [`sandbox`] | Four independent boundary dimensions, and what a backend can enforce. |
 //! | [`skill`] | Instructions with a name, one line, and a path to the body. |

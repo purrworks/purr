@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use purr_kit::inference::ModelRef;
 use purr_kit::inference::ModelRequest;
 use purr_kit::inference::driver::anthropic::{
-    Auth, Config, MessagesOptions, messages_body_for_bench, messages_parse_for_bench,
+    Auth, Config, Extra, MessagesOptions, messages_body_for_bench, messages_parse_for_bench,
     stream_assembler_for_bench,
 };
 use purr_kit::message::{
@@ -212,10 +212,13 @@ fn reasoning_frames(blocks: usize) -> Vec<String> {
 }
 
 fn main() {
-    let config = Config::new(Auth::Header {
-        name: "x-api-key".to_owned(),
-        value: "bench".to_owned(),
-    });
+    let config = Config::new(
+        Auth::Header {
+            name: "x-api-key".to_owned(),
+            value: "bench".to_owned(),
+        },
+        Extra::default(),
+    );
     let vendor = config.vendor();
     let model = ModelRef::new("anthropic/claude-sonnet-4-5").unwrap();
 

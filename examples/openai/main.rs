@@ -7,7 +7,7 @@ use std::io::Write as _;
 
 use purr_kit::inference::driver::openai::{
     AudioResponseFormat, AudioSpeechOptions, AudioTranscriptionOptions, Auth, Config, Driver,
-    ImageOutputFormat, ImagesOptions, ReasoningEffort, ReasoningSummary, ResponsesOptions,
+    Extra, ImageOutputFormat, ImagesOptions, ReasoningEffort, ReasoningSummary, ResponsesOptions,
     ToolChoice, Voice,
 };
 use purr_kit::inference::{
@@ -40,7 +40,7 @@ async fn main() {
             return;
         }
     };
-    let driver = match Driver::new(Config::new(Auth::Bearer(key))) {
+    let driver = match Driver::new(Config::new(Auth::Bearer(key), Extra::default())) {
         Ok(driver) => driver,
         Err(error) => {
             eprintln!("Could not build the OpenAI driver: {error}");

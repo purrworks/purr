@@ -161,7 +161,7 @@ pub(crate) fn parse(
     // rather than formatted into one string and parsed again.
     let answering = match body["model"].as_str() {
         Some(name) if !name.is_empty() => {
-            crate::inference::driver::anthropic::answering_model(vendor, name).map_err(|_| {
+            crate::inference::driver::model::answering_model(vendor, name).map_err(|_| {
                 Error::new(
                     ErrorKind::Unusable,
                     "the answering model name is not one this crate can carry",

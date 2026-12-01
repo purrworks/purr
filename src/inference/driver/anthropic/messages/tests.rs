@@ -25,10 +25,13 @@ use crate::message::{
 };
 
 fn config() -> Config {
-    Config::new(Auth::Header {
-        name: "x-api-key".to_owned(),
-        value: "sk-ant-1".to_owned(),
-    })
+    Config::new(
+        Auth::Header {
+            name: "x-api-key".to_owned(),
+            value: "sk-ant-1".to_owned(),
+        },
+        Default::default(),
+    )
 }
 
 fn driver() -> Anthropic {
@@ -669,7 +672,7 @@ fn the_anthropic_version_header_is_always_sent() {
     assert_eq!(headers["x-api-key"], "sk-ant-1");
 
     let mut configured = config();
-    configured.api_version = "2026-01-01".to_owned();
+    configured.extra.api_version = "2026-01-01".to_owned();
     configured
         .headers
         .insert("x-gateway".to_owned(), "yes".to_owned());
@@ -1054,26 +1057,6 @@ fn a_body_that_is_not_an_envelope_falls_back_to_the_status() {
     assert!(
         error.message.contains("brand_new_error"),
         "the host's own word is kept: {error:?}"
-    );
-}
-
-#[test]
-fn the_request_id_is_read_under_either_name_the_hosts_use() {
-    // The vendor names it `request-id`; a gateway speaking the same wire commonly sends
-    // `x-request-id`. They are different headers, so both are tried — without the fallback a gateway
-    // deployment would report no request id and its logs could not be joined to the host's.
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert("x-request-id", "gw-1".parse().unwrap());
-    assert_eq!(
-        crate::inference::driver::anthropic::request_id(&headers).as_deref(),
-        Some("gw-1")
-    );
-
-    headers.insert("request-id", "vendor-1".parse().unwrap());
-    assert_eq!(
-        crate::inference::driver::anthropic::request_id(&headers).as_deref(),
-        Some("vendor-1"),
-        "the vendor's own name wins when both are present"
     );
 }
 

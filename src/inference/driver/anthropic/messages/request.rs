@@ -42,10 +42,13 @@ pub(crate) struct Prepared {
 #[doc(hidden)]
 #[must_use]
 pub fn messages_body_for_bench(request: &ModelRequest) -> Value {
-    let config = Config::new(crate::inference::driver::Auth::Header {
-        name: "x-api-key".to_owned(),
-        value: "bench".to_owned(),
-    });
+    let config = Config::new(
+        crate::inference::driver::Auth::Header {
+            name: "x-api-key".to_owned(),
+            value: "bench".to_owned(),
+        },
+        Default::default(),
+    );
     build(request, &config, false)
         .map(|prepared| prepared.body)
         .unwrap_or(Value::Null)

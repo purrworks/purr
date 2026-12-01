@@ -148,6 +148,7 @@ pub(crate) fn generations(
 pub fn images_form_for_bench(request: &ModelRequest) -> Option<reqwest::multipart::Form> {
     let config = crate::inference::driver::openai::config::Config::new(
         crate::inference::driver::Auth::Bearer("bench".to_owned()),
+        Default::default(),
     );
     let options = request
         .options

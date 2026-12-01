@@ -78,8 +78,12 @@ skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources �
              index/   Directory          从 SKILL.md 目录读出的目录册，BM25 排序
                       Live · Refresh     同一份目录册，在读取过程中重建并整体替换
 inference/driver/
-             Auth     凭据的形状：一个 bearer token，或一个指名的 header
-             openai   Driver · Config · Endpoint
+             Auth       凭据的形状：一个 bearer token，或一个指名的 header
+             config     所有供应商共用的配置形状，供应商独有字段放在 `extra`
+             frames     所有供应商共用的一套帧来源与流循环
+             model      所有供应商共用的模型引用与供应商检查规则
+             transport  一套 URL 拼接、HTTP 客户端、截止期限、响应 header 与失败规则
+             openai     Driver · Config · Endpoint
                       ResponsesOptions   一个文本回合，走 POST /responses
                       EmbeddingsOptions  一批文档，走 POST /embeddings
                       DecisionsOptions   一批带类型的问题，走 POST /decisions
@@ -88,7 +92,12 @@ inference/driver/
                       MessagesOptions    一次对话，走 POST /messages：散文、工具调用、思考
 ```
 
-`Auth` 在供应商那一行之上，因为 header 的名字属于凭据，不属于收下它的 host。
+`Auth`、`config`、`frames`、`model` 与 `transport` 都在供应商那一行之上：header 的名字属于凭据，不属于收下它的
+host，而配置形状、流循环、模型引用规则、URL 拼接和 HTTP 规则不随供应商改变。`config` 用供应商自己的
+`extra` 类型做泛型，而不是并集所有供应商的字段，所以任何驱动都不会背上它的 host 用不到的旋钮。
+模型 id 可以包含斜杠，所以 `model` 分别用供应商标签和模型名构造引用，而不是从格式化后的字符串里
+重新解析出这两半。`transport` 收下 URL 拼接、客户端、每次调用的截止期限、响应 header 的读法与传输失败的归类，
+让第二个驱动不会悄悄偏离第一个。
 
 依赖只有一个方向：
 
