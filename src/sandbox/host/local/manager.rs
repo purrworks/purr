@@ -41,6 +41,18 @@ impl LocalManager {
             .lock()
             .map_err(|_| Error::internal("the session table's lock was poisoned"))
     }
+
+    /// Refuse a session once the boundary has been released.
+    ///
+    /// `start` reads this twice because the flag is stored outside the table's lock: the first read
+    /// refuses a manager already closed without doing any work, and the second is the one that holds,
+    /// because `close` stores the flag before it takes the lock this read is holding.
+    fn ensure_open(&self) -> Result<()> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Error::new(ErrorKind::Conflict, "this manager is closed"));
+        }
+        Ok(())
+    }
 }
 
 /// The option this host would accept and never keep, if the spec asks for one.
@@ -84,9 +96,7 @@ impl SessionManager for LocalManager {
     /// dropped: this host has no clock of its own and no OS limit, so a session started with one
     /// would run past it, and ending a process early is the caller's own `terminate`.
     async fn start(&self, spec: SessionSpec) -> Result<Box<dyn Session>> {
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(Error::new(ErrorKind::Conflict, "this manager is closed").at("id"));
-        }
+        self.ensure_open()?;
         if spec.tty {
             return Err(Error::unsupported(
                 "this host cannot allocate a pty: a pty is a kernel master device, not a flag on a pipe",
@@ -106,6 +116,9 @@ impl SessionManager for LocalManager {
         // Held across the spawn so an id is claimed once: two sessions under one id would leave the
         // first running in a table that can no longer reach it.
         let mut sessions = self.lock_sessions()?;
+        // Read again now the table is held: a `close` between the first read and this lock has already
+        // cleared the table, and a session inserted into it would run inside a released boundary.
+        self.ensure_open()?;
         if sessions.contains_key(&spec.id) {
             return Err(Error::new(
                 ErrorKind::Conflict,
@@ -192,8 +205,8 @@ impl SessionManager for LocalManager {
     }
 
     async fn close(&self) -> Result<()> {
-        // Set before anything is ended, so a `start` that races this one is refused rather than
-        // beginning a session in a boundary that is being released.
+        // Stored before the table's lock, so a `start` that takes that lock afterwards reads it and
+        // refuses; a `start` already holding it inserts, and the loop below ends what it inserted.
         self.closed.store(true, Ordering::SeqCst);
         let mut sessions = self.lock_sessions()?;
         // Every session is ended even when one refuses, and the first failure is what `close`

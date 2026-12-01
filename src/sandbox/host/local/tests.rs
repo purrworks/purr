@@ -449,6 +449,28 @@ mod processes {
     }
 
     #[tokio::test]
+    async fn a_start_after_close_is_refused_under_the_table_lock() {
+        // The failure this guards: a `start` that reads the flag before the table's lock inserts into
+        // a table `close` has cleared, and the process it leaves runs inside no boundary at all.
+        let manager = open().await;
+        let session = manager
+            .start(spec("first", &["/bin/sleep", "30"]))
+            .await
+            .unwrap();
+        manager.close().await.unwrap();
+        session.wait().await.unwrap();
+
+        let Err(error) = manager.start(spec("late", &["/bin/sleep", "30"])).await else {
+            panic!("a boundary that has been released must refuse a session");
+        };
+        assert_eq!(error.kind, ErrorKind::Conflict, "{error:?}");
+        assert_eq!(
+            error.field, None,
+            "nothing about the request is wrong: the boundary is gone"
+        );
+    }
+
+    #[tokio::test]
     async fn a_local_session_can_be_closed() {
         let manager = open().await;
         let session = manager
