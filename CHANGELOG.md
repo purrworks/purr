@@ -31,6 +31,18 @@ caller has to act on is named with the shape it changed.
   or `anthropic` alone now compile tokio's process machinery too, because one crate serves all three
   features.
 
+### Fixed
+
+- `sandbox::host::local`: four ways a working host could fail in the wrong shape. `close_input` now
+  answers `Conflict` at `stdin` when a write holds the input, instead of queueing behind a write that
+  is parked on a full pipe — the close was unavailable in exactly the case a caller reaches for it.
+  A poisoned exit lock no longer fails every later read: a panic in one task used to turn `list` and
+  `read` into `internal` for the life of the boundary, over a `SessionExit` that is a plain value and
+  cannot be half-written. `Backend::open` refuses a boundary outside a tokio runtime with
+  `Unsupported` at `runtime`, where `tokio::spawn` used to panic at the first session. And the half
+  second that `read` waits before calling a tail lost is documented as the judgement it is, rather
+  than left as a bare number.
+
 ### Changed
 
 - `sandbox::Enforcement`: output kept by a host is bounded, and now says so. `max_output_bytes`

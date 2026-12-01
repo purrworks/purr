@@ -60,6 +60,15 @@ impl Backend for Supervisor {
     }
 
     async fn open(&self, confine: &Confine) -> Result<Arc<dyn SessionManager>> {
+        // A session is tasks on a runtime, and `tokio::spawn` outside one panics rather than failing.
+        // Checked here so the answer is an error a caller can handle, at the point it can still choose
+        // what to do about it, instead of a panic inside `start`.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(Error::unsupported(
+                "this host runs sessions on a tokio runtime, so it cannot be opened without one",
+            )
+            .at("runtime"));
+        }
         // `Enforcement` has no flag for a deadline, so the one bound no host built on this supervisor
         // can declare is refused here rather than claimed and then dropped. The output cap is kept by
         // the log, so it is declared and this check does not see it.

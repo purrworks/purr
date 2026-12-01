@@ -83,8 +83,16 @@ impl crate::sandbox::Session for Session {
 
     async fn close_input(&self) -> Result<()> {
         // Dropping the handle is the close: the write end of the pipe going away is what a child reads
-        // as the end of its input.
-        let mut input = self.run.lock_stdin().await;
+        // as the end of its input. A write holds the handle while it is in the pipe, and a write to a
+        // child that is not reading parks there with a full pipe, so this does not queue behind one —
+        // it answers, because "a write is in flight" is a fact the caller can act on and a hang is not.
+        let Some(mut input) = self.run.try_lock_stdin() else {
+            return Err(Error::new(
+                ErrorKind::Conflict,
+                "a write is in flight, so the input cannot be closed yet",
+            )
+            .at("stdin"));
+        };
         if let Input::Open(_) = *input {
             *input = Input::Closed;
         }

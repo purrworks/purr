@@ -2,7 +2,7 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -35,6 +35,7 @@ pub(super) struct Run {
     ///
     /// The failure is kept as it arrived rather than folded into a message at the recording site: a
     /// wait that failed is a session whose end nobody knows, and answering `Exited` would be a guess.
+    /// That failure is the only one [`Run::exit`] can return: the lock itself cannot fail it.
     exit: Mutex<Option<io::Result<SessionExit>>>,
     /// The input side, and what became of it.
     ///
@@ -168,9 +169,18 @@ impl Run {
         }
     }
 
-    /// The input side, for the handle that writes to it or closes it.
+    /// The input side, for the handle that writes to it.
     pub(super) async fn lock_stdin(&self) -> AsyncMutexGuard<'_, Input> {
         self.stdin.lock().await
+    }
+
+    /// The input side, if no write is holding it.
+    ///
+    /// `close_input` asks this way rather than waiting: a write to a child that is not reading parks on
+    /// a full pipe while it holds this lock, so a close that queued behind it would be unavailable in
+    /// exactly the case it exists for.
+    pub(super) fn try_lock_stdin(&self) -> Option<AsyncMutexGuard<'_, Input>> {
+        self.stdin.try_lock().ok()
     }
 
     /// Stop keeping what the pipes deliver, and tell a reader parked on the log.
@@ -211,10 +221,11 @@ impl Run {
 
     /// The exit, once the task that owns the child has recorded one; `None` while it runs.
     pub(super) fn exit(&self) -> Result<Option<SessionExit>> {
-        let exit = self
-            .exit
-            .lock()
-            .map_err(|_| Error::internal("a session's exit lock was poisoned"))?;
+        // A poisoned lock is not a fact about the exit: `SessionExit` is a plain value and a panic that
+        // left the lock poisoned cannot have left it half-written. Failing here instead would make one
+        // task's panic answer every later `list` and `read` with `internal`, for the life of the
+        // boundary, which is a worse outcome than reading the value that is there.
+        let exit = self.exit.lock().unwrap_or_else(PoisonError::into_inner);
         match exit.as_ref() {
             Some(Ok(exit)) => Ok(Some(*exit)),
             Some(Err(error)) => Err(Error::internal(format!(
@@ -368,5 +379,38 @@ pub(super) fn input_error(error: io::Error) -> Error {
         .at("stdin")
     } else {
         Error::internal(format!("writing to a session's input failed: {error}")).at("stdin")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::ExitReason;
+
+    #[test]
+    fn an_exit_survives_the_lock_that_records_it_being_poisoned() {
+        // A panic in one task leaves the lock poisoned for the life of the process. `SessionExit` is a
+        // plain value, so the poison says nothing about it: failing the read instead would make one
+        // task's panic turn every later `list` and `read` on this boundary into `internal`.
+        let (run, _killed) = Run::new(None, 1024);
+        run.record(Ok(SessionExit {
+            code: Some(0),
+            signal: None,
+            reason: ExitReason::Exited,
+        }));
+
+        // The panic that poisons it, with its hook silenced so a passing test does not print one.
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Ok(_held) = run.exit.lock() {
+                panic!("a panic while the lock is held is what poisons it");
+            }
+        }));
+        std::panic::set_hook(hook);
+        assert!(poisoned.is_err(), "the lock should be poisoned");
+
+        let exit = run.exit().ok().flatten().and_then(|exit| exit.code);
+        assert_eq!(exit, Some(0), "a poisoned lock must not hide an exit");
     }
 }

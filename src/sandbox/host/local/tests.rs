@@ -215,6 +215,37 @@ async fn a_local_backend_cannot_enforce_a_deadline() {
     assert_eq!(error.field.as_deref(), Some("exec.timeout_millis"));
 }
 
+/// Run a future once, with a waker that never wakes.
+///
+/// A test that must prove a refusal *before* the first await has no runtime to run it on, and this
+/// crate carries no executor to borrow: one poll is enough to reach a check that sits at the top of the
+/// body, and `Pending` is the honest answer for anything that got further.
+fn poll_once<F: std::future::Future>(future: F) -> Option<F::Output> {
+    use std::task::{Context, Poll, Waker};
+
+    let waker = Waker::noop();
+    let mut context = Context::from_waker(waker);
+    let mut future = std::pin::pin!(future);
+    match future.as_mut().poll(&mut context) {
+        Poll::Ready(output) => Some(output),
+        Poll::Pending => None,
+    }
+}
+
+#[test]
+fn a_boundary_outside_a_runtime_is_refused_rather_than_panicking() {
+    // `tokio::spawn` outside a runtime panics, so a host that did not check would take the caller's
+    // process down at the first session instead of answering. The refusal happens in `open`, where the
+    // caller can still decide what to do about it.
+    let sandbox = Sandbox::new(Local::new());
+    let confine = Confine::default();
+    let Some(Err(error)) = poll_once(sandbox.open(&confine)) else {
+        panic!("a host whose sessions are tasks cannot be opened without a runtime");
+    };
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("runtime"), "{error:?}");
+}
+
 #[tokio::test]
 async fn a_local_backend_opens_a_boundary_that_declares_a_cap() {
     // The other half of the gate: the cap is one of the two dimensions this host keeps, so a confine
@@ -851,6 +882,35 @@ mod processes {
             Some(0),
             "a tail at zero would be the coincidence this test exists to rule out"
         );
+        manager.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_the_input_while_a_write_is_in_flight_answers_instead_of_waiting() {
+        // A child that never reads fills its pipe, and the write that filled it parks while holding the
+        // stdin handle. Waiting for that handle here would make `close_input` unavailable in exactly the
+        // case a caller reaches for it — end the input so the child sees EOF — so it answers instead.
+        let manager = open().await;
+        let session: Arc<dyn Session> =
+            Arc::from(manager.start(spec_argv("stuck", idle())).await.unwrap());
+
+        let writer = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.write(&vec![b'x'; 1 << 20]).await })
+        };
+        // Long enough for the pipe to fill and the write to park on it.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !writer.is_finished(),
+            "the write should be parked on a full pipe"
+        );
+
+        let error = session.close_input().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict, "{error:?}");
+        assert_eq!(error.field.as_deref(), Some("stdin"), "{error:?}");
+
+        session.terminate().await.unwrap();
+        let _ = writer.await.unwrap();
         manager.close().await.unwrap();
     }
 
