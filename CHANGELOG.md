@@ -28,6 +28,14 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
+- A local session that ends no longer lingers. `LocalSession::terminate` now reaps the process it
+  killed, so `Session::wait` answers at once instead of polling and the application keeps no zombie
+  for every session it ever ended, and `LocalManager::start` drops the sessions that have ended from
+  the boundary's table, so a long-lived manager holds the processes that could still produce output
+  rather than one child and every byte of output for each session it ever ran. A handle outlives its
+  entry and still answers `wait` and `read`; output a caller had not read by the time the entry was
+  dropped is gone with it. Nothing public changed.
+
 - The vendor drivers now share one URL-joining rule in `inference::driver::transport`: a base URL's
   trailing slash is trimmed before the resource path is appended, and an OpenAI gateway's
   `api-version` remains a query parameter rather than a path segment. Nothing public changed.

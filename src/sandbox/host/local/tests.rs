@@ -12,7 +12,7 @@ use crate::sandbox::{ExecPolicy, Files, NetMode, NetPolicy, Resources, Sandbox, 
 
 // Named only by the tests that run a program, so they are imported where such a program exists.
 #[cfg(unix)]
-use crate::sandbox::{ExecOptions, ExitReason, OutputChunk, Session, SessionStream};
+use crate::sandbox::{ExecOptions, ExitReason, OutputChunk, Session, SessionExit, SessionStream};
 
 /// The manager most tests start from: a confine that asks for no boundary at all.
 async fn open() -> Arc<dyn SessionManager> {
@@ -348,6 +348,61 @@ mod processes {
         }
     }
 
+    /// Whether one `PATH` value names an executable with this program name.
+    ///
+    /// The lookup `execvp` does, written out because the test's claim is about which `PATH` decides and
+    /// this is the only way to say it without naming a platform.
+    fn path_names(path: &std::ffi::OsStr, program: &str) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::env::split_paths(path).any(|dir| {
+            std::fs::metadata(dir.join(program))
+                .is_ok_and(|entry| entry.is_file() && entry.permissions().mode() & 0o111 != 0)
+        })
+    }
+
+    #[tokio::test]
+    async fn a_bare_program_name_resolves_against_the_callers_path() {
+        // The failure this guards: the doc said a child with no `PATH` resolved a bare `argv[0]` through a
+        // platform default, so an allow-list that left `PATH` out looked independent of the host's own
+        // environment. Every other test here names an absolute path, so nothing had checked it.
+        let manager = open().await;
+        let caller_path = std::env::var_os("PATH");
+        let named = caller_path
+            .as_deref()
+            .is_some_and(|path| path_names(path, "sh"));
+
+        let started = manager
+            .start(spec("bare", &["sh", "-c", "printf ran"]))
+            .await;
+
+        match started {
+            Ok(session) => {
+                // A caller with no `PATH` of its own leaves the platform default to decide, which this
+                // test cannot compute, so it judges only the run where the caller's `PATH` decides.
+                assert!(
+                    caller_path.is_none() || named,
+                    "a bare argv started although the caller's PATH does not name it: {caller_path:?}"
+                );
+                let (exit, output) = session.collect().await.unwrap();
+                assert_eq!(
+                    text(&output.chunks, SessionStream::Stdout),
+                    b"ran".to_vec(),
+                    "the program the caller's PATH names is the one that ran"
+                );
+                assert_eq!(exit.code, Some(0), "{exit:?}");
+            }
+            Err(error) => {
+                assert!(
+                    !named,
+                    "the caller's PATH names the program, so a bare argv must resolve: {error:?}"
+                );
+                assert_eq!(error.kind, ErrorKind::NotFound, "{error:?}");
+                assert_eq!(error.field.as_deref(), Some("argv"));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_local_session_reads_output_in_order() {
         let manager = open().await;
@@ -404,6 +459,64 @@ mod processes {
             .build()
             .unwrap()
             .block_on(future)
+    }
+
+    /// A session's exit, awaited on a thread of its own, so a `wait` that never returns fails the test
+    /// instead of hanging the suite.
+    fn wait_within(session: &Arc<dyn Session>, within: Duration) -> SessionExit {
+        let session = Arc::clone(session);
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(run_blocking(session.wait()));
+        });
+        received
+            .recv_timeout(within)
+            .unwrap_or_else(|_| {
+                panic!("a terminated session must be reaped, so its exit is already there")
+            })
+            .unwrap()
+    }
+
+    /// What `ps` says about one process: `Z` while it is a zombie, empty once it is gone.
+    ///
+    /// A zombie is the one thing a reap leaves behind or not, and this is where a test can see it: the
+    /// child the host reaped is not reachable from here.
+    fn process_state(pid: u32) -> String {
+        let listing = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&listing.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn a_terminated_session_is_reaped_and_its_exit_answers_twice() {
+        // The failure this guards: `terminate` only killed, and `std::process::Child` neither kills nor
+        // waits when it is dropped, so every session this host ended left a zombie behind for the life
+        // of the application and a `wait` after it polled a child nobody had reaped.
+        let manager = run_blocking(open());
+        let session: Arc<dyn Session> =
+            Arc::from(run_blocking(manager.start(spec("reaped", &["/bin/sleep", "30"]))).unwrap());
+        let pid = session.pid().unwrap();
+        run_blocking(session.terminate()).unwrap();
+
+        // Read before any `wait`, which would reap the process itself and hide the answer.
+        let state = process_state(pid);
+        assert!(
+            !state.starts_with('Z'),
+            "the process was killed but not reaped, so it stays a zombie: {state:?}"
+        );
+
+        let exit = wait_within(&session, Duration::from_secs(5));
+        assert_eq!(exit.reason, ExitReason::Terminated, "{exit:?}");
+        assert_eq!(exit.signal, Some(9), "SIGKILL is what this host sends");
+        assert_eq!(exit.code, None);
+
+        let again = wait_within(&session, Duration::from_secs(5));
+        assert_eq!(
+            again, exit,
+            "a second wait reads the exit the reap stored rather than polling for another"
+        );
     }
 
     #[tokio::test]
@@ -463,6 +576,46 @@ mod processes {
             assert!(info.pid.is_some(), "{info:?}");
             assert!(info.exit.is_none(), "{info:?}");
         }
+        manager.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ended_session_leaves_the_table_at_the_next_start() {
+        // The failure this guards: `close` was the only prune, so a manager that ran a thousand short
+        // sessions kept a child and every byte of output for every one of them, however long ago it
+        // ended.
+        let manager = open().await;
+        let first = manager
+            .start(spec("short", &["/bin/sh", "-c", "exit 0"]))
+            .await
+            .unwrap();
+        let exit = first.wait().await.unwrap();
+        assert_eq!(exit.reason, ExitReason::Exited, "{exit:?}");
+        assert_eq!(
+            manager.list().await.unwrap().len(),
+            1,
+            "an ended session stays listed until something forgets it"
+        );
+
+        let _next = manager
+            .start(spec("next", &["/bin/sleep", "30"]))
+            .await
+            .unwrap();
+        let listed = manager.list().await.unwrap();
+        let ids: Vec<&str> = listed.iter().map(|info| info.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["next"],
+            "a session that has ended is not what the boundary still holds: {listed:?}"
+        );
+
+        // The handle outlives the entry it came from, which is why the manager holds an `Arc<Run>`
+        // rather than the caller's only way to the process.
+        assert_eq!(
+            first.wait().await.unwrap(),
+            exit,
+            "a pruned session's handle still answers its exit"
+        );
         manager.close().await.unwrap();
     }
 

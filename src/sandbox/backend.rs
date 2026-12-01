@@ -172,6 +172,8 @@ pub trait SessionManager: Send + Sync {
     ///
     /// An empty list means "no reliable source", which is why the doc says so: a caller asking
     /// whether it left anything behind needs to read this as "unknown at worst", not as "nothing".
+    /// A backend keeps its own bookkeeping, so a session that has ended may stay listed until that
+    /// backend forgets it, with `running: false` and `exit` set; the handle answers `wait` either way.
     /// After [`SessionManager::close`] it is always empty.
     async fn list(&self) -> Result<Vec<SessionInfo>>;
 
