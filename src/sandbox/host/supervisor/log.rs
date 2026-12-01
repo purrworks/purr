@@ -37,7 +37,11 @@ pub(super) struct Log {
     /// What the held chunks weigh, so dropping to make room does not have to add them up.
     bytes: usize,
     /// How many bytes may be held.
-    cap: u64,
+    ///
+    /// In `usize` because that is the unit `trim` and the run bound are arithmetic in: one conversion
+    /// when the log is built, rather than one per comparison that could each round a cap differently.
+    /// A cap past what this target can address is every byte the host could hold.
+    cap: usize,
     /// One past the last chunk handed to a reader.
     ///
     /// A chunk a reader has already been given is closed to growth: the cursor names the chunk, so
@@ -55,13 +59,13 @@ impl Log {
             chunks: VecDeque::new(),
             first_seq: 0,
             bytes: 0,
-            cap,
+            cap: usize::try_from(cap).unwrap_or(usize::MAX),
             published: 0,
             open: 2,
         }
     }
 
-    /// Take one chunk of output, dropping the oldest while the cap is exceeded.
+    /// Take what one read produced, dropping the oldest while the cap is exceeded.
     ///
     /// What a pump read is only one *read*, not one unit a caller cares about: a writer that emits a
     /// line at a time hands over tens of bytes, and one chunk per line costs a clone per line and a
@@ -69,21 +73,28 @@ impl Log {
     /// it, up to the size one read can produce — the unit a page counts stays bounded, while a chatty
     /// writer stops costing a chunk a line. A chunk a reader has already been given is not a candidate:
     /// it is closed to growth the moment it is published.
-    pub(super) fn push(&mut self, stream: SessionStream, bytes: Vec<u8>) {
+    ///
+    /// A read arrives as a slice, because a joined read is only copied into the chunk that already
+    /// holds its bytes: the one allocation is `to_vec`, on the path that starts a chunk.
+    pub(super) fn push(&mut self, stream: SessionStream, bytes: &[u8]) {
         let run = self.run_bound();
         if let Some(last) = self.chunks.back_mut()
             && last.stream == stream
             && last.seq >= self.published
             && last.bytes.len().saturating_add(bytes.len()) <= run
         {
-            last.bytes.extend_from_slice(&bytes);
+            last.bytes.extend_from_slice(bytes);
             self.bytes = self.bytes.saturating_add(bytes.len());
             self.trim();
             return;
         }
         let seq = self.first_seq + self.chunks.len() as u64;
         self.bytes = self.bytes.saturating_add(bytes.len());
-        self.chunks.push_back(OutputChunk { seq, stream, bytes });
+        self.chunks.push_back(OutputChunk {
+            seq,
+            stream,
+            bytes: bytes.to_vec(),
+        });
         self.trim();
     }
 
@@ -95,7 +106,7 @@ impl Log {
     /// means what it says. A cap below one run therefore keeps about one run, which is what `min` here
     /// says and not a second rule.
     fn run_bound(&self) -> usize {
-        CHUNK_BYTES.min(usize::try_from(self.cap).unwrap_or(usize::MAX))
+        CHUNK_BYTES.min(self.cap)
     }
 
     /// Drop the oldest chunks while the cap is exceeded.
@@ -103,7 +114,7 @@ impl Log {
     /// The newest chunk is kept even when it alone is over the cap: a page has to carry something, and
     /// a chunk that arrived is a fact a caller may already be reading.
     fn trim(&mut self) {
-        while self.bytes > self.cap as usize && self.chunks.len() > 1 {
+        while self.bytes > self.cap && self.chunks.len() > 1 {
             let Some(dropped) = self.chunks.pop_front() else {
                 break;
             };
@@ -174,9 +185,10 @@ mod tests {
 
     /// A log filled with `chunks` chunks of `size` bytes, none of them read yet.
     fn filled(cap: u64, size: usize, chunks: usize) -> Log {
+        let read = vec![b'x'; size];
         let mut log = Log::new(cap);
         for _ in 0..chunks {
-            log.push(SessionStream::Stdout, vec![b'x'; size]);
+            log.push(SessionStream::Stdout, &read);
         }
         log
     }
@@ -188,7 +200,7 @@ mod tests {
         // per line.
         let mut log = Log::new(1024);
         for _ in 0..20 {
-            log.push(SessionStream::Stdout, vec![b'x'; 10]);
+            log.push(SessionStream::Stdout, &[b'x'; 10]);
         }
         let page = log.page(0, usize::MAX, false);
         assert_eq!(page.chunks.len(), 1, "{page:?}");
@@ -202,11 +214,11 @@ mod tests {
         // could ask for again: the reader would sit at the next sequence number while the chunk it has
         // read kept growing behind it. Growth stops the moment a page publishes it.
         let mut log = Log::new(1024);
-        log.push(SessionStream::Stdout, vec![b'x'; 10]);
+        log.push(SessionStream::Stdout, &[b'x'; 10]);
         let first = log.page(0, usize::MAX, false);
         assert_eq!(first.next_seq, 1, "{first:?}");
 
-        log.push(SessionStream::Stdout, vec![b'y'; 10]);
+        log.push(SessionStream::Stdout, &[b'y'; 10]);
         let second = log.page(1, usize::MAX, false);
         assert_eq!(
             second.chunks.len(),
@@ -222,9 +234,9 @@ mod tests {
         // The two streams are interleaved in one log, so a run of stdout must not swallow the stderr
         // line that came between them.
         let mut log = Log::new(1024);
-        log.push(SessionStream::Stdout, vec![b'a'; 8]);
-        log.push(SessionStream::Stderr, vec![b'b'; 8]);
-        log.push(SessionStream::Stdout, vec![b'c'; 8]);
+        log.push(SessionStream::Stdout, &[b'a'; 8]);
+        log.push(SessionStream::Stderr, &[b'b'; 8]);
+        log.push(SessionStream::Stdout, &[b'c'; 8]);
         let page = log.page(0, usize::MAX, false);
         let streams: Vec<SessionStream> = page.chunks.iter().map(|chunk| chunk.stream).collect();
         assert_eq!(
@@ -244,7 +256,7 @@ mod tests {
         // become one chunk the size of the cap, and every page would clone the whole log.
         let mut log = Log::new(1 << 20);
         for _ in 0..4 {
-            log.push(SessionStream::Stdout, vec![b'x'; CHUNK / 2]);
+            log.push(SessionStream::Stdout, &[b'x'; CHUNK / 2]);
         }
         let page = log.page(0, usize::MAX, false);
         assert_eq!(page.chunks.len(), 2, "{page:?}");
@@ -258,9 +270,10 @@ mod tests {
         // under a smaller cap would be a chunk `trim` cannot drop, so the log would keep a read's worth
         // of output under a cap that said otherwise.
         let cap = CHUNK / 2;
+        let read = vec![b'x'; cap / 4];
         let mut log = Log::new(cap as u64);
         for _ in 0..8 {
-            log.push(SessionStream::Stdout, vec![b'x'; cap / 4]);
+            log.push(SessionStream::Stdout, &read);
         }
         let page = log.page(0, usize::MAX, false);
         assert_eq!(page.chunks.len(), 1, "{page:?}");
@@ -287,15 +300,15 @@ mod tests {
         // The boundary the arithmetic has to get right at both ends: a cap of exactly two chunks keeps
         // two, and the third arrival is what pushes the first out.
         let mut log = Log::new(2 * CHUNK as u64);
-        log.push(SessionStream::Stdout, vec![b'x'; CHUNK]);
-        log.push(SessionStream::Stdout, vec![b'x'; CHUNK]);
+        log.push(SessionStream::Stdout, &[b'x'; CHUNK]);
+        log.push(SessionStream::Stdout, &[b'x'; CHUNK]);
         assert_eq!(
             log.page(0, usize::MAX, false).dropped_before,
             None,
             "both fit"
         );
 
-        log.push(SessionStream::Stdout, vec![b'x'; CHUNK]);
+        log.push(SessionStream::Stdout, &[b'x'; CHUNK]);
         let page = log.page(0, usize::MAX, false);
         assert_eq!(page.dropped_before, Some(1), "{page:?}");
         assert_eq!(
@@ -325,7 +338,7 @@ mod tests {
         let page = log.page(0, usize::MAX, false);
         assert_eq!(page.dropped_before, None, "{page:?}");
 
-        log.push(SessionStream::Stdout, vec![b'y'; CHUNK]);
+        log.push(SessionStream::Stdout, &[b'y'; CHUNK]);
         let current = log.page(2, usize::MAX, false);
         assert_eq!(current.dropped_before, None, "{current:?}");
 
@@ -342,7 +355,7 @@ mod tests {
         assert_eq!(current.chunks.len(), 3);
 
         for _ in 0..3 {
-            log.push(SessionStream::Stdout, vec![b'y'; CHUNK]);
+            log.push(SessionStream::Stdout, &[b'y'; CHUNK]);
         }
 
         let behind = log.page(0, usize::MAX, false);
