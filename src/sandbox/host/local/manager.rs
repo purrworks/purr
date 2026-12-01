@@ -85,11 +85,16 @@ impl SessionManager for LocalManager {
     /// Start one session, in this boundary's environment.
     ///
     /// The child inherits nothing: `EnvPolicy.allow` is the whole of what it sees, an empty list is an
-    /// empty environment (which is what `EnvPolicy` says), and `inject` is set on top. One
-    /// consequence is worth naming: with no `PATH` a bare `argv[0]` is resolved through the
-    /// operating system's default search path — `/bin:/usr/bin` on Unix — not the caller's, so an
-    /// allow-list that runs a command by name lists `PATH`, or the argv names an absolute path. An
-    /// allow-list entry this host does not have is absent rather than an error, because a variable
+    /// empty environment (which is what `EnvPolicy` says), and `inject` is set on top.
+    ///
+    /// One consequence is worth naming: a bare `argv[0]` is not looked up in the child's environment.
+    /// On Unix the lookup is `execvp`'s, which reads the **calling process's** `PATH`, and the platform
+    /// default (`confstr(_CS_PATH)`, normally `/bin:/usr/bin`) applies only when the caller has no
+    /// `PATH` of its own. So an allow-list that runs a command by name lists `PATH`, or the argv names
+    /// an absolute path: program resolution is one place where the child still depends on the host's
+    /// environment, and cutting that dependency is why the allow-list exists.
+    ///
+    /// An allow-list entry this host does not have is absent rather than an error, because a variable
     /// that is not passed through is exactly what "not passed through" means.
     ///
     /// A per-call `timeout_millis`, `stdin` and the `Resources` ceilings are refused rather than

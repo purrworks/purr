@@ -348,6 +348,61 @@ mod processes {
         }
     }
 
+    /// Whether one `PATH` value names an executable with this program name.
+    ///
+    /// The lookup `execvp` does, written out because the test's claim is about which `PATH` decides and
+    /// this is the only way to say it without naming a platform.
+    fn path_names(path: &std::ffi::OsStr, program: &str) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::env::split_paths(path).any(|dir| {
+            std::fs::metadata(dir.join(program))
+                .is_ok_and(|entry| entry.is_file() && entry.permissions().mode() & 0o111 != 0)
+        })
+    }
+
+    #[tokio::test]
+    async fn a_bare_program_name_resolves_against_the_callers_path() {
+        // The failure this guards: the doc said a child with no `PATH` resolved a bare `argv[0]` through a
+        // platform default, so an allow-list that left `PATH` out looked independent of the host's own
+        // environment. Every other test here names an absolute path, so nothing had checked it.
+        let manager = open().await;
+        let caller_path = std::env::var_os("PATH");
+        let named = caller_path
+            .as_deref()
+            .is_some_and(|path| path_names(path, "sh"));
+
+        let started = manager
+            .start(spec("bare", &["sh", "-c", "printf ran"]))
+            .await;
+
+        match started {
+            Ok(session) => {
+                // A caller with no `PATH` of its own leaves the platform default to decide, which this
+                // test cannot compute, so it judges only the run where the caller's `PATH` decides.
+                assert!(
+                    caller_path.is_none() || named,
+                    "a bare argv started although the caller's PATH does not name it: {caller_path:?}"
+                );
+                let (exit, output) = session.collect().await.unwrap();
+                assert_eq!(
+                    text(&output.chunks, SessionStream::Stdout),
+                    b"ran".to_vec(),
+                    "the program the caller's PATH names is the one that ran"
+                );
+                assert_eq!(exit.code, Some(0), "{exit:?}");
+            }
+            Err(error) => {
+                assert!(
+                    !named,
+                    "the caller's PATH names the program, so a bare argv must resolve: {error:?}"
+                );
+                assert_eq!(error.kind, ErrorKind::NotFound, "{error:?}");
+                assert_eq!(error.field.as_deref(), Some("argv"));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_local_session_reads_output_in_order() {
         let manager = open().await;
