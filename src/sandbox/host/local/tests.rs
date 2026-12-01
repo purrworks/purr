@@ -771,6 +771,48 @@ mod processes {
     }
 
     #[tokio::test]
+    async fn a_tail_that_was_called_lost_never_arrives_later() {
+        // The claim the field makes, tested the way a review broke it: a grandchild writes *after* the
+        // page said the coordinate was unreadable. If the pumps kept it, a later read at that cursor
+        // would hand back the very bytes the page called lost, and `eof` would go from true to false.
+        let manager = open().await;
+        let session = manager
+            .start(spec(
+                "late",
+                &["/bin/sh", "-c", "(sleep 1; echo late) & echo early"],
+            ))
+            .await
+            .unwrap();
+
+        let mut cursor = 0;
+        let mut printed: Vec<u8> = Vec::new();
+        let tail = loop {
+            let page = session.read(cursor, 4096).await.unwrap();
+            cursor = page.next_seq;
+            printed.extend(page.chunks.iter().flat_map(|chunk| chunk.bytes.clone()));
+            if page.eof {
+                break page;
+            }
+        };
+        assert_eq!(
+            printed, b"early\n",
+            "what the process wrote before it ended"
+        );
+        assert_eq!(tail.tail_lost, Some(1), "{tail:?}");
+
+        // The grandchild writes a second later. The answer must stay what the page said.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let after = session.read(cursor, 4096).await.unwrap();
+        assert!(
+            after.chunks.is_empty(),
+            "the lost tail arrived anyway: {after:?}"
+        );
+        assert!(after.eof, "{after:?}");
+        assert_eq!(after.tail_lost, Some(cursor), "{after:?}");
+        manager.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_local_session_can_be_closed() {
         let manager = open().await;
         let session = manager

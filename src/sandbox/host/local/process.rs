@@ -16,6 +16,15 @@ use crate::sandbox::{ExitReason, OutputChunk, SessionExit, SessionOutput, Sessio
 /// process can exit with a grandchild still holding that pipe, so neither can park forever.
 pub(super) const EXIT_POLL: Duration = Duration::from_millis(5);
 
+/// How long a reader waits after the process ends before deciding the tail is lost.
+///
+/// One pump poll is not enough: a pipe whose only writer died returns EOF at once, but the thread
+/// holding it may not have been scheduled yet, and a busy machine can take milliseconds to get there.
+/// Too short a window truncates output that was about to arrive — which is what a single poll did on
+/// the slowest runner in the gate. This window is generous because the cost of being wrong is one
+/// direction only: waiting is latency on a rare case, truncating is lost output.
+const TAIL_GRACE: Duration = Duration::from_millis(500);
+
 /// How much one read takes off a pipe, and so the largest chunk a page can carry.
 const CHUNK_BYTES: usize = 8 * 1024;
 
@@ -35,6 +44,12 @@ pub(super) struct Run {
     wake: Condvar,
     /// Whether this host ended the process, which is what tells `Terminated` from `Signaled`.
     terminated: AtomicBool,
+    /// Whether a reader gave up on the tail, after which the pumps keep nothing more.
+    ///
+    /// Without this the field would be a claim the log keeps breaking: the pumps are detached and the
+    /// log is not trimmed, so the grandchild's next bytes would be pushed at the very sequence number
+    /// the page called unreadable, and a later read would deliver them.
+    abandoned: AtomicBool,
 }
 
 impl Run {
@@ -54,6 +69,7 @@ impl Run {
             }),
             wake: Condvar::new(),
             terminated: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
         }
     }
 
@@ -78,7 +94,8 @@ impl Run {
         let mut graced = false;
         loop {
             let exited = self.poll_exit()?.is_some();
-            let page = log.page(after_seq, max_bytes);
+            let abandoned = self.abandoned.load(Ordering::SeqCst);
+            let page = log.page(after_seq, max_bytes, abandoned);
             // Output the pumps have taken is handed over even when the process is gone: a child that
             // exits after writing leaves its last bytes in the pipe, and dropping them would make the
             // tail loss cover something that was actually read.
@@ -90,16 +107,16 @@ impl Run {
             }
             if exited {
                 if graced {
-                    // One wait has passed with the process gone and nothing new: whatever the pipe
-                    // still holds is held by someone else, and this host stops here rather than
-                    // park on a process that has already ended.
+                    // The grace has passed with the process gone and nothing new: whatever the pipe
+                    // still holds is held by someone else. The pumps are told to keep nothing more, so
+                    // the coordinate this page hands back is one no later read can contradict.
+                    self.abandoned.store(true, Ordering::SeqCst);
+                    self.wake.notify_all();
                     return Ok(SessionOutput {
                         next_seq: after_seq,
                         chunks: Vec::new(),
                         eof: true,
                         dropped_before: None,
-                        // The cursor the caller asked from is where the unreadable output starts: the
-                        // pumps are still parked on a pipe whose writer is gone.
                         tail_lost: Some(after_seq),
                     });
                 }
@@ -107,10 +124,12 @@ impl Run {
             }
             // A bounded wait, not an unbounded one: the notifier is a pump, and a pump ends only when
             // its pipe closes. A process that exits while a grandchild holds the pipes notifies
-            // nothing, so the wait has to come back and look at the exit.
+            // nothing, so the wait has to come back and look at the exit. The window is the tail
+            // grace once the process is gone, and one poll while it is still running.
+            let window = if exited { TAIL_GRACE } else { EXIT_POLL };
             let (guard, _) = self
                 .wake
-                .wait_timeout(log, EXIT_POLL)
+                .wait_timeout(log, window)
                 .map_err(|_| Error::internal("a session's output lock was poisoned").at("read"))?;
             log = guard;
         }
@@ -125,6 +144,11 @@ impl Run {
     /// Add one chunk of output, at the next sequence number.
     fn push(&self, stream: SessionStream, bytes: Vec<u8>) {
         if let Ok(mut log) = self.log.lock() {
+            if self.abandoned.load(Ordering::SeqCst) {
+                // The reader has said it will not look again, so keeping this would make the coordinate
+                // it was given a lie.
+                return;
+            }
             let seq = log.chunks.len() as u64;
             log.chunks.push(OutputChunk { seq, stream, bytes });
         }
@@ -217,7 +241,7 @@ impl Log {
     ///
     /// `eof` is the pipes' answer: both have closed. Whether the *process* has ended is the reader's
     /// question, because a child exits before its pumps have drained what is already in the pipe.
-    fn page(&self, after_seq: u64, max_bytes: usize) -> SessionOutput {
+    fn page(&self, after_seq: u64, max_bytes: usize, abandoned: bool) -> SessionOutput {
         let start = usize::try_from(after_seq).unwrap_or(usize::MAX);
         let mut chunks: Vec<OutputChunk> = Vec::new();
         let mut taken = 0;
@@ -231,12 +255,15 @@ impl Log {
             chunks.push(chunk.clone());
         }
         let next_seq = chunks.last().map_or(after_seq, |chunk| chunk.seq + 1);
+        let drained = start.saturating_add(chunks.len()) >= self.chunks.len();
         SessionOutput {
             next_seq,
-            eof: self.open == 0 && start.saturating_add(chunks.len()) >= self.chunks.len(),
+            // An abandoned tail ends the output as far as a caller is concerned: the pipes are still
+            // open, and nothing that arrives on them will be kept.
+            eof: drained && (self.open == 0 || abandoned),
+            tail_lost: abandoned.then_some(after_seq),
             chunks,
             dropped_before: None,
-            tail_lost: None,
         }
     }
 }

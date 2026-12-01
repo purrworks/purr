@@ -35,8 +35,10 @@ caller has to act on is named with the shape it changed.
   `dyn Session::collect` never returned. `eof` still means "this host will not read any more"; the new
   field says what that cost, and its shape mirrors `dropped_before` at the other end of the log — a
   prefix a backend discarded is named, and so is a tail it abandoned. `None` is an output that ended
-  with its process. Bytes the pumps have already taken are handed over first, so a short-lived process
-  is not truncated by the rule.
+  with its process. The guarantee is kept rather than asserted: once a page names the coordinate the
+  pumps stop keeping what their pipes deliver, so a later read there returns nothing instead of the
+  bytes the page called lost, and `eof` never goes back to false. Bytes already taken are handed over
+  first, so a short-lived process is not truncated by the rule.
 - `sandbox::host::local` no longer exports `LocalManager` and `LocalSession`. Both are built only by
   that host and reached only through `Backend::open` and `SessionManager::start`, so the names
   advertised two types a caller could neither construct nor name to any effect.

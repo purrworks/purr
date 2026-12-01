@@ -42,7 +42,11 @@ pub struct SessionOutput {
     pub next_seq: u64,
     /// The chunks after the requested cursor.
     pub chunks: Vec<OutputChunk>,
-    /// Whether the process has finished writing.
+    /// Whether this host has no more output to give.
+    ///
+    /// Not "the process exited": a backend may stop reading while something else still holds a pipe,
+    /// and [`SessionOutput::tail_lost`] is how it says so. Once this is true for a session it stays
+    /// true — the host keeps nothing after it stops reading.
     pub eof: bool,
     /// Output before this position was dropped and can no longer be read.
     ///
@@ -52,7 +56,9 @@ pub struct SessionOutput {
     /// The position from which output will never be readable, because the process ended while
     /// something else still held its pipes open.
     ///
-    /// `eof` means "this host will not read any more"; this says what that cost. It is the mirror of
+    /// This is the counterpart to `eof`, not a guess about the future: once a page carries it, the
+    /// backend has stopped keeping what its pipes deliver, so a later read at that cursor returns
+    /// nothing rather than the bytes this page called lost. It is the mirror of
     /// [`SessionOutput::dropped_before`] at the other end of the log: that one names a prefix a
     /// backend had to discard, this one names a tail it had to abandon. `None` is an output that
     /// ended with its process.
