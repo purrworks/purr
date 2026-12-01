@@ -7,6 +7,9 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
+- The model-reference rule moved into `inference::driver::model`: both drivers now share
+  response-model construction, default-model fallback and the vendor check. Nothing public changed.
+
 - The vendor drivers now share one transport rule in `inference::driver::transport`: client
   construction, per-call deadlines, response-header reading and transport-error mapping no longer
   live in two copies. `request_id` tries `request-id` and then falls back to `x-request-id` in both

@@ -226,39 +226,13 @@ impl Generator for Anthropic {
 /// The routes this driver's generator serves.
 const ACCEPTS: &[&str] = &[MessagesOptions::ID];
 
-/// The model a call resolves to, refusing a name this driver cannot route.
-///
-/// The vendor half of a `ModelRef` is what says this driver was meant at all, so a request naming
-/// another vendor is refused locally rather than spending a request on a 404.
+/// The model a call resolves to, through the fallback and vendor check every driver shares.
 pub(crate) fn model_of(request: &ModelRequest, config: &Config) -> Result<ModelRef> {
-    let model = match &request.model {
-        Some(model) => model.clone(),
-        None => {
-            let id = config.default_model.as_ref().ok_or_else(|| {
-                Error::invalid("the request names no model, and this driver has no default")
-                    .at("model")
-            })?;
-            answering_model(config.vendor(), id.as_str())?
-        }
-    };
-    if model.vendor() != config.vendor() {
-        return Err(Error::invalid(format!(
-            "this driver answers to {:?}, and the request names {model}",
-            config.vendor()
-        ))
-        .at("model"));
-    }
-    Ok(model)
-}
-
-/// The reference a host's own model name becomes, without losing a slash inside it.
-///
-/// A model id may contain a separator — a gateway may publish `vendor/name` — so formatting
-/// `vendor/name` and parsing it back would report the whole string as the vendor half. This builds the
-/// two halves separately.
-pub(crate) fn answering_model(vendor: &str, name: &str) -> Result<ModelRef> {
-    let id = crate::inference::ModelId::new(name)?;
-    ModelRef::new(format!("{vendor}/{}", id.as_str()))
+    crate::inference::driver::model::resolve_model(
+        request.model.as_ref(),
+        config.vendor(),
+        config.default_model.as_ref(),
+    )
 }
 
 /// The envelope every refusal arrives in.

@@ -627,41 +627,13 @@ pub(crate) fn model_of(request: &ModelRequest, config: &Config) -> Result<ModelR
     resolve_model(request.model.as_ref(), config)
 }
 
-/// The model a call resolves to, refusing a name this driver cannot route.
-///
-/// Shared by every route: the vendor half of a `ModelRef` is what says this driver was meant at all.
+/// The model an embedding or decision call resolves to, through the rule every driver shares.
 pub(crate) fn resolve_model(model: Option<&ModelRef>, config: &Config) -> Result<ModelRef> {
-    let model = match model {
-        Some(model) => model.clone(),
-        None => {
-            let id = config.default_model.as_ref().ok_or_else(|| {
-                Error::invalid("the request names no model, and this driver has no default")
-                    .at("model")
-            })?;
-            answering_model(config.vendor(), id.as_str())?
-        }
-    };
-    if model.vendor() != config.vendor() {
-        // The route is wrong, and the answer is a local coordinate rather than the 404 the server
-        // would eventually give for a model it has never heard of.
-        return Err(Error::invalid(format!(
-            "this driver answers to {:?}, and the request names {model}",
-            config.vendor()
-        ))
-        .at("model"));
-    }
-    Ok(model)
-}
-
-/// The reference a provider's own model name becomes, without losing a slash inside it.
-///
-/// A model id may contain a separator — `meta-llama/Llama-3.3-70B-Instruct` is a real one — so
-/// formatting `vendor/name` and parsing it back would report the whole string as the vendor half.
-/// This builds the two halves separately, which is why a response model is never round-tripped
-/// through a formatted reference.
-pub(crate) fn answering_model(vendor: &str, name: &str) -> Result<ModelRef> {
-    let id = crate::inference::ModelId::new(name)?;
-    ModelRef::new(format!("{vendor}/{}", id.as_str()))
+    crate::inference::driver::model::resolve_model(
+        model,
+        config.vendor(),
+        config.default_model.as_ref(),
+    )
 }
 
 /// One header, or the error naming which one could not be built.
@@ -694,16 +666,6 @@ mod tests {
 
     fn driver(auth: Auth) -> Result<Driver> {
         Driver::new(Config::new(auth))
-    }
-
-    #[test]
-    fn an_answering_model_name_with_a_slash_is_not_a_vendor_change() {
-        // Providers publish ids with separators in them. Joining `vendor/name` and parsing it back
-        // would take the first half as the vendor, and a wrong vendor is a wrong bill.
-        let model = answering_model("openai", "meta-llama/Llama-3.3-70B-Instruct").unwrap();
-        assert_eq!(model.vendor(), "openai");
-        assert_eq!(model.name(), "meta-llama/Llama-3.3-70B-Instruct");
-        assert_eq!(model.as_str(), "openai/meta-llama/Llama-3.3-70B-Instruct");
     }
 
     #[test]
