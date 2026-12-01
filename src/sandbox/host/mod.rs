@@ -4,7 +4,11 @@
 //! sits in a directory of its own: this is where a kernel mechanism is named, and where a crate that
 //! arrives behind a feature is allowed, because a platform's interface is not the core's.
 //!
-//! One host ships: [`local`], behind `sandbox-local`. It starts a real process and confines nothing. It
+//! Nothing here is compiled unless a host's feature is on, and each host says which one at its own
+//! `mod` line — the same arrangement `inference/driver` uses, so a reader who opens this file sees the
+//! gate beside the host it belongs to rather than a level above it.
+//!
+//! One host ships: `local`, behind `sandbox-local`. It starts a real process and confines nothing. It
 //! is not a sandbox and does not pretend to be one — every boundary it cannot keep is reported as
 //! `false`, so `Sandbox::open` refuses a confinement rather than running without it.
 //!
@@ -18,5 +22,7 @@
 //! cursor, the exit and the manager's lifecycle — sits in `supervisor` beside it, so a second host
 //! supplies its claims and its wrapped argv rather than another copy of the process plumbing.
 
+#[cfg(feature = "sandbox-local")]
 pub mod local;
+#[cfg(feature = "sandbox-local")]
 mod supervisor;
