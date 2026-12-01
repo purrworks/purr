@@ -19,7 +19,7 @@
 use std::io::Write as _;
 
 use purr_kit::inference::driver::anthropic::{
-    Anthropic, Auth, CacheControl, Config, Endpoint, MessagesOptions, Thinking, ToolChoice,
+    Anthropic, Auth, CacheControl, Config, Endpoint, Extra, MessagesOptions, Thinking, ToolChoice,
 };
 use purr_kit::inference::{GenerateResponse, ModelRef, ModelRequest, Provider, StreamEvent};
 use purr_kit::{
@@ -51,12 +51,15 @@ async fn main() {
     let mut config = match std::env::var("ANTHROPIC_BASE_URL") {
         Ok(base_url) if !base_url.is_empty() => Config {
             endpoint: Endpoint::Compatible { base_url },
-            ..Config::new(Auth::Bearer(key))
+            ..Config::new(Auth::Bearer(key), Extra::default())
         },
-        _ => Config::new(Auth::Header {
-            name: "x-api-key".to_owned(),
-            value: key,
-        }),
+        _ => Config::new(
+            Auth::Header {
+                name: "x-api-key".to_owned(),
+                value: key,
+            },
+            Extra::default(),
+        ),
     };
     config.vendor = Some("anthropic".to_owned());
     let driver = match Anthropic::new(config) {

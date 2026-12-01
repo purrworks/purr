@@ -17,6 +17,9 @@ mod auth;
 pub mod anthropic;
 
 #[cfg(any(feature = "openai", feature = "anthropic"))]
+mod config;
+
+#[cfg(any(feature = "openai", feature = "anthropic"))]
 mod frames;
 
 #[cfg(any(feature = "openai", feature = "anthropic"))]

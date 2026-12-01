@@ -5,12 +5,7 @@
 //! [`Anthropic::new`](super::Anthropic) rather than at the first call, because a wrong base URL and an
 //! empty key are the same class of mistake — they are wrong before any request exists.
 
-use std::collections::BTreeMap;
-use std::time::Duration;
-
 use crate::error::{Error, Result};
-use crate::inference::ModelId;
-use crate::inference::driver::Auth;
 
 /// The route inside an endpoint, one variant per operation the driver serves.
 ///
@@ -59,91 +54,48 @@ impl Endpoint {
     pub(crate) fn url(&self, resource: Resource) -> String {
         format!("{}/{}", self.base_url(), resource.path())
     }
-
-    /// Refuse a base URL that is not one.
-    fn validate(&self) -> Result<()> {
-        let base = match self {
-            Self::Anthropic => return Ok(()),
-            Self::Compatible { base_url } => base_url,
-        };
-        if !(base.starts_with("https://") || base.starts_with("http://")) {
-            return Err(Error::invalid(format!(
-                "a base URL starts with http:// or https://, got {base:?}"
-            ))
-            .at("endpoint.base_url"));
-        }
-        Ok(())
-    }
 }
 
-/// Everything an [`Anthropic`](super::Anthropic) driver is built with.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Config {
-    /// Where requests go.
-    pub endpoint: Endpoint,
-    /// What they carry. `x-api-key`, as [`Auth::Header`], is the shape this host wants.
-    pub auth: Auth,
+/// Anthropic's required version header, separate from the configuration every driver shares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Extra {
     /// The `anthropic-version` header, sent on every request.
     ///
     /// Not optional: this wire answers a request without it with a 400 rather than with a default, so
     /// a version is a fact the caller holds and the driver sends.
     pub api_version: String,
-    /// The `ModelRef` vendor this driver answers to.
-    ///
-    /// `None` uses `anthropic`. Set it when a proxy publishes its own label and its callers write
-    /// `ModelRef::new("my-proxy/claude-sonnet-4-5")`.
-    pub vendor: Option<String>,
-    /// One call's deadline, headers to last byte.
-    ///
-    /// Two minutes, where the vendor's own SDK allows ten: a request that runs that long has already
-    /// outlived the turn a caller is waiting for.
-    pub timeout: Duration,
-    /// How long a stream may say nothing before it is a [`Timeout`](crate::ErrorKind::Timeout).
-    pub stream_idle_timeout: Duration,
-    /// What a request that names no model gets.
-    pub default_model: Option<ModelId>,
-    /// Headers a gateway may need, sent on every request.
-    pub headers: BTreeMap<String, String>,
 }
 
-impl Default for Config {
+impl Default for Extra {
     fn default() -> Self {
         Self {
-            endpoint: Endpoint::Anthropic,
-            auth: Auth::Bearer(String::new()),
             api_version: "2026-10-21".to_owned(),
-            vendor: None,
-            timeout: Duration::from_secs(120),
-            stream_idle_timeout: Duration::from_secs(120),
-            default_model: None,
-            headers: BTreeMap::new(),
         }
     }
 }
 
-impl Config {
-    /// A credential against the public endpoint, everything else at its default.
-    #[must_use]
-    pub fn new(auth: Auth) -> Self {
-        Self {
-            auth,
-            ..Self::default()
+/// Everything an [`Anthropic`](super::Anthropic) driver is built with.
+pub type Config = crate::inference::driver::config::Config<Extra>;
+
+impl crate::inference::driver::config::Vendor for Extra {
+    type Endpoint = Endpoint;
+
+    fn default_endpoint() -> Self::Endpoint {
+        Endpoint::Anthropic
+    }
+
+    fn base_url(endpoint: &Self::Endpoint) -> Option<&str> {
+        match endpoint {
+            Endpoint::Anthropic => None,
+            Endpoint::Compatible { base_url } => Some(base_url),
         }
     }
 
-    /// The vendor label this configuration answers to.
-    ///
-    /// [`Endpoint::Compatible`] speaks the same wire, so it answers to the same label: a gateway in
-    /// front of this host is a different address, not a different vendor.
-    #[must_use]
-    pub fn vendor(&self) -> &str {
-        self.vendor.as_deref().unwrap_or("anthropic")
+    fn default_vendor(_endpoint: &Self::Endpoint) -> &'static str {
+        "anthropic"
     }
 
-    /// Refuse a configuration no request could be built from.
-    pub(crate) fn validate(&self) -> Result<()> {
-        self.endpoint.validate()?;
-        self.auth.validate()?;
+    fn validate(&self, _endpoint: &Self::Endpoint) -> Result<()> {
         if self.api_version.is_empty() {
             return Err(Error::invalid(
                 "a request without a version header is refused by this host",
@@ -156,40 +108,7 @@ impl Config {
                 Error::invalid("a version cannot carry a control character").at("api_version")
             );
         }
-        if self.vendor.as_deref().is_some_and(str::is_empty) {
-            return Err(Error::invalid("a vendor label cannot be empty").at("vendor"));
-        }
-        if self.timeout.is_zero() {
-            return Err(Error::invalid("a timeout of zero refuses every call").at("timeout"));
-        }
-        if self.stream_idle_timeout.is_zero() {
-            return Err(Error::invalid("an idle timeout of zero ends every stream")
-                .at("stream_idle_timeout"));
-        }
-        for name in self.headers.keys() {
-            if name.contains([':', ' ', '\t']) || name.chars().any(char::is_control) {
-                return Err(Error::invalid(format!("{name:?} is not a header name")).at("headers"));
-            }
-        }
         Ok(())
-    }
-}
-
-impl std::fmt::Debug for Config {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // `Auth`'s own `Debug` is redacted, so the credential is safe here; the header *names* are
-        // printed, because a caller debugging a gateway needs to see which ones were set.
-        formatter
-            .debug_struct("Config")
-            .field("endpoint", &self.endpoint)
-            .field("auth", &self.auth)
-            .field("api_version", &self.api_version)
-            .field("vendor", &self.vendor)
-            .field("timeout", &self.timeout)
-            .field("stream_idle_timeout", &self.stream_idle_timeout)
-            .field("default_model", &self.default_model)
-            .field("headers", &self.headers.keys().collect::<Vec<_>>())
-            .finish()
     }
 }
 
@@ -200,7 +119,10 @@ mod tests {
         reason = "a test asserts, so a panic is how it reports the failure"
     )]
 
+    use std::time::Duration;
+
     use super::*;
+    use crate::inference::driver::Auth;
 
     fn keyed() -> Auth {
         Auth::Header {
@@ -257,7 +179,7 @@ mod tests {
 
     #[test]
     fn the_version_header_has_a_default_because_the_wire_requires_one() {
-        assert_eq!(Config::default().api_version, "2026-10-21");
+        assert_eq!(Config::default().extra.api_version, "2026-10-21");
     }
 
     #[test]
@@ -279,10 +201,8 @@ mod tests {
         // Empty is a 400 from the host; a control character is a second request the caller did not
         // write, so both are refused locally.
         for version in ["", "2026-10-21\r\nx-key: no"] {
-            let config = Config {
-                api_version: version.to_owned(),
-                ..Config::new(keyed())
-            };
+            let mut config = Config::new(keyed(), Extra::default());
+            config.extra.api_version = version.to_owned();
             let error = config.validate().unwrap_err();
             assert_eq!(error.field.as_deref(), Some("api_version"), "{version:?}");
         }
@@ -292,7 +212,7 @@ mod tests {
     fn a_deadline_of_zero_ends_every_call_and_is_refused() {
         let config = Config {
             timeout: Duration::ZERO,
-            ..Config::new(keyed())
+            ..Config::new(keyed(), Extra::default())
         };
         assert_eq!(
             config.validate().unwrap_err().field.as_deref(),
@@ -301,7 +221,7 @@ mod tests {
 
         let config = Config {
             stream_idle_timeout: Duration::ZERO,
-            ..Config::new(keyed())
+            ..Config::new(keyed(), Extra::default())
         };
         assert_eq!(
             config.validate().unwrap_err().field.as_deref(),
@@ -311,7 +231,7 @@ mod tests {
 
     #[test]
     fn a_header_name_that_cannot_cross_the_wire_is_refused() {
-        let mut config = Config::new(keyed());
+        let mut config = Config::new(keyed(), Extra::default());
         config.headers.insert("x key".to_owned(), "v".to_owned());
         assert_eq!(
             config.validate().unwrap_err().field.as_deref(),
@@ -323,7 +243,7 @@ mod tests {
     fn an_empty_vendor_label_is_refused_rather_than_read_as_the_default() {
         let config = Config {
             vendor: Some(String::new()),
-            ..Config::new(keyed())
+            ..Config::new(keyed(), Extra::default())
         };
         assert_eq!(
             config.validate().unwrap_err().field.as_deref(),

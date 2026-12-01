@@ -7,6 +7,11 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
+- The vendor drivers' configuration shape moved into `inference::driver::config`. OpenAI's
+  `organization`/`project` and Anthropic's `api_version` now live in each `Config`'s typed `extra`,
+  rather than in a union that gives every driver meaningless fields. The public `openai::Config`,
+  `openai::Endpoint`, `anthropic::Config` and `anthropic::Endpoint` paths still resolve.
+
 - The model-reference rule moved into `inference::driver::model`: both drivers now share
   response-model construction, default-model fallback and the vendor check. Nothing public changed.
 

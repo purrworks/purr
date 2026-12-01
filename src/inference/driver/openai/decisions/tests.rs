@@ -19,7 +19,7 @@ use crate::inference::{
 use crate::message::{Content, MediaSource, Part};
 
 fn config() -> Config {
-    Config::new(Auth::Bearer("k".to_owned()))
+    Config::new(Auth::Bearer("k".to_owned()), Default::default())
 }
 
 fn model() -> ModelRef {

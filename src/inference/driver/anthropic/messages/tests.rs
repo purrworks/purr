@@ -25,10 +25,13 @@ use crate::message::{
 };
 
 fn config() -> Config {
-    Config::new(Auth::Header {
-        name: "x-api-key".to_owned(),
-        value: "sk-ant-1".to_owned(),
-    })
+    Config::new(
+        Auth::Header {
+            name: "x-api-key".to_owned(),
+            value: "sk-ant-1".to_owned(),
+        },
+        Default::default(),
+    )
 }
 
 fn driver() -> Anthropic {
@@ -669,7 +672,7 @@ fn the_anthropic_version_header_is_always_sent() {
     assert_eq!(headers["x-api-key"], "sk-ant-1");
 
     let mut configured = config();
-    configured.api_version = "2026-01-01".to_owned();
+    configured.extra.api_version = "2026-01-01".to_owned();
     configured
         .headers
         .insert("x-gateway".to_owned(), "yes".to_owned());

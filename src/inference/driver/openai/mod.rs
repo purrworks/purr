@@ -18,9 +18,12 @@
 //!
 //! ```no_run
 //! # fn main() -> Result<(), purr_kit::Error> {
-//! use purr_kit::inference::driver::openai::{Auth, Config, Driver};
+//! use purr_kit::inference::driver::openai::{Auth, Config, Driver, Extra};
 //!
-//! let driver = Driver::new(Config::new(Auth::Bearer(std::env::var("OPENAI_API_KEY").unwrap_or_default())))?;
+//! let driver = Driver::new(Config::new(
+//!     Auth::Bearer(std::env::var("OPENAI_API_KEY").unwrap_or_default()),
+//!     Extra::default(),
+//! ))?;
 //! let provider = driver.provider();
 //! # let _ = provider;
 //! # Ok(())
@@ -49,7 +52,7 @@ pub use audio::{
     AudioResponseFormat, AudioSpeechOptions, AudioTranscriptionOptions, Granularity,
     TranscriptionResponseFormat, Voice,
 };
-pub use config::{Azure, Config, Endpoint};
+pub use config::{Azure, Config, Endpoint, Extra};
 pub use decisions::DecisionsOptions;
 pub use embeddings::EmbeddingsOptions;
 pub use images::{
@@ -443,10 +446,10 @@ impl Driver {
         let mut headers = HeaderMap::new();
         let (name, value) = self.config.auth.header();
         insert(&mut headers, name, &value)?;
-        if let Some(organization) = &self.config.organization {
+        if let Some(organization) = &self.config.extra.organization {
             insert(&mut headers, "openai-organization", organization)?;
         }
-        if let Some(project) = &self.config.project {
+        if let Some(project) = &self.config.extra.project {
             insert(&mut headers, "openai-project", project)?;
         }
         for (name, value) in &self.config.headers {
@@ -665,7 +668,7 @@ mod tests {
     use super::*;
 
     fn driver(auth: Auth) -> Result<Driver> {
-        Driver::new(Config::new(auth))
+        Driver::new(Config::new(auth, Extra::default()))
     }
 
     #[test]
@@ -684,9 +687,9 @@ mod tests {
 
     #[test]
     fn the_organisation_and_project_ride_along_when_set() {
-        let mut config = Config::new(Auth::Bearer("sk-1".to_owned()));
-        config.organization = Some("org-1".to_owned());
-        config.project = Some("proj-1".to_owned());
+        let mut config = Config::new(Auth::Bearer("sk-1".to_owned()), Extra::default());
+        config.extra.organization = Some("org-1".to_owned());
+        config.extra.project = Some("proj-1".to_owned());
         config
             .headers
             .insert("x-gateway".to_owned(), "yes".to_owned());
@@ -701,7 +704,7 @@ mod tests {
     fn a_header_that_cannot_cross_the_wire_is_refused_where_the_driver_is_built() {
         // A dropped header is a request that reaches a gateway without the routing hint it needs, and
         // the failure would surface as a 404 rather than as the typing mistake it is.
-        let mut config = Config::new(Auth::Bearer("sk-1".to_owned()));
+        let mut config = Config::new(Auth::Bearer("sk-1".to_owned()), Extra::default());
         config.headers.insert("x key".to_owned(), "v".to_owned());
         let error = Driver::new(config).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid);

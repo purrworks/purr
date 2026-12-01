@@ -5,12 +5,7 @@
 //! rather than at the first call, because a wrong base URL and an empty key are the same class of
 //! mistake — they are wrong before any request exists.
 
-use std::collections::BTreeMap;
-use std::time::Duration;
-
 use crate::error::{Error, Result};
-use crate::inference::ModelId;
-use crate::inference::driver::Auth;
 
 /// The route inside an endpoint, one variant per operation the driver serves.
 ///
@@ -128,132 +123,50 @@ impl Endpoint {
             Self::Azure(_) => "azure",
         }
     }
-
-    /// Refuse a base URL that is not one.
-    fn validate(&self) -> Result<()> {
-        let base = match self {
-            Self::OpenAi => return Ok(()),
-            Self::Azure(azure) => {
-                if let Some(project) = &azure.project
-                    && project.is_empty()
-                {
-                    return Err(Error::invalid("an Azure project name cannot be empty")
-                        .at("endpoint.project"));
-                }
-                &azure.base_url
-            }
-            Self::Compatible { base_url, .. } => base_url,
-        };
-        if !(base.starts_with("https://") || base.starts_with("http://")) {
-            return Err(Error::invalid(format!(
-                "a base URL starts with http:// or https://, got {base:?}"
-            ))
-            .at("endpoint.base_url"));
-        }
-        Ok(())
-    }
 }
 
-/// Everything a [`Driver`](super::Driver) is built with.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Config {
-    /// Where requests go.
-    pub endpoint: Endpoint,
-    /// What they carry.
-    pub auth: Auth,
-    /// The `ModelRef` vendor this driver answers to.
-    ///
-    /// `None` uses the endpoint's own (`openai`, or `azure` for Azure). Set it when a proxy publishes
-    /// its own label and its callers write `ModelRef::new("my-proxy/gpt-5")`.
-    pub vendor: Option<String>,
+/// OpenAI's attribution headers, separate from the configuration every driver shares.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Extra {
     /// `OpenAI-Organization`, when the call should be attributed to one.
     pub organization: Option<String>,
     /// `OpenAI-Project`, when it should be attributed to a project. Azure's project is part of
     /// [`Endpoint::Azure`] instead — it is a path there, not a header.
     pub project: Option<String>,
-    /// Headers a gateway may need, sent on every request.
-    pub headers: BTreeMap<String, String>,
-    /// One call's deadline, headers to last byte. Default two minutes.
-    pub timeout: Duration,
-    /// How long a stream may say nothing before it is a [`Timeout`](crate::ErrorKind::Timeout).
-    pub stream_idle_timeout: Duration,
-    /// What a request that names no model gets.
-    pub default_model: Option<ModelId>,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            endpoint: Endpoint::OpenAi,
-            auth: Auth::Bearer(String::new()),
-            vendor: None,
-            organization: None,
-            project: None,
-            headers: BTreeMap::new(),
-            timeout: Duration::from_secs(120),
-            stream_idle_timeout: Duration::from_secs(120),
-            default_model: None,
-        }
-    }
-}
+/// Everything a [`Driver`](super::Driver) is built with.
+pub type Config = crate::inference::driver::config::Config<Extra>;
 
-impl Config {
-    /// A bearer credential against the public endpoint, everything else at its default.
-    #[must_use]
-    pub fn new(auth: Auth) -> Self {
-        Self {
-            auth,
-            ..Self::default()
+impl crate::inference::driver::config::Vendor for Extra {
+    type Endpoint = Endpoint;
+
+    fn default_endpoint() -> Self::Endpoint {
+        Endpoint::OpenAi
+    }
+
+    fn base_url(endpoint: &Self::Endpoint) -> Option<&str> {
+        match endpoint {
+            Endpoint::OpenAi => None,
+            Endpoint::Azure(azure) => Some(&azure.base_url),
+            Endpoint::Compatible { base_url, .. } => Some(base_url),
         }
     }
 
-    /// The vendor label this configuration answers to.
-    #[must_use]
-    pub fn vendor(&self) -> &str {
-        self.vendor
-            .as_deref()
-            .unwrap_or_else(|| self.endpoint.default_vendor())
+    fn default_vendor(endpoint: &Self::Endpoint) -> &'static str {
+        endpoint.default_vendor()
     }
 
-    /// Refuse a configuration no request could be built from.
-    pub(crate) fn validate(&self) -> Result<()> {
-        self.endpoint.validate()?;
-        self.auth.validate()?;
-        if self.vendor.as_deref().is_some_and(str::is_empty) {
-            return Err(Error::invalid("a vendor label cannot be empty").at("vendor"));
-        }
-        if self.timeout.is_zero() {
-            return Err(Error::invalid("a timeout of zero refuses every call").at("timeout"));
-        }
-        if self.stream_idle_timeout.is_zero() {
-            return Err(Error::invalid("an idle timeout of zero ends every stream")
-                .at("stream_idle_timeout"));
-        }
-        for name in self.headers.keys() {
-            if name.contains([':', ' ', '\t']) || name.chars().any(char::is_control) {
-                return Err(Error::invalid(format!("{name:?} is not a header name")).at("headers"));
-            }
+    fn validate(&self, endpoint: &Self::Endpoint) -> Result<()> {
+        if let Endpoint::Azure(azure) = endpoint
+            && let Some(project) = &azure.project
+            && project.is_empty()
+        {
+            return Err(
+                Error::invalid("an Azure project name cannot be empty").at("endpoint.project")
+            );
         }
         Ok(())
-    }
-}
-
-impl std::fmt::Debug for Config {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // `Auth`'s own `Debug` is redacted, so the credential is safe here; the header *names* are
-        // printed, because a caller debugging a gateway needs to see which ones were set.
-        formatter
-            .debug_struct("Config")
-            .field("endpoint", &self.endpoint)
-            .field("auth", &self.auth)
-            .field("vendor", &self.vendor)
-            .field("organization", &self.organization)
-            .field("project", &self.project)
-            .field("headers", &self.headers.keys().collect::<Vec<_>>())
-            .field("timeout", &self.timeout)
-            .field("stream_idle_timeout", &self.stream_idle_timeout)
-            .field("default_model", &self.default_model)
-            .finish()
     }
 }
 
@@ -265,6 +178,7 @@ mod tests {
     )]
 
     use super::*;
+    use crate::inference::driver::Auth;
 
     fn azure(base: &str, project: Option<&str>) -> Endpoint {
         Endpoint::Azure(Azure {
@@ -381,7 +295,10 @@ mod tests {
 
     #[test]
     fn a_debug_form_never_prints_the_key() {
-        let mut config = Config::new(Auth::Bearer("sk-live-do-not-print-me".to_owned()));
+        let mut config = Config::new(
+            Auth::Bearer("sk-live-do-not-print-me".to_owned()),
+            Extra::default(),
+        );
         config.headers.insert(
             "x-gateway-key".to_owned(),
             "another-secret-value".to_owned(),

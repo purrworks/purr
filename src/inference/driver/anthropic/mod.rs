@@ -8,12 +8,15 @@
 //!
 //! ```no_run
 //! # fn main() -> Result<(), purr_kit::Error> {
-//! use purr_kit::inference::driver::anthropic::{Anthropic, Auth, Config};
+//! use purr_kit::inference::driver::anthropic::{Anthropic, Auth, Config, Extra};
 //!
-//! let config = Config::new(Auth::Header {
-//!     name: "x-api-key".to_owned(),
-//!     value: std::env::var("ANTHROPIC_API_KEY").unwrap_or_default(),
-//! });
+//! let config = Config::new(
+//!     Auth::Header {
+//!         name: "x-api-key".to_owned(),
+//!         value: std::env::var("ANTHROPIC_API_KEY").unwrap_or_default(),
+//!     },
+//!     Extra::default(),
+//! );
 //! let driver = Anthropic::new(config)?;
 //! let provider = driver.provider();
 //! # let _ = provider;
@@ -29,7 +32,7 @@
 //! # The version header
 //!
 //! `anthropic-version` is not optional. A request without it is a 400 rather than a request the host
-//! fills a default in for, so [`Config::api_version`] carries one and every request sends it.
+//! fills a default in for, so [`Extra::api_version`] carries one and every request sends it.
 //!
 //! # What this driver does not do
 //!
@@ -59,7 +62,7 @@ use crate::inference::{
 };
 
 pub use crate::inference::driver::Auth;
-pub use config::{Config, Endpoint};
+pub use config::{Config, Endpoint, Extra};
 pub use messages::{
     CacheControl, Effort, MessagesOptions, OutputFormat, ServiceTier, Speed, Thinking,
     ThinkingDisplay, ToolChoice,
@@ -200,7 +203,11 @@ impl Anthropic {
         insert(&mut headers, name, &value)?;
         // Sent on every request rather than only when a caller named a version: without it the host
         // answers 400, so it is part of the wire rather than a knob.
-        insert(&mut headers, "anthropic-version", &self.config.api_version)?;
+        insert(
+            &mut headers,
+            "anthropic-version",
+            &self.config.extra.api_version,
+        )?;
         for (name, value) in &self.config.headers {
             insert(&mut headers, name, value)?;
         }
@@ -361,10 +368,13 @@ mod tests {
     use crate::inference::{DecisionRequest, EmbedRequest};
 
     fn provider() -> Provider {
-        let config = Config::new(Auth::Header {
-            name: "x-api-key".to_owned(),
-            value: "sk-ant-1".to_owned(),
-        });
+        let config = Config::new(
+            Auth::Header {
+                name: "x-api-key".to_owned(),
+                value: "sk-ant-1".to_owned(),
+            },
+            Extra::default(),
+        );
         Anthropic::new(config).unwrap().provider()
     }
 
