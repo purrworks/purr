@@ -1,4 +1,4 @@
-//! What a tool is, and what it may touch.
+//! What a tool is, what it may touch, and where a registry finds one.
 //!
 //! A tool declares the capabilities it reads, by name, and receives exactly those; a call naming a
 //! tool the registry does not hold is refused by name. Nothing here decides whether a call *should*
@@ -8,13 +8,23 @@
 //! A capability is a trait with a name, not an enum, and purr-kit implements none of them: which
 //! capabilities exist is the application's decision, and this module only supplies the slot a tool
 //! reads one from.
+//!
+//! Tools arrive two ways: registered by the application, which publishes them immediately, or listed by
+//! a [`Source`] when [`Registry::refresh`] asks, which is the only operation here that can take as long
+//! as a network does. A source is a seam this crate does not implement — a server, a plugin directory
+//! and a database are all application code — and the schedule of a refresh is the caller's, like every
+//! other policy in this kit.
 
 mod binding;
 mod capability;
+mod refresh;
 mod registry;
+mod source;
 #[cfg(test)]
 mod tests;
 
 pub use binding::Binding;
 pub use capability::{Allow, CapSet, CapView, Capability};
+pub use refresh::{Listing, Refresh, SourceFailure, SourceStatus};
 pub use registry::{Registry, Tool, ToolMeta};
+pub use source::{Source, Static};
