@@ -99,14 +99,28 @@ impl Driver {
     /// would accept.
     pub fn new(config: Config) -> Result<Self> {
         config.validate()?;
-        let agent = reqwest::Client::builder()
-            .timeout(config.timeout)
-            .build()
-            .map_err(|error| {
-                Error::invalid(format!("the HTTP client could not be built: {error}"))
-                    .at("endpoint")
-            })?;
+        // No deadline on the client: `reqwest`'s client-level timeout is a total one that covers
+        // reading the body, so it would cut a stream while its frames were still arriving. Each
+        // request carries the deadline its kind needs — see `post` below — and a stream is bounded by
+        // its idle window instead.
+        let agent = reqwest::Client::builder().build().map_err(|error| {
+            Error::invalid(format!("the HTTP client could not be built: {error}")).at("endpoint")
+        })?;
         Ok(Self { config, agent })
+    }
+
+    /// One request, with the deadline its kind deserves.
+    ///
+    /// A whole call is bounded by `timeout`; a stream is bounded by `stream_idle_timeout` instead and
+    /// carries no total deadline, because a total deadline counts the time spent receiving a body that
+    /// is arriving perfectly well.
+    fn post(&self, url: String, streaming: bool) -> reqwest::RequestBuilder {
+        let builder = self.agent.post(url);
+        if streaming {
+            builder
+        } else {
+            builder.timeout(self.config.timeout)
+        }
     }
 
     /// What this driver was built with, for a caller that logs its own wiring.
@@ -143,7 +157,7 @@ impl Driver {
             )
         };
 
-        let mut builder = self.agent.post(url).headers(self.header_map()?);
+        let mut builder = self.post(url, false).headers(self.header_map()?);
         builder = match prepared.form {
             Some(form) => builder.multipart(form),
             None => builder.json(&prepared.body),
@@ -192,8 +206,7 @@ impl Driver {
         let url = self.config.endpoint.url(Resource::Embeddings);
 
         let response = self
-            .agent
-            .post(url)
+            .post(url, false)
             .headers(self.header_map()?)
             .json(&prepared.body)
             .send()
@@ -233,8 +246,7 @@ impl Driver {
         let url = self.config.endpoint.url(Resource::Decisions);
 
         let response = self
-            .agent
-            .post(url)
+            .post(url, false)
             .headers(self.header_map()?)
             .json(&prepared.body)
             .send()
@@ -279,8 +291,7 @@ impl Driver {
         let url = self.config.endpoint.url(Resource::AudioSpeech);
 
         let response = self
-            .agent
-            .post(url)
+            .post(url, false)
             .headers(self.header_map()?)
             .json(&prepared.body)
             .send()
@@ -322,8 +333,7 @@ impl Driver {
         let url = self.config.endpoint.url(Resource::AudioTranscriptions);
 
         let response = self
-            .agent
-            .post(url)
+            .post(url, false)
             .headers(self.header_map()?)
             .multipart(prepared.form)
             .send()
@@ -360,8 +370,7 @@ impl Driver {
         let url = self.config.endpoint.url(Resource::Responses);
 
         let response = self
-            .agent
-            .post(url)
+            .post(url, false)
             .headers(self.header_map()?)
             .json(&prepared.body)
             .send()
@@ -406,8 +415,7 @@ impl Driver {
         let url = self.config.endpoint.url(Resource::Responses);
 
         let response = self
-            .agent
-            .post(url)
+            .post(url, true)
             .headers(self.header_map()?)
             .header("accept", "text/event-stream")
             .json(&prepared.body)
@@ -732,6 +740,21 @@ mod tests {
         assert_eq!(model.vendor(), "openai");
         assert_eq!(model.name(), "meta-llama/Llama-3.3-70B-Instruct");
         assert_eq!(model.as_str(), "openai/meta-llama/Llama-3.3-70B-Instruct");
+    }
+
+    #[test]
+    fn a_whole_call_carries_the_deadline_and_a_stream_carries_none() {
+        // `reqwest`'s client-level timeout is a total deadline that covers reading the body, so a
+        // stream carrying one would be cut while its frames were still arriving: the idle window is
+        // what bounds a stream. `Request` exposes the deadline it will use, so this is checked rather
+        // than remembered.
+        let built = driver(Auth::Bearer("sk-1".to_owned())).unwrap();
+        let url = built.config.endpoint.url(Resource::Responses);
+        let whole = built.post(url.clone(), false).build().unwrap();
+        assert_eq!(whole.timeout(), Some(&built.config.timeout));
+
+        let streamed = built.post(url, true).build().unwrap();
+        assert_eq!(streamed.timeout(), None, "a stream has no total deadline");
     }
 
     #[test]

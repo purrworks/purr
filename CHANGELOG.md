@@ -7,6 +7,14 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
+- A streamed call is no longer bounded by the whole-call deadline. `reqwest`'s client-level timeout is
+  a **total** one that runs until the response body has finished, so a driver that set it on the client
+  cut any stream longer than `timeout` — 120 seconds by default — while its frames were still arriving,
+  and `stream_idle_timeout`, the window that exists to judge exactly that, never got a chance. Both
+  drivers now leave the client unbounded, carry `timeout` on each whole call, and let a stream be
+  bounded by its idle window alone. A caller who runs long answers should see fewer `Timeout`s, and the
+  ones that remain mean the stream really did go quiet.
+
 - `inference::driver::Auth`: the credential shape moved out of the OpenAI driver, so a second vendor
   reuses one `Bearer`/named-header type instead of copying its validation and redaction. It brings
   two public methods with it — `header()` and `validate()` — because a caller sending its own request

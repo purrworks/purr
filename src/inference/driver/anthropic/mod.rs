@@ -82,14 +82,28 @@ impl Anthropic {
     /// request the host would accept.
     pub fn new(config: Config) -> Result<Self> {
         config.validate()?;
-        let agent = reqwest::Client::builder()
-            .timeout(config.timeout)
-            .build()
-            .map_err(|error| {
-                Error::invalid(format!("the HTTP client could not be built: {error}"))
-                    .at("endpoint")
-            })?;
+        // No deadline on the client: `reqwest`'s client-level timeout is a total one that covers
+        // reading the body, so it would cut a stream while its frames were still arriving. Each
+        // request carries the deadline its kind needs — see `post` below — and a stream is bounded by
+        // its idle window instead.
+        let agent = reqwest::Client::builder().build().map_err(|error| {
+            Error::invalid(format!("the HTTP client could not be built: {error}")).at("endpoint")
+        })?;
         Ok(Self { config, agent })
+    }
+
+    /// One request, with the deadline its kind deserves.
+    ///
+    /// A whole call is bounded by `timeout`; a stream is bounded by `stream_idle_timeout` instead and
+    /// carries no total deadline, because a total deadline counts the time spent receiving a body that
+    /// is arriving perfectly well.
+    fn post(&self, url: String, streaming: bool) -> reqwest::RequestBuilder {
+        let builder = self.agent.post(url);
+        if streaming {
+            builder
+        } else {
+            builder.timeout(self.config.timeout)
+        }
     }
 
     /// What this driver was built with, for a caller that logs its own wiring.
@@ -114,8 +128,7 @@ impl Anthropic {
         let url = self.config.endpoint.url(Resource::Messages);
 
         let response = self
-            .agent
-            .post(url)
+            .post(url, false)
             .headers(self.header_map()?)
             .json(&prepared.body)
             .send()
@@ -161,8 +174,7 @@ impl Anthropic {
         let url = self.config.endpoint.url(Resource::Messages);
 
         let response = self
-            .agent
-            .post(url)
+            .post(url, true)
             .headers(self.header_map()?)
             .header("accept", "text/event-stream")
             .json(&prepared.body)
@@ -428,6 +440,25 @@ mod tests {
             value: "sk-ant-1".to_owned(),
         });
         Anthropic::new(config).unwrap().provider()
+    }
+
+    #[test]
+    fn a_whole_call_carries_the_deadline_and_a_stream_carries_none() {
+        // `reqwest`'s client-level timeout is a total deadline that covers reading the body, so a
+        // stream carrying one would be cut while its frames were still arriving: the idle window is
+        // what bounds a stream. `Request` exposes the deadline it will use, so this is checked rather
+        // than remembered.
+        let config = Config::new(Auth::Header {
+            name: "x-api-key".to_owned(),
+            value: "sk-ant-1".to_owned(),
+        });
+        let built = Anthropic::new(config).unwrap();
+        let url = built.config.endpoint.url(Resource::Messages);
+        let whole = built.post(url.clone(), false).build().unwrap();
+        assert_eq!(whole.timeout(), Some(&built.config.timeout));
+
+        let streamed = built.post(url, true).build().unwrap();
+        assert_eq!(streamed.timeout(), None, "a stream has no total deadline");
     }
 
     #[tokio::test]
