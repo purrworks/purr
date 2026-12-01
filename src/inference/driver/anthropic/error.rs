@@ -98,15 +98,3 @@ fn kind_of_status(status: u16) -> ErrorKind {
         _ => ErrorKind::Unavailable,
     }
 }
-
-/// How long a `Retry-After` asks for, when it is a number of seconds.
-///
-/// The date form is not read: a delay computed from a clock this crate does not have is a guess, and
-/// this host sends seconds.
-pub(super) fn retry_after_millis(value: &str) -> Option<u64> {
-    value
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .map(|seconds| seconds.saturating_mul(1_000))
-}

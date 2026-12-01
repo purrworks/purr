@@ -75,13 +75,14 @@ pub use responses::{
 pub use crate::inference::driver::Auth;
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::HeaderMap;
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::inference::driver::transport::{Client, header, request_id, transport};
+use crate::inference::driver::transport::{
+    Client, header, insert, now, request_id, retry_after_millis, transport,
+};
 use crate::inference::{
     Decider, DecisionRequest, DecisionResponse, EmbedRequest, EmbedResponse, Embedder,
     GenerateResponse, Generator, ModelRef, ModelRequest, Provider, Stream,
@@ -155,9 +156,7 @@ impl Driver {
         let text = response.text().await.map_err(transport)?;
         if !status.is_success() {
             let mut error = http::status_error(status.as_u16(), &text);
-            if let Some(delay) =
-                retry_after.and_then(|value| http::retry_after_millis(&value, now()))
-            {
+            if let Some(delay) = retry_after.and_then(|value| retry_after_millis(&value, now())) {
                 error = error.retry_after(delay);
             }
             return Err(error);
@@ -205,9 +204,7 @@ impl Driver {
         let text = response.text().await.map_err(transport)?;
         if !status.is_success() {
             let mut error = http::status_error(status.as_u16(), &text);
-            if let Some(delay) =
-                retry_after.and_then(|value| http::retry_after_millis(&value, now()))
-            {
+            if let Some(delay) = retry_after.and_then(|value| retry_after_millis(&value, now())) {
                 error = error.retry_after(delay);
             }
             return Err(error);
@@ -246,9 +243,7 @@ impl Driver {
         let text = response.text().await.map_err(transport)?;
         if !status.is_success() {
             let mut error = http::status_error(status.as_u16(), &text);
-            if let Some(delay) =
-                retry_after.and_then(|value| http::retry_after_millis(&value, now()))
-            {
+            if let Some(delay) = retry_after.and_then(|value| retry_after_millis(&value, now())) {
                 error = error.retry_after(delay);
             }
             return Err(error);
@@ -294,9 +289,7 @@ impl Driver {
         let bytes = response.bytes().await.map_err(transport)?;
         if !status.is_success() {
             let mut error = http::status_error(status.as_u16(), &String::from_utf8_lossy(&bytes));
-            if let Some(delay) =
-                retry_after.and_then(|value| http::retry_after_millis(&value, now()))
-            {
+            if let Some(delay) = retry_after.and_then(|value| retry_after_millis(&value, now())) {
                 error = error.retry_after(delay);
             }
             return Err(error);
@@ -337,9 +330,7 @@ impl Driver {
             // A refusal here can arrive as `text/plain` holding a JSON envelope, which the status
             // reader decodes as far as it can and otherwise reports as the status.
             let mut error = http::status_error(status.as_u16(), &text);
-            if let Some(delay) =
-                retry_after.and_then(|value| http::retry_after_millis(&value, now()))
-            {
+            if let Some(delay) = retry_after.and_then(|value| retry_after_millis(&value, now())) {
                 error = error.retry_after(delay);
             }
             return Err(error);
@@ -376,9 +367,7 @@ impl Driver {
 
         if !status.is_success() {
             let mut error = http::status_error(status.as_u16(), &text);
-            if let Some(delay) =
-                retry_after.and_then(|value| http::retry_after_millis(&value, now()))
-            {
+            if let Some(delay) = retry_after.and_then(|value| retry_after_millis(&value, now())) {
                 error = error.retry_after(delay);
             }
             return Err(error);
@@ -420,9 +409,7 @@ impl Driver {
         if !status.is_success() {
             let text = response.text().await.map_err(transport)?;
             let mut error = http::status_error(status.as_u16(), &text);
-            if let Some(delay) =
-                retry_after.and_then(|value| http::retry_after_millis(&value, now()))
-            {
+            if let Some(delay) = retry_after.and_then(|value| retry_after_millis(&value, now())) {
                 error = error.retry_after(delay);
             }
             return Err(error);
@@ -536,25 +523,6 @@ pub(crate) fn resolve_model(model: Option<&ModelRef>, config: &Config) -> Result
         config.vendor(),
         config.default_model.as_ref(),
     )
-}
-
-/// One header, or the error naming which one could not be built.
-fn insert(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
-    let name = HeaderName::try_from(name)
-        .map_err(|_| Error::invalid(format!("{name:?} is not a header name")).at("headers"))?;
-    let value = HeaderValue::try_from(value).map_err(|_| {
-        Error::invalid(format!("the value for {name} cannot be sent")).at("headers")
-    })?;
-    headers.insert(name, value);
-    Ok(())
-}
-
-/// Milliseconds since the epoch, for turning a date-shaped `Retry-After` into a delay.
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

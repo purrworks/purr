@@ -52,19 +52,21 @@ mod error;
 mod messages;
 
 use async_trait::async_trait;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::HeaderMap;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::anthropic::config::Resource;
-use crate::inference::driver::transport::{Client, header, request_id, transport};
+use crate::inference::driver::transport::{
+    Client, header, insert, now, request_id, retry_after_millis, transport,
+};
 use crate::inference::{
     GenerateResponse, Generator, ModelRef, ModelRequest, Provider, ProviderOptions, Stream,
 };
 
 pub use crate::inference::driver::Auth;
 pub use config::{Config, Endpoint, Extra};
+use error::status_error;
 pub(crate) use error::{Detail, refused};
-use error::{retry_after_millis, status_error};
 pub use messages::{
     CacheControl, Effort, MessagesOptions, OutputFormat, ServiceTier, Speed, Thinking,
     ThinkingDisplay, ToolChoice,
@@ -130,7 +132,10 @@ impl Anthropic {
 
         if !status.is_success() {
             let mut error = status_error(status.as_u16(), &text);
-            if let Some(delay) = retry_after.as_deref().and_then(retry_after_millis) {
+            if let Some(delay) = retry_after
+                .as_deref()
+                .and_then(|value| retry_after_millis(value, now()))
+            {
                 error = error.retry_after(delay);
             }
             return Err(error);
@@ -177,7 +182,10 @@ impl Anthropic {
         if !status.is_success() {
             let text = response.text().await.map_err(transport)?;
             let mut error = status_error(status.as_u16(), &text);
-            if let Some(delay) = retry_after.as_deref().and_then(retry_after_millis) {
+            if let Some(delay) = retry_after
+                .as_deref()
+                .and_then(|value| retry_after_millis(value, now()))
+            {
                 error = error.retry_after(delay);
             }
             return Err(error);
@@ -242,17 +250,6 @@ pub(crate) fn model_of(request: &ModelRequest, config: &Config) -> Result<ModelR
         config.vendor(),
         config.default_model.as_ref(),
     )
-}
-
-/// One header, or the error naming which one could not be built.
-fn insert(headers: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
-    let name = HeaderName::try_from(name)
-        .map_err(|_| Error::invalid(format!("{name:?} is not a header name")).at("headers"))?;
-    let value = HeaderValue::try_from(value).map_err(|_| {
-        Error::invalid(format!("the value for {name} cannot be sent")).at("headers")
-    })?;
-    headers.insert(name, value);
-    Ok(())
 }
 
 #[cfg(test)]
