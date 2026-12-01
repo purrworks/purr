@@ -122,7 +122,12 @@ impl Run {
         Ok(Some(collected))
     }
 
-    /// End the process, if it is still running.
+    /// End the process, if it is still running, and reap it.
+    ///
+    /// The reap is here rather than left to `poll_exit`, because `std::process::Child` neither kills nor
+    /// waits when it is dropped: a session ended and then forgotten would leave a zombie for the life of
+    /// the application, and `Session::close` promises a process that ended. `SIGKILL` cannot be caught,
+    /// so this returns at once, and a `wait` after it reads the exit instead of polling for one.
     pub(super) fn terminate(&self) -> Result<()> {
         let mut child = self.lock_child()?;
         let running = child
@@ -136,7 +141,19 @@ impl Run {
         self.terminated.store(true, Ordering::SeqCst);
         child
             .kill()
-            .map_err(|error| Error::internal(format!("ending a session failed: {error}")))
+            .map_err(|error| Error::internal(format!("ending a session failed: {error}")))?;
+        let status = child
+            .wait()
+            .map_err(|error| Error::internal(format!("reaping a session failed: {error}")))?;
+        let exit = exit_of(status, true);
+        // The child's lock is dropped before the exit's is taken: `poll_exit` takes them in the other
+        // order, so a `terminate` holding both would deadlock against it.
+        drop(child);
+        *self
+            .exit
+            .lock()
+            .map_err(|_| Error::internal("a session's exit lock was poisoned"))? = Some(exit);
+        Ok(())
     }
 
     fn lock_child(&self) -> Result<MutexGuard<'_, Child>> {

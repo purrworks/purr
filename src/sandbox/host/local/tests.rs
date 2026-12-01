@@ -12,7 +12,7 @@ use crate::sandbox::{ExecPolicy, Files, NetMode, NetPolicy, Resources, Sandbox, 
 
 // Named only by the tests that run a program, so they are imported where such a program exists.
 #[cfg(unix)]
-use crate::sandbox::{ExecOptions, ExitReason, OutputChunk, Session, SessionStream};
+use crate::sandbox::{ExecOptions, ExitReason, OutputChunk, Session, SessionExit, SessionStream};
 
 /// The manager most tests start from: a confine that asks for no boundary at all.
 async fn open() -> Arc<dyn SessionManager> {
@@ -459,6 +459,64 @@ mod processes {
             .build()
             .unwrap()
             .block_on(future)
+    }
+
+    /// A session's exit, awaited on a thread of its own, so a `wait` that never returns fails the test
+    /// instead of hanging the suite.
+    fn wait_within(session: &Arc<dyn Session>, within: Duration) -> SessionExit {
+        let session = Arc::clone(session);
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(run_blocking(session.wait()));
+        });
+        received
+            .recv_timeout(within)
+            .unwrap_or_else(|_| {
+                panic!("a terminated session must be reaped, so its exit is already there")
+            })
+            .unwrap()
+    }
+
+    /// What `ps` says about one process: `Z` while it is a zombie, empty once it is gone.
+    ///
+    /// A zombie is the one thing a reap leaves behind or not, and this is where a test can see it: the
+    /// child the host reaped is not reachable from here.
+    fn process_state(pid: u32) -> String {
+        let listing = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&listing.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn a_terminated_session_is_reaped_and_its_exit_answers_twice() {
+        // The failure this guards: `terminate` only killed, and `std::process::Child` neither kills nor
+        // waits when it is dropped, so every session this host ended left a zombie behind for the life
+        // of the application and a `wait` after it polled a child nobody had reaped.
+        let manager = run_blocking(open());
+        let session: Arc<dyn Session> =
+            Arc::from(run_blocking(manager.start(spec("reaped", &["/bin/sleep", "30"]))).unwrap());
+        let pid = session.pid().unwrap();
+        run_blocking(session.terminate()).unwrap();
+
+        // Read before any `wait`, which would reap the process itself and hide the answer.
+        let state = process_state(pid);
+        assert!(
+            !state.starts_with('Z'),
+            "the process was killed but not reaped, so it stays a zombie: {state:?}"
+        );
+
+        let exit = wait_within(&session, Duration::from_secs(5));
+        assert_eq!(exit.reason, ExitReason::Terminated, "{exit:?}");
+        assert_eq!(exit.signal, Some(9), "SIGKILL is what this host sends");
+        assert_eq!(exit.code, None);
+
+        let again = wait_within(&session, Duration::from_secs(5));
+        assert_eq!(
+            again, exit,
+            "a second wait reads the exit the reap stored rather than polling for another"
+        );
     }
 
     #[tokio::test]
