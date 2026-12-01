@@ -23,6 +23,13 @@ pub(super) const EXIT_POLL: Duration = Duration::from_millis(5);
 /// Too short a window truncates output that was about to arrive — which is what a single poll did on
 /// the slowest runner in the gate. This window is generous because the cost of being wrong is one
 /// direction only: waiting is latency on a rare case, truncating is lost output.
+///
+/// Generous is not the same as no truncation, so this is a residual risk rather than a guarantee: a
+/// pump starved between taking bytes off the pipe and pushing them holds them in `carry` — a trailing
+/// partial UTF-8 sequence waits there until the next read or EOF, so those bytes are not even in the
+/// log — and a grace that expires in that window reports a tail over output that was already read.
+/// Only non-blocking pipes would make the rule structural, and that needs a dependency this crate
+/// does not have.
 const TAIL_GRACE: Duration = Duration::from_millis(500);
 
 /// How much one read takes off a pipe, and so the largest chunk a page can carry.

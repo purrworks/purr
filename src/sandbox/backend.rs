@@ -56,17 +56,22 @@ pub struct SessionOutput {
     /// The position from which output will never be readable, because the process ended while
     /// something else still held its pipes open.
     ///
+    /// A session read forward — the way `collect` drains one — may rely on four things:
+    ///
+    /// - it appears only on the last page of the session;
+    /// - its value is at or after the `next_seq` of the page that carries it;
+    /// - a page that carries it carries no chunk at or after that value;
+    /// - once a page has carried it, every later page carries the same value and no chunks.
+    ///
     /// This is the counterpart to `eof`, not a guess about the future: once a page carries it, the
-    /// backend has stopped keeping what its pipes deliver, so a later read at that cursor returns
-    /// nothing rather than the bytes this page called lost. It is the mirror of
+    /// backend has stopped keeping what its pipes deliver. It is the mirror of
     /// [`SessionOutput::dropped_before`] at the other end of the log: that one names a prefix a
     /// backend had to discard, this one names a tail it had to abandon. `None` is an output that
     /// ended with its process.
     ///
     /// A child that backgrounds a grandchild — `sh -c "sleep 30 &"` — exits with both write ends
     /// still held, so waiting for the pipes to close would park the reader on a process that is
-    /// already gone. Zero-length here would be a claim that nothing was lost, which is why the
-    /// absence is `None` and never a number.
+    /// already gone.
     pub tail_lost: Option<u64>,
 }
 
@@ -119,7 +124,9 @@ impl dyn Session {
     /// # Errors
     ///
     /// A read failed, the exit could not be collected, or the session returned neither output nor a
-    /// new cursor.
+    /// new cursor. A page that names a [`tail_lost`](SessionOutput::tail_lost) ends the read as an
+    /// `eof` page does: the backend has stopped keeping what its pipes deliver, so waiting for
+    /// another page would be the hang this loop exists to avoid.
     pub async fn collect(self: Box<Self>) -> Result<(SessionExit, SessionOutput)> {
         let mut collected = SessionOutput::default();
         let exit = loop {
@@ -136,9 +143,13 @@ impl dyn Session {
                 );
             }
 
+            // A page that names a tail is an end even when the backend did not also claim `eof`:
+            // it has stopped keeping output, so there is no page after it to wait for.
+            let ended = page.eof || page.tail_lost.is_some();
+
             // Reading forever is worse than failing: a backend that returns neither output nor a new
             // cursor has nothing to say, and looping would hang the caller with no diagnosis.
-            if page.next_seq == asked && page.chunks.is_empty() && !page.eof {
+            if !ended && page.next_seq == asked && page.chunks.is_empty() {
                 return Err(Error::internal(
                     "the session returned neither output nor a new cursor",
                 )
@@ -153,7 +164,7 @@ impl dyn Session {
                 (seen, lost) => seen.or(lost),
             };
             collected.chunks.extend(page.chunks);
-            if page.eof {
+            if ended {
                 break self.wait().await?;
             }
         };

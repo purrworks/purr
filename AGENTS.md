@@ -137,13 +137,15 @@ status codes. Adding a `kind` variant is a vocabulary change, so change the voca
 
 ## Files and modules
 
-- **`mod.rs` declares and re-exports; it does not implement.** A `mod.rs` holds the module doc, the
-  `mod` lines, the `pub use` lines, and the one type the directory **is** — `openai::Driver`,
-  `sandbox::host::local::Local` — declared there because that name is what the directory means. What
-  it does not hold is that type's `impl` blocks, or any other concept: those get a file named after
-  them, so a reader looking for "how a session is started" opens `session.rs` rather than reading
-  nine hundred lines that begin with a doc comment. Naming the front-door type after the generic
-  layer instead (`openai/driver.rs`) trades a clear name for a rule, and the rule loses.
+- **`mod.rs` holds the front door, not the building.** A `mod.rs` holds the module doc, the `mod`
+  lines, the `pub use` lines, and the one type the directory **is** — `openai::Driver`,
+  `sandbox::host::local::Local` — declared there because that name is what the directory means. With
+  it stay the `impl` blocks that are the reason it is the front door: its constructors, and its
+  `Backend`/`Generator`/whatever trait impl. What may not live there is a second concept, another
+  type's `impl` block, or anything a named file already owns — those get a file named after them, so
+  a reader looking for "how a session is started" opens `session.rs` rather than reading nine hundred
+  lines that begin with a doc comment. Naming the front-door type after the generic layer instead
+  (`openai/driver.rs`) trades a clear name for a rule, and the rule loses.
 - **The unit is a concept, not a line count.** Rust keeps modules and files separate on purpose, and
   the real encapsulation boundary is visibility: splitting one type's methods across files does not
   make them safer, it makes its fields `pub(super)`. So the test is "can this part be named by one
