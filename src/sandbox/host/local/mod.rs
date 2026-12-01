@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::sandbox::{
     Backend, BackendCapabilities, Confine, Enforcement, SessionFeatures, SessionManager,
 };
@@ -60,6 +60,20 @@ impl Backend for Local {
     }
 
     async fn open(&self, confine: &Confine) -> Result<Arc<dyn SessionManager>> {
+        // `Enforcement` has no flag for a deadline or an output cap, so the two bounds it cannot
+        // declare are refused here rather than claimed and then dropped.
+        if confine.exec.timeout_millis.is_some() {
+            return Err(Error::unsupported(
+                "this host has no clock of its own, so it cannot keep a deadline",
+            )
+            .at("exec.timeout_millis"));
+        }
+        if confine.resources.max_output_bytes.is_some() {
+            return Err(Error::unsupported(
+                "this host keeps every byte a session prints, so it cannot cap the output",
+            )
+            .at("resources.max_output_bytes"));
+        }
         let manager: Arc<dyn SessionManager> = Arc::new(LocalManager::new(confine.clone()));
         Ok(manager)
     }

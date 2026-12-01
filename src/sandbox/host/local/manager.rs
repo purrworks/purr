@@ -11,7 +11,9 @@ use async_trait::async_trait;
 use super::process::{Run, pump, spawn_error};
 use super::session::LocalSession;
 use crate::error::{Error, ErrorKind, Result};
-use crate::sandbox::{Confine, Session, SessionInfo, SessionManager, SessionSpec, SessionStream};
+use crate::sandbox::{
+    Confine, ExecOptions, Session, SessionInfo, SessionManager, SessionSpec, SessionStream,
+};
 
 /// One boundary's worth of local processes.
 ///
@@ -41,6 +43,31 @@ impl LocalManager {
     }
 }
 
+/// The option this host would accept and never keep, if the spec asks for one.
+///
+/// Each answer is a field path and what sits at it: a deadline, a ceiling or input before the start is
+/// a fact about a running process, and a host with no clock and no OS limit can only break it by
+/// starting the session anyway.
+fn unkept_option(options: &ExecOptions) -> Option<(&'static str, &'static str)> {
+    let resources = options.resources;
+    let found = if options.timeout_millis.is_some() {
+        ("options.timeout_millis", "a deadline")
+    } else if options.stdin.is_some() {
+        ("options.stdin", "input written before the session starts")
+    } else if resources.cpu_millicores > 0 {
+        ("options.resources.cpu_millicores", "a CPU ceiling")
+    } else if resources.memory_bytes.is_some() {
+        ("options.resources.memory_bytes", "a memory ceiling")
+    } else if resources.disk_bytes.is_some() {
+        ("options.resources.disk_bytes", "a disk ceiling")
+    } else if resources.max_output_bytes.is_some() {
+        ("options.resources.max_output_bytes", "an output cap")
+    } else {
+        return None;
+    };
+    Some(found)
+}
+
 #[async_trait]
 impl SessionManager for LocalManager {
     /// Start one session, in this boundary's environment.
@@ -53,9 +80,9 @@ impl SessionManager for LocalManager {
     /// allow-list entry this host does not have is absent rather than an error, because a variable
     /// that is not passed through is exactly what "not passed through" means.
     ///
-    /// A per-call `timeout_millis` and the `Resources` ceilings are not applied: this host has no
-    /// clock of its own and no OS limit, so a deadline is the caller's `terminate` and a ceiling is
-    /// refused where a boundary is declared.
+    /// A per-call `timeout_millis`, `stdin` and the `Resources` ceilings are refused rather than
+    /// dropped: this host has no clock of its own and no OS limit, so a session started with one
+    /// would run past it, and ending a process early is the caller's own `terminate`.
     async fn start(&self, spec: SessionSpec) -> Result<Box<dyn Session>> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Error::new(ErrorKind::Conflict, "this manager is closed").at("id"));
@@ -65,6 +92,12 @@ impl SessionManager for LocalManager {
                 "this host cannot allocate a pty: a pty is a kernel master device, not a flag on a pipe",
             )
             .at("tty"));
+        }
+        if let Some((field, option)) = unkept_option(&spec.options) {
+            return Err(Error::unsupported(format!(
+                "this host cannot keep {option}, so it refuses the session rather than run past it"
+            ))
+            .at(field));
         }
         let Some((program, arguments)) = spec.argv.split_first() else {
             return Err(Error::invalid("a session needs a command").at("argv"));

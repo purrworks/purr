@@ -8,7 +8,9 @@
 use super::process::boundary;
 use super::*;
 use crate::error::ErrorKind;
-use crate::sandbox::{Files, NetMode, NetPolicy, Sandbox, SessionSpec};
+use crate::sandbox::{
+    ExecOptions, ExecPolicy, Files, NetMode, NetPolicy, Resources, Sandbox, SessionSpec,
+};
 
 // Named only by the tests that run a program, so they are imported where such a program exists.
 #[cfg(unix)]
@@ -60,6 +62,44 @@ async fn a_local_backend_cannot_enforce_a_network_posture() {
     };
     assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
     assert!(error.message.contains("network mode"), "{error}");
+}
+
+#[tokio::test]
+async fn a_local_backend_cannot_enforce_a_deadline() {
+    // The failure this guards: a confine that declares a deadline and a host that keeps no clock is a
+    // session that runs as long as it likes while its configuration says otherwise.
+    let sandbox = Sandbox::new(Local::new());
+    let confine = Confine {
+        exec: ExecPolicy {
+            timeout_millis: Some(1_000),
+            ..ExecPolicy::default()
+        },
+        ..Confine::default()
+    };
+    let Err(error) = sandbox.open(&confine).await else {
+        panic!("a host with no clock must refuse a deadline rather than run past it");
+    };
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("exec.timeout_millis"));
+}
+
+#[tokio::test]
+async fn a_local_backend_cannot_enforce_an_output_cap() {
+    let sandbox = Sandbox::new(Local::new());
+    let confine = Confine {
+        resources: Resources {
+            max_output_bytes: Some(1 << 20),
+            ..Resources::default()
+        },
+        ..Confine::default()
+    };
+    let Err(error) = sandbox.open(&confine).await else {
+        panic!(
+            "a host that keeps every byte must refuse a cap rather than report one it never applied"
+        );
+    };
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
+    assert_eq!(error.field.as_deref(), Some("resources.max_output_bytes"));
 }
 
 #[tokio::test]
@@ -179,6 +219,79 @@ mod processes {
 
         quiet.close().await.unwrap();
         running.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_local_session_that_asks_for_a_bound_is_refused() {
+        // The failure this guards: an option nothing reads is a bound the caller believes it set, and
+        // a session that runs past it looks exactly like one that kept it.
+        let manager = open().await;
+        let asked = |resources: Resources| ExecOptions {
+            resources,
+            ..ExecOptions::default()
+        };
+        let cases = [
+            (
+                "options.timeout_millis",
+                ExecOptions {
+                    timeout_millis: Some(1_000),
+                    ..ExecOptions::default()
+                },
+            ),
+            (
+                "options.stdin",
+                ExecOptions {
+                    stdin: Some(b"early".to_vec()),
+                    ..ExecOptions::default()
+                },
+            ),
+            (
+                "options.resources.cpu_millicores",
+                asked(Resources {
+                    cpu_millicores: 500,
+                    ..Resources::default()
+                }),
+            ),
+            (
+                "options.resources.memory_bytes",
+                asked(Resources {
+                    memory_bytes: Some(1 << 30),
+                    ..Resources::default()
+                }),
+            ),
+            (
+                "options.resources.disk_bytes",
+                asked(Resources {
+                    disk_bytes: Some(1 << 30),
+                    ..Resources::default()
+                }),
+            ),
+            (
+                "options.resources.max_output_bytes",
+                asked(Resources {
+                    max_output_bytes: Some(1 << 20),
+                    ..Resources::default()
+                }),
+            ),
+        ];
+
+        for (field, options) in cases {
+            let refused = manager
+                .start(SessionSpec {
+                    options,
+                    ..spec("bound", &["/bin/sleep", "30"])
+                })
+                .await;
+            let Err(error) = refused else {
+                panic!("this host cannot keep {field}, so it must refuse the session");
+            };
+            assert_eq!(error.kind, ErrorKind::Unsupported, "{field}: {error:?}");
+            assert_eq!(error.field.as_deref(), Some(field), "{field}: {error:?}");
+        }
+        assert!(
+            manager.list().await.unwrap().is_empty(),
+            "a refused session must leave no process behind"
+        );
     }
 
     #[tokio::test]
