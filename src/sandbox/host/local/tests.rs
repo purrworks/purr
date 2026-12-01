@@ -407,7 +407,9 @@ async fn a_local_session_reads_output_in_order() {
         "output starts at the beginning: {chunks:?}"
     );
     let printed = String::from_utf8(text(&chunks, SessionStream::Stdout)).unwrap();
-    let lines: Vec<&str> = printed.lines().collect();
+    // Each platform's `echo` pads differently around a joined command; the rule here is order, so the
+    // comparison is of what was said rather than of the whitespace a shell put round it.
+    let lines: Vec<&str> = printed.lines().map(str::trim).collect();
     assert_eq!(
         lines,
         vec!["first", "second"],

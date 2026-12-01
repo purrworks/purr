@@ -2,7 +2,7 @@
 
 use std::io;
 use std::process::{Child, ChildStdin, ExitStatus};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -16,20 +16,14 @@ use crate::sandbox::{ExitReason, OutputChunk, SessionExit, SessionOutput, Sessio
 /// process can exit with a grandchild still holding that pipe, so neither can park forever.
 pub(super) const EXIT_POLL: Duration = Duration::from_millis(5);
 
-/// How long a reader waits after the process ends before deciding the tail is lost.
+/// How long "the process is gone and no pump is holding anything" must stay true before a reader
+/// stops.
 ///
-/// One pump poll is not enough: a pipe whose only writer died returns EOF at once, but the thread
-/// holding it may not have been scheduled yet, and a busy machine can take milliseconds to get there.
-/// Too short a window truncates output that was about to arrive — which is what a single poll did on
-/// the slowest runner in the gate. This window is generous because the cost of being wrong is one
-/// direction only: waiting is latency on a rare case, truncating is lost output.
-///
-/// Generous is not the same as no truncation, so this is a residual risk rather than a guarantee: a
-/// pump starved between taking bytes off the pipe and pushing them holds them in `carry` — a trailing
-/// partial UTF-8 sequence waits there until the next read or EOF, so those bytes are not even in the
-/// log — and a grace that expires in that window reports a tail over output that was already read.
-/// Only non-blocking pipes would make the rule structural, and that needs a dependency this crate
-/// does not have.
+/// The condition alone is not enough: a pump inside `read` on a pipe the child has just closed looks
+/// exactly like one parked on a pipe a grandchild holds, and the call returns zero a moment later. The
+/// window is how that moment is given to it. It costs latency only in the abandoned case, and the
+/// alternative — trusting the first observation — is how a clean session was reported as a lost tail
+/// under load.
 const TAIL_GRACE: Duration = Duration::from_millis(500);
 
 /// How much one read takes off a pipe, and so the largest chunk a page can carry.
@@ -51,6 +45,13 @@ pub(super) struct Run {
     wake: Condvar,
     /// Whether this host ended the process, which is what tells `Terminated` from `Signaled`.
     terminated: AtomicBool,
+    /// How many pumps are inside a `read` right now.
+    ///
+    /// A pump inside the call holds nothing — the pipe is empty and it is waiting for a writer — so
+    /// when every still-open stream is in that state, no bytes are in flight and a reader may stop. A
+    /// timer cannot tell that apart from a thread the scheduler has not reached, which is how a
+    /// clean session was once reported as a lost tail on a saturated runner.
+    reading: AtomicUsize,
     /// Whether a reader gave up on the tail, after which the pumps keep nothing more.
     ///
     /// Without this the field would be a claim the log keeps breaking: the pumps are detached and the
@@ -76,6 +77,7 @@ impl Run {
             }),
             wake: Condvar::new(),
             terminated: AtomicBool::new(false),
+            reading: AtomicUsize::new(0),
             abandoned: AtomicBool::new(false),
         }
     }
@@ -84,6 +86,13 @@ impl Run {
         self.log
             .lock()
             .map_err(|_| Error::internal("a session's output lock was poisoned"))
+    }
+
+    /// Whether a pump is between a `read` and a `push`, and so may still be holding bytes.
+    fn bytes_in_flight(&self, log: &Log) -> bool {
+        // A pump inside `read` holds nothing, and neither does one that has finished; only the state
+        // in between can carry bytes this host has not been handed yet.
+        self.reading.load(Ordering::SeqCst) < log.open
     }
 
     /// Wait for output after the cursor, or for the output to end.
@@ -97,8 +106,9 @@ impl Run {
         max_bytes: usize,
     ) -> Result<SessionOutput> {
         let mut log = log;
-        // Whether the reader has already given the pipes one wait after the process ended.
-        let mut graced = false;
+        // When the "nothing is in flight" condition was first seen, so a single observation is not
+        // enough to declare a tail.
+        let mut quiet_since: Option<std::time::Instant> = None;
         loop {
             let exited = self.poll_exit()?.is_some();
             let abandoned = self.abandoned.load(Ordering::SeqCst);
@@ -112,31 +122,32 @@ impl Run {
             if page.eof {
                 return Ok(page);
             }
-            if exited {
-                if graced {
-                    // The grace has passed with the process gone and nothing new: whatever the pipe
-                    // still holds is held by someone else. The pumps are told to keep nothing more, so
-                    // the coordinate this page hands back is one no later read can contradict.
-                    self.abandoned.store(true, Ordering::SeqCst);
-                    self.wake.notify_all();
-                    return Ok(SessionOutput {
-                        next_seq: after_seq,
-                        chunks: Vec::new(),
-                        eof: true,
-                        dropped_before: None,
-                        tail_lost: Some(after_seq),
-                    });
-                }
-                graced = true;
+            let quiet = exited && !self.bytes_in_flight(&log);
+            if !quiet {
+                quiet_since = None;
+            } else if quiet_since.is_none() {
+                quiet_since = Some(std::time::Instant::now());
+            }
+            if quiet_since.is_some_and(|since| since.elapsed() >= TAIL_GRACE) {
+                // The process is gone and, for a whole window, no pump has been holding anything:
+                // whatever the pipes still hold is held by someone else, so stopping here cannot
+                // truncate output this host took.
+                self.abandoned.store(true, Ordering::SeqCst);
+                self.wake.notify_all();
+                return Ok(SessionOutput {
+                    next_seq: after_seq,
+                    chunks: Vec::new(),
+                    eof: true,
+                    dropped_before: None,
+                    tail_lost: Some(after_seq),
+                });
             }
             // A bounded wait, not an unbounded one: the notifier is a pump, and a pump ends only when
             // its pipe closes. A process that exits while a grandchild holds the pipes notifies
-            // nothing, so the wait has to come back and look at the exit. The window is the tail
-            // grace once the process is gone, and one poll while it is still running.
-            let window = if exited { TAIL_GRACE } else { EXIT_POLL };
+            // nothing, so the wait has to come back and look at the exit.
             let (guard, _) = self
                 .wake
-                .wait_timeout(log, window)
+                .wait_timeout(log, EXIT_POLL)
                 .map_err(|_| Error::internal("a session's output lock was poisoned").at("read"))?;
             log = guard;
         }
@@ -294,7 +305,10 @@ pub(super) fn pump(mut pipe: impl io::Read, stream: SessionStream, run: Arc<Run>
     let mut buffer = vec![0u8; CHUNK_BYTES];
     let mut carry: Vec<u8> = Vec::new();
     loop {
-        match pipe.read(&mut buffer) {
+        run.reading.fetch_add(1, Ordering::SeqCst);
+        let read = pipe.read(&mut buffer);
+        run.reading.fetch_sub(1, Ordering::SeqCst);
+        match read {
             Ok(0) => break,
             Ok(read) => {
                 carry.extend_from_slice(&buffer[..read]);
