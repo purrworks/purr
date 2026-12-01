@@ -137,11 +137,13 @@ status codes. Adding a `kind` variant is a vocabulary change, so change the voca
 
 ## Files and modules
 
-- **`mod.rs` and `lib.rs` declare and re-export; they do not implement.** A `mod.rs` holds the module
-  doc, the `mod` lines, the `pub use` lines, and nothing that does work: each concept gets a file
-  named after it, so a reader looking for "how a session is started" opens `session.rs` rather than
-  reading nine hundred lines that begin with a doc comment. `lib.rs` is the crate's front door and
-  obeys the same rule.
+- **`mod.rs` declares and re-exports; it does not implement.** A `mod.rs` holds the module doc, the
+  `mod` lines, the `pub use` lines, and the one type the directory **is** — `openai::Driver`,
+  `sandbox::host::local::Local` — declared there because that name is what the directory means. What
+  it does not hold is that type's `impl` blocks, or any other concept: those get a file named after
+  them, so a reader looking for "how a session is started" opens `session.rs` rather than reading
+  nine hundred lines that begin with a doc comment. Naming the front-door type after the generic
+  layer instead (`openai/driver.rs`) trades a clear name for a rule, and the rule loses.
 - **The unit is a concept, not a line count.** Rust keeps modules and files separate on purpose, and
   the real encapsulation boundary is visibility: splitting one type's methods across files does not
   make them safer, it makes its fields `pub(super)`. So the test is "can this part be named by one
@@ -154,7 +156,9 @@ status codes. Adding a `kind` variant is a vocabulary change, so change the voca
   for what it is not: there is no `utils`, and `common` is a name that says nothing about what is
   inside it.
 - Tests for a module live in its own `#[cfg(test)] mod tests`, or in a `tests.rs` beside it when the
-  module is a directory. They do not live in `mod.rs`.
+  module is a directory. They do not live in `mod.rs`. A test that needs a child module's private
+  helper moves into that child rather than widening the helper: a boundary paid for by a test is a
+  boundary the code does not need.
 
 ## Docs and comments
 
