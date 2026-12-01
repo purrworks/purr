@@ -915,6 +915,71 @@ mod processes {
     }
 
     #[tokio::test]
+    async fn a_reader_that_keeps_up_is_unaffected_by_one_that_falls_behind() {
+        // Two handles on one session, which is what two cursors on one log are. The writer is slow
+        // (5 ms a line against a page that takes microseconds) so the reader that reads as it arrives
+        // cannot lose ground: its whole run must be contiguous, while a reader that only looks at the
+        // end sees where the output it can still read begins.
+        let manager = Sandbox::new(Local::new())
+            .open(&Confine {
+                resources: Resources {
+                    max_output_bytes: Some(4096),
+                    ..Resources::default()
+                },
+                ..Confine::default()
+            })
+            .await
+            .unwrap();
+        // `echo` ends the line, so the payload is 120 bytes plus the newline the shell adds.
+        let line = "0123456789".repeat(12);
+        let session: Arc<dyn Session> = Arc::from(
+            manager
+                .start(spec(
+                    "shared",
+                    &[
+                        "/bin/sh",
+                        "-c",
+                        &format!(
+                            "i=0; while [ $i -lt 100 ]; do echo {line}; sleep 0.005; i=$((i+1)); done"
+                        ),
+                    ],
+                ))
+                .await
+                .unwrap(),
+        );
+
+        // The reader that keeps up: every sequence number, in order, with no gap reported.
+        let mut cursor = 0;
+        let mut seen = Vec::new();
+        loop {
+            let page = session.read(cursor, 1 << 20).await.unwrap();
+            assert_eq!(
+                page.dropped_before, None,
+                "this reader never fell behind: {page:?}"
+            );
+            seen.extend(page.chunks.iter().map(|chunk| chunk.seq));
+            cursor = page.next_seq;
+            if page.eof {
+                break;
+            }
+        }
+        assert_eq!(
+            seen,
+            (0..cursor).collect::<Vec<u64>>(),
+            "every chunk, in order"
+        );
+
+        // The reader that looked once, at the end: the beginning is gone, and the page says so.
+        let behind = session.read(0, 1 << 20).await.unwrap();
+        let Some(dropped) = behind.dropped_before else {
+            panic!("the cap dropped the beginning: {behind:?}");
+        };
+        assert!(dropped > 0, "{behind:?}");
+        assert_eq!(behind.chunks.first().map(|chunk| chunk.seq), Some(dropped));
+        manager.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn output_past_the_cap_is_dropped_and_the_page_names_what_it_missed() {
         // A command may print without limit, so the log keeps the newest output rather than all of it:
         // the room is the confine's cap, and the page says where the output a caller can still read
