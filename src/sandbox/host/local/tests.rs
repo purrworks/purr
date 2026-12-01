@@ -216,7 +216,10 @@ async fn a_local_backend_cannot_enforce_a_deadline() {
 }
 
 #[tokio::test]
-async fn a_local_backend_cannot_enforce_an_output_cap() {
+async fn a_local_backend_opens_a_boundary_that_declares_a_cap() {
+    // The other half of the gate: the cap is one of the two dimensions this host keeps, so a confine
+    // that asks for one is opened rather than refused. A host that refused everything it was built
+    // for would pass the refusal tests and do nothing.
     let sandbox = Sandbox::new(Local::new());
     let confine = Confine {
         resources: Resources {
@@ -225,13 +228,8 @@ async fn a_local_backend_cannot_enforce_an_output_cap() {
         },
         ..Confine::default()
     };
-    let Err(error) = sandbox.open(&confine).await else {
-        panic!(
-            "a host that keeps every byte must refuse a cap rather than report one it never applied"
-        );
-    };
-    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
-    assert_eq!(error.field.as_deref(), Some("resources.max_output_bytes"));
+    let manager = sandbox.open(&confine).await.unwrap();
+    manager.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -342,13 +340,6 @@ async fn a_local_session_that_asks_for_a_bound_is_refused() {
             "options.resources.disk_bytes",
             asked(Resources {
                 disk_bytes: Some(1 << 30),
-                ..Resources::default()
-            }),
-        ),
-        (
-            "options.resources.max_output_bytes",
-            asked(Resources {
-                max_output_bytes: Some(1 << 20),
                 ..Resources::default()
             }),
         ),
@@ -860,6 +851,83 @@ mod processes {
             Some(0),
             "a tail at zero would be the coincidence this test exists to rule out"
         );
+        manager.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn output_past_the_cap_is_dropped_and_the_page_names_what_it_missed() {
+        // A command may print without limit, so the log keeps the newest output rather than all of it:
+        // the room is the confine's cap, and the page says where the output a caller can still read
+        // begins. A log that grew with its command would make the host's memory a property of whatever
+        // it was asked to run.
+        let manager = Sandbox::new(Local::new())
+            .open(&Confine {
+                resources: Resources {
+                    max_output_bytes: Some(64),
+                    ..Resources::default()
+                },
+                ..Confine::default()
+            })
+            .await
+            .unwrap();
+        // One chunk per line, because each write is flushed by the shell before the sleep: the pump
+        // reads what is there, and a single `write` of every line would arrive as one chunk that fits.
+        let session = manager
+            .start(spec(
+                "chatty",
+                &[
+                    "/bin/sh",
+                    "-c",
+                    "i=0; while [ $i -lt 40 ]; do echo a; sleep 0.02; i=$((i+1)); done",
+                ],
+            ))
+            .await
+            .unwrap();
+
+        let exit = session.wait().await.unwrap();
+        assert_eq!(exit.reason, ExitReason::Exited, "{exit:?}");
+        assert_eq!(exit.code, Some(0), "{exit:?}");
+
+        let page = session.read(0, 1 << 20).await.unwrap();
+        assert!(page.eof, "{page:?}");
+        let Some(dropped) = page.dropped_before else {
+            panic!("the cap dropped the beginning: {page:?}");
+        };
+        assert!(dropped > 0, "{page:?}");
+        assert_eq!(
+            page.chunks.first().map(|chunk| chunk.seq),
+            Some(dropped),
+            "the page starts where it says the output was lost"
+        );
+        assert!(
+            page.chunks.iter().all(|chunk| chunk.seq >= dropped),
+            "nothing before the gap is handed over: {page:?}"
+        );
+        let held: usize = page.chunks.iter().map(|chunk| chunk.bytes.len()).sum();
+        assert!(
+            held <= 64 + 2,
+            "the log kept {held} bytes under a 64-byte cap: {page:?}"
+        );
+        assert!(
+            page.chunks.len() < 40,
+            "output was kept past the cap: {page:?}"
+        );
+        manager.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_undeclared_cap_leaves_the_host_default_in_place() {
+        // A cap nobody declared is not a cap of zero and not unlimited: the host keeps its own bound, so
+        // a command that prints past it is still bounded by the host rather than by the caller's memory.
+        let manager = open().await;
+        let session = manager
+            .start(spec("ordinary", &["/bin/echo", "hello"]))
+            .await
+            .unwrap();
+        session.wait().await.unwrap();
+        let page = session.read(0, 1 << 20).await.unwrap();
+        assert_eq!(page.dropped_before, None, "{page:?}");
+        assert!(page.eof, "{page:?}");
         manager.close().await.unwrap();
     }
 

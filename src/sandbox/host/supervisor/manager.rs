@@ -76,8 +76,6 @@ fn unkept_option(options: &ExecOptions) -> Option<(&'static str, &'static str)> 
         ("options.resources.memory_bytes", "a memory ceiling")
     } else if resources.disk_bytes.is_some() {
         ("options.resources.disk_bytes", "a disk ceiling")
-    } else if resources.max_output_bytes.is_some() {
-        ("options.resources.max_output_bytes", "an output cap")
     } else {
         return None;
     };
@@ -101,9 +99,13 @@ impl SessionManager for Manager {
     /// An allow-list entry this host does not have is absent rather than an error, because a variable
     /// that is not passed through is exactly what "not passed through" means.
     ///
-    /// A per-call `timeout_millis`, `stdin` and the `Resources` ceilings are refused rather than
-    /// dropped: this supervisor has no clock of its own and no OS limit, so a session started with one
-    /// would run past it, and ending a process early is the caller's own `terminate`.
+    /// A per-call `timeout_millis`, `stdin` and the CPU, memory and disk ceilings are refused rather
+    /// than dropped: this supervisor has no clock of its own and no OS limit, so a session started with
+    /// one would run past it, and ending a process early is the caller's own `terminate`.
+    ///
+    /// `Resources.max_output_bytes` is the exception, because the supervisor does keep a log: the bound
+    /// is the narrower of the boundary's ceiling and the call's request, or one mebibyte — the
+    /// supervisor's own default — when neither says one.
     ///
     /// Starting is also where a boundary forgets: a session in the table that has ended is dropped
     /// here, so the manager holds the sessions that could still produce something to read rather than
@@ -185,7 +187,16 @@ impl SessionManager for Manager {
             return Err(Error::internal("a spawned process has no process id").at("argv"));
         };
 
-        let (run, killed) = Run::new(stdin);
+        // The cap is the narrower of this boundary's ceiling and what the call asked for, and the
+        // host's default stands in when neither declares one: a log with no cap is a log whose size is
+        // decided by whatever the command prints.
+        let cap = self
+            .confine
+            .resources
+            .narrowed_to(&spec.options.resources)
+            .max_output_bytes
+            .unwrap_or(super::log::DEFAULT_CAP);
+        let (run, killed) = Run::new(stdin, cap);
         // Spawned rather than joined: a grandchild that inherited a pipe keeps it open after this
         // process ends, and a `close` that waited for a pump would wait for the grandchild.
         let out = Arc::clone(&run);

@@ -73,7 +73,10 @@ impl Run {
     ///
     /// The receiver comes back to the caller because this type holds no `Child`: the task that does is
     /// the only one that may end the process, so the request to end it travels as a message.
-    pub(super) fn new(stdin: Option<ChildStdin>) -> (Arc<Self>, mpsc::UnboundedReceiver<()>) {
+    pub(super) fn new(
+        stdin: Option<ChildStdin>,
+        cap: u64,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<()>) {
         let stdin = match stdin {
             Some(pipe) => Input::Open(pipe),
             None => Input::Absent,
@@ -82,7 +85,7 @@ impl Run {
         let run = Arc::new(Self {
             exit: Mutex::new(None),
             stdin: AsyncMutex::new(stdin),
-            log: Mutex::new(Log::new()),
+            log: Mutex::new(Log::new(cap)),
             changes: watch::Sender::new(()),
             kill,
             reading: AtomicUsize::new(0),

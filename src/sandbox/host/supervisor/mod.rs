@@ -60,19 +60,14 @@ impl Backend for Supervisor {
     }
 
     async fn open(&self, confine: &Confine) -> Result<Arc<dyn SessionManager>> {
-        // `Enforcement` has no flag for a deadline or an output cap, so the two bounds no host built
-        // on this supervisor can declare are refused here rather than claimed and then dropped.
+        // `Enforcement` has no flag for a deadline, so the one bound no host built on this supervisor
+        // can declare is refused here rather than claimed and then dropped. The output cap is kept by
+        // the log, so it is declared and this check does not see it.
         if confine.exec.timeout_millis.is_some() {
             return Err(Error::unsupported(
                 "this host has no clock of its own, so it cannot keep a deadline",
             )
             .at("exec.timeout_millis"));
-        }
-        if confine.resources.max_output_bytes.is_some() {
-            return Err(Error::unsupported(
-                "this host keeps every byte a session prints, so it cannot cap the output",
-            )
-            .at("resources.max_output_bytes"));
         }
         let manager: Arc<dyn SessionManager> =
             Arc::new(Manager::new(confine.clone(), Arc::clone(&self.spawn)));

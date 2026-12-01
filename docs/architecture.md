@@ -375,12 +375,21 @@ that asked and passed.
 One host ships, `sandbox::host::local`, and what it declares is the point of it. It
 starts a real process, sets its working directory and an allow-listed environment,
 reads the two output streams by cursor, writes its input and kills it. It reports
-`env_allow_list` and `signal` as `true`, every confinement dimension as `false`, and
-`tty` as `false`: a pty is a kernel allocation, not a flag on a pipe, so a session that
-asks for one is refused instead of being handed a pipe called a terminal. A file
-boundary, a network posture and a memory, CPU or disk ceiling are refused where the
-confinement is declared, which means a caller can run a command and cannot believe it
-is contained.
+`env_allow_list`, `signal` and `max_output_bytes` as `true`, every confinement
+dimension as `false`, and `tty` as `false`: a pty is a kernel allocation, not a flag on
+a pipe, so a session that asks for one is refused instead of being handed a pipe called
+a terminal. A file boundary, a network posture and a memory, CPU or disk ceiling are
+refused where the confinement is declared, which means a caller can run a command and
+cannot believe it is contained.
+
+The output cap is the one ceiling it does keep, because a log is a thing the host owns
+rather than a thing the OS must enforce. The room is fixed when the session starts — the
+narrower of the boundary's ceiling and the call's request, or a mebibyte by default —
+and past it the oldest chunk is dropped, because a command that prints without limit must
+not decide how much memory the host holds. The page a caller reads says where the output
+it can still read begins, so a reader whose cursor fell behind is told what it missed
+rather than handed a gap that looks like the whole story; a reader that keeps up is never
+told about a gap it does not have.
 
 ## Tools
 

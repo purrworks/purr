@@ -57,11 +57,12 @@ struct Plain;
 impl Spawn for Plain {
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
-            // The one `true` is the environment, which the supervisor sets on the child itself.
-            // Everything else stays `false`, which is what makes `Sandbox::open` refuse a boundary
-            // rather than run without it.
+            // Two are `true`: the environment, which the supervisor sets on the child itself, and the
+            // output cap, which it keeps by dropping the oldest chunks. Everything else stays `false`,
+            // which is what makes `Sandbox::open` refuse a boundary rather than run without it.
             enforcement: Enforcement {
                 env_allow_list: true,
+                max_output_bytes: true,
                 ..Enforcement::default()
             },
             features: SessionFeatures {

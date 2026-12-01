@@ -16,8 +16,8 @@ caller has to act on is named with the shape it changed.
   chunk's bytes end on a UTF-8 boundary, and a read waits for output rather than reporting an empty
   page.
 
-  It confines nothing, and says so: `capabilities()` reports `env_allow_list` and `signal` as `true`
-  and every other dimension as `false`, so `Sandbox::open` refuses a file boundary, a network posture
+  It confines nothing, and says so: `capabilities()` reports `env_allow_list`, `signal` and
+  `max_output_bytes` as `true` and every other dimension as `false`, so `Sandbox::open` refuses a file boundary, a network posture
   or a resource ceiling at construction instead of running without it. `tty` is `false` too — a pty is
   a kernel allocation rather than a flag on a pipe — and a session that asks for one is refused with
   `Unsupported` at `tty`.
@@ -32,6 +32,20 @@ caller has to act on is named with the shape it changed.
   features.
 
 ### Changed
+
+- `sandbox::Enforcement`: output kept by a host is bounded, and now says so. `max_output_bytes`
+  declares whether a backend enforces `Resources.max_output_bytes`; a backend that does not is
+  refused at construction when a confine declares a cap, which is what `can_enforce` is for. The
+  local host keeps the cap, so it is no longer refused there — the field is the vocabulary that
+  removes the special case.
+
+- `sandbox::host::supervisor`: output is kept in a bounded log rather than in a `Vec` that grew with
+  the command. The room is the narrower of the confine's `Resources.max_output_bytes` and the
+  per-call request, one mebibyte when neither declares one, and `Some(0)` keeps nothing but the chunk
+  that just arrived. Past it the oldest chunks are dropped, and `SessionOutput.dropped_before` names
+  the first sequence number still held — but only on a page whose cursor is actually behind it, so a
+  reader that keeps up is never told about a gap it does not have. A chunk's sequence number is no
+  longer its index, because the front moves.
 
 - `sandbox::host::supervisor`: the half of a host that does not depend on a confinement now lives in
   one place. A host supplies what it can enforce and how its confinement wraps the argv — `local`

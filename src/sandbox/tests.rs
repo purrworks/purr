@@ -176,6 +176,28 @@ fn a_backend_without_a_file_boundary_refuses_a_write_restriction() {
 }
 
 #[test]
+fn an_output_cap_the_backend_cannot_keep_is_refused_at_construction() {
+    // Two answers that would both be wrong: keeping every byte while reporting a cap, and reporting the
+    // cap as a number it never applied. The gate is the only place that can tell the difference.
+    let enforcement = Enforcement::default();
+    let confine = Confine {
+        resources: Resources {
+            max_output_bytes: Some(4096),
+            ..Resources::default()
+        },
+        ..Confine::default()
+    };
+    let error = enforcement.can_enforce(&confine).unwrap_err();
+    assert_eq!(error.kind, crate::ErrorKind::Unsupported);
+
+    let claiming = Enforcement {
+        max_output_bytes: true,
+        ..Enforcement::default()
+    };
+    assert!(claiming.can_enforce(&confine).is_ok());
+}
+
+#[test]
 fn a_network_posture_the_backend_cannot_enforce_is_refused_at_construction() {
     let enforcement = Enforcement {
         net_modes: vec![NetMode::AllowList],
