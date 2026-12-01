@@ -28,6 +28,15 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
+- `sandbox::host::local`'s contract now says what it always meant: a session owns one process, not a
+  process tree, so a descendant the host did not start outlives `Session::close` and
+  `SessionManager::close`. On Unix `kill` reaches one pid and the child sits in no process group of
+  its own; on Windows the child is started without a Job Object. `SessionManager::close`'s doc said
+  "every session still inside it" — the sessions are its own processes, so it now says "the sessions
+  inside it" and names the descendants it does not reach. `ExitReason::Signaled` is documented as
+  Unix-only, with `SessionExit::signal` always `None` on Windows, and `ExitReason::TimedOut` as one
+  the local host refuses to produce. Nothing public changed shape.
+
 - `sandbox::SessionOutput` carries `tail_lost: Option<u64>`: the position from which output will never
   be readable, because the process ended while something else still held its pipes. A child that
   backgrounds a grandchild — `sh -c "sleep 30 &"` — exits with both pipe ends still held, so waiting

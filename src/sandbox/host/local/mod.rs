@@ -10,6 +10,12 @@
 //! this one has no runtime to be async on: `std::process` and `std::io` are blocking, and the crate's
 //! only asynchronous dependency arrives with a driver feature. A caller that awaits these methods on
 //! an executor's own thread stalls it, so a session is driven from a blocking task.
+//!
+//! One session owns one process, not a process tree. A descendant this host did not start outlives
+//! the session that produced it, on both platforms: on Unix `kill` reaches a single pid and this host
+//! puts the child in no process group of its own, and on Windows the child is started without a Job
+//! Object. Ending a session therefore ends the one process it was given, which is what a terminal
+//! does, and nothing that process started.
 
 mod manager;
 mod process;

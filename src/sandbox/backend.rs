@@ -105,8 +105,11 @@ pub trait Session: Send + Sync {
     /// Wait for it to end.
     async fn wait(&self) -> Result<SessionExit>;
 
-    /// Release the handle. Terminates a still-running session, because a handle
-    /// that outlived its process is worse than a handle that ended it.
+    /// Release the handle. Terminates this session's process if it is still running, because a
+    /// handle that outlived its process is worse than a handle that ended it.
+    ///
+    /// It ends the one process the session owns, not anything that process started: see
+    /// [`SessionManager::close`].
     async fn close(&self) -> Result<()>;
 }
 
@@ -216,7 +219,10 @@ pub trait SessionManager: Send + Sync {
     /// Terminate one session by id.
     async fn terminate(&self, id: &str) -> Result<()>;
 
-    /// Release the boundary and every session still inside it. Idempotent.
+    /// Release the boundary and the sessions inside it. Idempotent.
+    ///
+    /// A session is one process this manager started, so a process that process started is not one
+    /// of them and is not reached here: see [`Session::close`].
     async fn close(&self) -> Result<()>;
 }
 
