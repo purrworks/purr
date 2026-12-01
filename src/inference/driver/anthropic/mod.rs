@@ -201,11 +201,13 @@ impl Anthropic {
             request_id,
             prepared.warnings,
         );
-        Ok(Box::new(messages::stream::ResponseStream::new(
-            assembler,
-            response,
-            self.config.stream_idle_timeout,
-        )))
+        Ok(Box::new(
+            crate::inference::driver::frames::ResponseStream::new(
+                assembler,
+                crate::inference::driver::frames::Network::new(response),
+                self.config.stream_idle_timeout,
+            ),
+        ))
     }
 
     /// The headers every request carries.
