@@ -864,6 +864,71 @@ mod processes {
     }
 
     #[tokio::test]
+    async fn an_abandoned_pipe_is_closed_rather_than_drained_into_a_discard() {
+        // A grandchild that keeps writing keeps the pipes open. Once a reader has named the tail that
+        // pipe has no consumer, so the pump must stop: reading on would consume whatever the writer
+        // produces and throw it away, at the writer's rate and with no backpressure to slow it.
+        //
+        // The writer is observable rather than the pump: it writes one line to its own file and one to
+        // the pipe per turn, so the moment the read end closes, the pipe write fails, the shell dies of
+        // `SIGPIPE` and the file stops growing. Without the fix it runs to its full count.
+        // A name the shell can take unquoted: no spaces, no colons.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_millis())
+            .unwrap_or_default();
+        let tally = std::env::temp_dir().join(format!(
+            "purr-kit-abandoned-{}-{nonce}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tally);
+        // The writer is silent until the reader has named the tail: while it writes, the log always
+        // has a page to hand over and the tail branch is never reached.
+        let script = format!(
+            "(sleep 1; i=0; while [ $i -lt 200 ]; do echo spam; echo $i >> {}; i=$((i+1)); sleep 0.02; \
+             done) & sleep 0.1; exit 0",
+            tally.display()
+        );
+
+        let manager = open().await;
+        let session = manager
+            .start(spec("chatty", &["/bin/sh", "-c", &script]))
+            .await
+            .unwrap();
+
+        // The shell exits after 0.1s while the grandchild holds both pipes, so this reaches the tail.
+        let mut cursor = 0;
+        let tail = loop {
+            let page = session.read(cursor, 4096).await.unwrap();
+            cursor = page.next_seq;
+            if page.eof {
+                break page;
+            }
+        };
+        assert!(tail.tail_lost.is_some(), "{tail:?}");
+
+        // The writer starts a second after the shell, and turns every 20ms. Sample twice, a little
+        // apart: if the pipe is still being drained the count keeps rising, and if it was closed the
+        // writer is already dead of `SIGPIPE` and the count stands still.
+        let lines_now = |tally: &std::path::Path| {
+            std::fs::read_to_string(tally)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let first = lines_now(&tally);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let second = lines_now(&tally);
+        let _ = std::fs::remove_file(&tally);
+        assert_eq!(
+            second, first,
+            "the writer was still writing after its reader stopped: {first} then {second} lines"
+        );
+        manager.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_tail_that_was_called_lost_never_arrives_later() {
         // `&` schedules the write after the shell exits, so this cannot run on a shell without it.
         // The claim the field makes, tested the way a review broke it: a grandchild writes *after* the

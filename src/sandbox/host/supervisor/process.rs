@@ -176,6 +176,15 @@ impl Run {
         let _ = self.changes.send(());
     }
 
+    /// Whether a reader has given up on the tail.
+    ///
+    /// A pump asks this so it can stop rather than drain a pipe nobody will read: keeping the read end
+    /// open would consume whatever the writer produces and throw it away, at the writer's rate and with
+    /// no backpressure to slow it, for as long as the writer runs.
+    pub(super) fn abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::SeqCst)
+    }
+
     /// Add one chunk of output, at the next sequence number.
     fn push(&self, stream: SessionStream, bytes: Vec<u8>) {
         if let Ok(mut log) = self.log.lock() {
@@ -287,6 +296,13 @@ pub(super) async fn pump(mut pipe: impl AsyncRead + Unpin, stream: SessionStream
     let mut buffer = vec![0u8; CHUNK_BYTES];
     let mut carry: Vec<u8> = Vec::new();
     loop {
+        if run.abandoned() {
+            // The reader has stopped, so this pipe has no consumer. Dropping it — which `break` does —
+            // closes the read end, and the writer learns what a writer behind `head` learns: nobody is
+            // listening. Reading on instead would drain a pipe into a discard, at whatever rate the
+            // writer writes.
+            return;
+        }
         run.reading.fetch_add(1, Ordering::SeqCst);
         let read = pipe.read(&mut buffer).await;
         run.reading.fetch_sub(1, Ordering::SeqCst);
