@@ -100,6 +100,10 @@ impl SessionManager for LocalManager {
     /// A per-call `timeout_millis`, `stdin` and the `Resources` ceilings are refused rather than
     /// dropped: this host has no clock of its own and no OS limit, so a session started with one
     /// would run past it, and ending a process early is the caller's own `terminate`.
+    ///
+    /// Starting is also where a boundary forgets: a session in the table that has ended is dropped
+    /// here, so the manager holds the sessions that could still produce something to read rather than
+    /// every session it ever ran. A handle outlives its entry and still answers `wait` and `read`.
     async fn start(&self, spec: SessionSpec) -> Result<Box<dyn Session>> {
         self.ensure_open()?;
         if spec.tty {
@@ -124,6 +128,10 @@ impl SessionManager for LocalManager {
         // Read again now the table is held: a `close` between the first read and this lock has already
         // cleared the table, and a session inserted into it would run inside a released boundary.
         self.ensure_open()?;
+        // Nothing else removes an entry, so without this a long-lived boundary would keep one child and
+        // every byte its output ever held for every session it started; the rule is that a session is
+        // forgotten once it has ended and the caller has had its chance to read the exit.
+        sessions.retain(|_, session| !matches!(session.process().poll_exit(), Ok(Some(_))));
         if sessions.contains_key(&spec.id) {
             return Err(Error::new(
                 ErrorKind::Conflict,
@@ -182,6 +190,11 @@ impl SessionManager for LocalManager {
         Ok(Box::new(session))
     }
 
+    /// Everything this boundary still holds.
+    ///
+    /// A session that has ended stays here until the next `start` forgets it, so an entry disappears
+    /// when a session ends and another one starts; `close` empties the table instead. Output a caller
+    /// had not read by then is gone with the entry.
     async fn list(&self) -> Result<Vec<SessionInfo>> {
         let sessions = self.lock_sessions()?;
         let mut listed = Vec::with_capacity(sessions.len());
@@ -209,6 +222,10 @@ impl SessionManager for LocalManager {
         session.process().terminate()
     }
 
+    /// Release the boundary and every session still inside it, ending each process.
+    ///
+    /// Every entry disappears here, whatever state its session was in: the boundary is gone, so nothing
+    /// in the table can be reached again.
     async fn close(&self) -> Result<()> {
         // Stored before the table's lock, so a `start` that takes that lock afterwards reads it and
         // refuses; a `start` already holding it inserts, and the loop below ends what it inserted.

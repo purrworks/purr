@@ -580,6 +580,46 @@ mod processes {
     }
 
     #[tokio::test]
+    async fn an_ended_session_leaves_the_table_at_the_next_start() {
+        // The failure this guards: `close` was the only prune, so a manager that ran a thousand short
+        // sessions kept a child and every byte of output for every one of them, however long ago it
+        // ended.
+        let manager = open().await;
+        let first = manager
+            .start(spec("short", &["/bin/sh", "-c", "exit 0"]))
+            .await
+            .unwrap();
+        let exit = first.wait().await.unwrap();
+        assert_eq!(exit.reason, ExitReason::Exited, "{exit:?}");
+        assert_eq!(
+            manager.list().await.unwrap().len(),
+            1,
+            "an ended session stays listed until something forgets it"
+        );
+
+        let _next = manager
+            .start(spec("next", &["/bin/sleep", "30"]))
+            .await
+            .unwrap();
+        let listed = manager.list().await.unwrap();
+        let ids: Vec<&str> = listed.iter().map(|info| info.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["next"],
+            "a session that has ended is not what the boundary still holds: {listed:?}"
+        );
+
+        // The handle outlives the entry it came from, which is why the manager holds an `Arc<Run>`
+        // rather than the caller's only way to the process.
+        assert_eq!(
+            first.wait().await.unwrap(),
+            exit,
+            "a pruned session's handle still answers its exit"
+        );
+        manager.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_local_manager_can_close_all_sessions() {
         let manager = open().await;
         let session = manager
