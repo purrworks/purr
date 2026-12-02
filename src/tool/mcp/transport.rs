@@ -91,6 +91,26 @@ impl Drop for Connection {
     }
 }
 
+/// Give `reqwest` the provider this crate links.
+///
+/// `reqwest` 0.13 has no ring feature: `rustls` there expands to aws-lc-rs, a C and cmake build that
+/// every consumer would then need a toolchain for. So this crate enables `rustls-no-provider`, which
+/// leaves the provider to whoever links one, links ring itself, and installs it before the client that
+/// will use it is built — because `reqwest` reads the **installed** default rather than deriving one
+/// from crate features, and a provider that is linked but not installed is a panic on the first
+/// handshake.
+///
+/// The same three lines are in `inference::driver::transport`, and the copy is deliberate: `tool` sits
+/// above `inference`, but a driver's transport is not compiled unless a driver feature is on, so a
+/// source that shipped alone could not reach it. Each place that builds a client installs the provider
+/// itself.
+///
+/// `install_default` answers `Err` when a provider is already installed, and the answer is ignored: a
+/// binary that chose aws-lc, or pinned a provider of its own, keeps it and this call changes nothing.
+fn install_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 impl Target {
     /// Open a connection, reporting why not if it cannot be opened.
     pub(super) async fn connect(&mut self, name: &str) -> Result<Connection> {
@@ -143,6 +163,7 @@ impl Target {
                 })
             }
             Self::Http(url) => {
+                install_provider();
                 let service =
                     ().serve(StreamableHttpClientTransport::from_uri(url.clone()))
                         .await

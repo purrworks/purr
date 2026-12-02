@@ -117,24 +117,23 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
-- The two vendor drivers are built on `reqwest` 0.13, and what a binary links changes with it. 0.13
-  renamed its TLS features: `rustls-tls-native-roots` is now `rustls`, which is rustls against the
-  platform's trust store (`rustls-platform-verifier`) rather than `rustls-native-certs`, and its
-  crypto provider is aws-lc-rs rather than ring. The decision the manifest states is unchanged — a
-  library does not choose the TLS stack, the binary does — and it is now kept more closely, because a
-  platform trust store is the opposite of the bundled root list this crate refuses.
+- The two vendor drivers and the MCP source are built on `reqwest` 0.13. 0.13 renamed its TLS
+  features — `rustls-tls-native-roots` is now `rustls` — and `rustls` there expands to rustls with
+  **aws-lc-rs**, a C and CMake build that every consumer's machine would then need a toolchain for.
+  This crate does not take that: it asks `reqwest` for `rustls-no-provider`, links rustls itself with
+  `ring`, and installs that provider where it builds its first client. So a build that enables
+  `openai`, `anthropic` or `mcp` compiles no C, which is what it did on 0.12 — the provider changed
+  back to ring, and the reason it had to be stated is that it changed sideways with the bump.
 
-  Two facts a caller should read before the first build. `aws-lc-sys` is a native crate: it needs a C
-  compiler and CMake where 0.12's ring did not, so a build environment that only had a Rust
-  toolchain needs those now. And no startup call is required: `reqwest` installs the aws-lc-rs
-  provider itself, so a client builds and connects with nothing installed by the application; a
-  binary that wants a different provider enables `rustls-no-provider` and installs one, which is the
-  binary's decision and not this crate's.
+  What a caller has to do about it: nothing. The provider is installed by the crate that links it, and
+  `install_default` answers `Err` when a provider is already installed, so a binary that pinned one of
+  its own keeps it and these calls change nothing. The trust store is still the platform's
+  (`rustls-platform-verifier`), which is the opposite of the bundled root list this crate refuses.
 
-  `deny.toml` gains one named exception for it: `rustls-platform-verifier` names the data crate
-  `webpki-root-certs` for `cfg(target_arch = "wasm32")`, no build of this crate compiles that target's
-  branch, and its licence (`CDLA-Permissive-2.0`) is refused by the global allow list that still
-  refuses a bundled root list for everything else.
+  One cost stays on the audit rather than the build machine: `deny.toml` keeps a named exception for
+  `webpki-root-certs`, a data crate `rustls-platform-verifier` names for `cfg(target_arch = "wasm32")`
+  only. No build of this crate compiles that branch, and its licence (`CDLA-Permissive-2.0`) is still
+  refused by the global allow list for everything else.
 
 - `search`: the BM25 engine is a module of its own, and `skill::Query` is gone rather than re-exported.
   `Query` is `search::Query` and the ranker is `search::Bm25`; there is no `skill::Query` path, so a

@@ -40,9 +40,24 @@ pub(crate) struct Client {
     timeout: Duration,
 }
 
+/// Give `reqwest` the provider this crate links.
+///
+/// `reqwest` 0.13 has no ring feature: `rustls` there expands to aws-lc-rs, a C and cmake build that
+/// every consumer would then need a toolchain for. So this crate enables `rustls-no-provider`, which
+/// leaves the provider to whoever links one, links ring itself, and installs it here — because
+/// `reqwest` reads the **installed** default rather than deriving one from crate features, and a
+/// provider that is linked but not installed is a panic on the first handshake.
+///
+/// `install_default` answers `Err` when a provider is already installed, and the answer is ignored: a
+/// binary that chose aws-lc, or pinned a provider of its own, keeps it and this call changes nothing.
+fn install_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 impl Client {
     /// Build a client for a driver's configured whole-call deadline.
     pub(crate) fn new(timeout: Duration) -> Result<Self> {
+        install_provider();
         let agent = reqwest::Client::builder().build().map_err(|error| {
             Error::invalid(format!("the HTTP client could not be built: {error}")).at("endpoint")
         })?;
