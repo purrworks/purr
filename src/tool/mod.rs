@@ -14,9 +14,14 @@
 //! as a network does. A source is a seam this crate does not implement — a server, a plugin directory
 //! and a database are all application code — and the schedule of a refresh is the caller's, like every
 //! other policy in this kit.
+//!
+//! A catalogue too large to render is searched through [`ToolIndex`], which is derived from what the
+//! registry serves rather than held by it: the caller hands [`Registry::definitions`] over, so no cache
+//! here can outlive a refresh nobody told it about.
 
 mod binding;
 mod capability;
+mod index;
 mod refresh;
 mod registry;
 mod source;
@@ -25,6 +30,7 @@ mod tests;
 
 pub use binding::Binding;
 pub use capability::{Allow, CapSet, CapView, Capability};
+pub use index::{Lexical, ToolIndex};
 pub use refresh::{Listing, Refresh, SourceFailure, SourceStatus};
 pub use registry::{Registry, Tool, ToolMeta};
 pub use source::{Source, Static};

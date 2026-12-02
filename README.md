@@ -34,15 +34,15 @@ for the host that something is a runtime, so enabling it means being on tokio.
 
 ## The modules
 
-| Module      | What it holds                                                                                                      |
-| ----------- | ------------------------------------------------------------------------------------------------------------------ |
-| `error`     | One error shape, with a coordinate in the request.                                                                 |
-| `message`   | `Message`, `Content`, `Part`, `ToolCall`, `ToolResult`, `ToolName`, `ToolDefinition`.                              |
-| `inference` | Model identity, capabilities and limits, call shapes, streaming, and the accounting attached to an answer.         |
-| `sandbox`   | The boundary and its four dimensions, what a backend can enforce, and the sessions it runs.                        |
-| `tool`      | `Tool`, `Registry`, `Binding`, `CapSet`: the half that executes. `Source`, `Refresh`: where those tools come from. |
-| `search`    | `Query`, `Document`, `Bm25`: a question, a thing to rank, and Okapi BM25 over a name and a description.            |
-| `skill`     | `Skill`, `SkillName`, `SkillMeta`, `SkillIndex`, `Sources`: small, discoverable instructions.                      |
+| Module      | What it holds                                                                                                                                                                               |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `error`     | One error shape, with a coordinate in the request.                                                                                                                                          |
+| `message`   | `Message`, `Content`, `Part`, `ToolCall`, `ToolResult`, `ToolName`, `ToolDefinition`.                                                                                                       |
+| `inference` | Model identity, capabilities and limits, call shapes, streaming, and the accounting attached to an answer.                                                                                  |
+| `sandbox`   | The boundary and its four dimensions, what a backend can enforce, and the sessions it runs.                                                                                                 |
+| `tool`      | `Tool`, `Registry`, `Binding`, `CapSet`: the half that executes. `ToolIndex`, `Lexical`: finding one in a catalogue too big for a prompt. `Source`, `Refresh`: where those tools come from. |
+| `search`    | `Query`, `Document`, `Bm25`: a question, a thing to rank, and Okapi BM25 over a name and a description.                                                                                     |
+| `skill`     | `Skill`, `SkillName`, `SkillMeta`, `SkillIndex`, `Sources`: small, discoverable instructions.                                                                                               |
 
 Dependencies point one way:
 

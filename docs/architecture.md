@@ -86,6 +86,7 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
              Backend · Sandbox
              host/    Local              a process on this machine, confined by nothing
 tool         Tool · ToolMeta · Registry · Binding
+             ToolIndex · Lexical
              Capability · CapSet · CapView · Allow
              Source · Static · Refresh · SourceStatus
              Listing · SourceFailure
@@ -156,9 +157,15 @@ usable without it. A program that only embeds text does not need a registry.
 
 `search` sits below all of it and depends on nothing: it ranks text and knows nothing about what the
 text describes. `skill` borrows its own name and description into a `Document` and ranks a catalogue
-with it, and a tool index that ranks a name and the arguments a tool takes will borrow them the same
-way — which is why the ranker is a module of its own rather than a private part of `skill/index/`.
-Sitting below both is what lets the ranking be shared without `tool` depending on `skill`.
+with it, and `tool::Lexical` borrows a tool's name and description the same way — which is why the
+ranker is a module of its own rather than a private part of `skill/index/`. Sitting below both is what
+lets the ranking be shared without `tool` depending on `skill`.
+
+What a tool index ranks is the name and the description, and **not** the arguments a tool takes.
+Argument names are the most repeated tokens in a tool catalogue — `id`, `limit`, `query`, `name` — so
+indexing them widens every document without separating any two of them, while a tool's contract is its
+description. It is a choice rather than a property of the text, and the recall it gives up is stated
+where the code states it: descriptions written to be found are what a query lands on.
 
 ## Where a type goes
 
@@ -470,6 +477,23 @@ applies within the process's own list. A source therefore wins over a registered
 whichever of the two was added first, and a caller that wants a name a source offers to be somebody
 else's filters it out of that source's `list`. A name that changes hands appears in both `removed` and
 `added`, because what changed is which contributor answers to it.
+
+A catalogue that outgrows a prompt has to be searchable, and `ToolIndex` is the seam: `search` takes a
+`Query` and the definitions, and answers with names. What matching means is the implementation's
+decision — a lexical ranker, an embedding store, a hand-written allow-list — for the reason a skill
+catalogue's is: two stores answering one question under one trait must not each claim to be the answer.
+The crate ships one, `Lexical`: Okapi BM25 over the name and the description, rebuilt from the slice it
+is handed on every call. Stateless on purpose — an index that cached the catalogue would keep answering
+with tools that are no longer served and nothing would say so, which is the same failure the snapshot
+above exists to prevent; an application that wants the cache owns its invalidation and implements the
+trait. The registry gains no `search` of its own, because the index is derived from `definitions()` and
+the caller is the one who knows when the prompt's tool list changed.
+
+An empty query answers with every tool in name order — the order `definitions()` is already in — so
+"show me what there is" and "find me something" cannot disagree, and a limit and an offset apply to
+that order rather than to a different one. A query that matches nothing is an empty list rather than
+the whole catalogue, and a tool found by its name outranks one found by its description, because the
+name is what a caller types and the description is read second.
 
 ## Stability
 

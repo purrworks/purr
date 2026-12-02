@@ -10,6 +10,7 @@ use async_trait::async_trait;
 
 use super::*;
 use crate::message::{Content, ToolArguments, ToolName};
+use crate::search::Query;
 use crate::{Error, ErrorKind};
 
 /// A capability purr-kit does not ship, to prove that adding one does not change this crate.
@@ -1013,4 +1014,28 @@ async fn a_static_source_answers_on_refresh_and_not_before() {
     let refresh = registry.refresh().await;
     assert_eq!(added(&refresh), ["plugin"]);
     assert_eq!(registry.status()[0].listing, Listing::Succeeded);
+}
+
+#[tokio::test]
+async fn a_tool_the_index_found_runs_under_the_name_it_answered_with() {
+    // The join a caller makes and this crate does not: `definitions()` feeds the index, and a name it
+    // answers with is a name `call` accepts. Both halves are asserted, because an index that ranked a
+    // catalogue the registry does not serve would still pass a test about ranking alone.
+    let mut registry = Registry::new();
+    registry.extend([
+        says("deploy", "shipped") as Arc<dyn Tool>,
+        says("rollback", "reverted"),
+    ]);
+
+    let found = Lexical::new()
+        .search(Query::new("deploy"), &registry.definitions())
+        .unwrap();
+    assert_eq!(found, [tool_name("deploy")]);
+
+    let set = CapSet::new();
+    let content = registry
+        .call(&found[0], &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(content, Content::text("shipped"));
 }

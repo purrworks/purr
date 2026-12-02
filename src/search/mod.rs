@@ -5,8 +5,8 @@
 //!
 //! Nothing here knows what a skill is. A catalogue borrows its own fields into a [`Document`], so this
 //! module needs nothing but `std` — no feature, no dependency, and no module above it. That is what
-//! makes it shareable: `skill` uses it today, and a tool index that ranks a name and the arguments a
-//! tool takes can use it without `tool` depending on `skill`.
+//! makes it shareable: `skill` uses it today, and a tool index that ranks a tool's name and its
+//! description uses it the same way, without `tool` depending on `skill`.
 
 mod bm25;
 mod document;
