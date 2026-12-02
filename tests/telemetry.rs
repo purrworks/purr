@@ -92,6 +92,21 @@ impl Subscriber for Capture {
     fn exit(&self, _: &Id) {}
 }
 
+/// One command line both platforms have, so the sandbox test names no Unix program.
+///
+/// The same rule `sandbox/host/local/tests.rs` keeps with its own `shell`: `sh -c` where there is one,
+/// `cmd /C` where the crate ships to Windows too, and a script built from what both shells accept —
+/// `echo` is the whole of it here. A hardcoded `/bin/sh` compiles on Windows, runs there, and fails with
+/// `NotFound` before the session exists, which is a test about the platform rather than about a secret.
+#[cfg(feature = "sandbox-local")]
+fn shell(script: &str) -> Vec<String> {
+    if cfg!(unix) {
+        vec!["sh".to_owned(), "-c".to_owned(), script.to_owned()]
+    } else {
+        vec!["cmd".to_owned(), "/C".to_owned(), script.to_owned()]
+    }
+}
+
 /// A tool that answers with a fixed line, so a registry has something to call.
 struct Echo;
 
@@ -202,13 +217,12 @@ async fn a_secret_in_a_sessions_environment_or_argv_never_reaches_an_event() {
     };
     let host = purr_kit::sandbox::host::local::Local::new();
     let manager = host.open(&confine).await.unwrap();
+    // The secret is in the script, and the script is one argv element on both platforms, so the
+    // spec's own command line is what carries it — and `echo` puts it in the session's output as well,
+    // which an event that logged either would fail on.
     let spec = SessionSpec {
         id: "secret-bearing".to_owned(),
-        argv: vec![
-            "/bin/sh".to_owned(),
-            "-c".to_owned(),
-            format!("true {SECRET}"),
-        ],
+        argv: shell(&format!("echo {SECRET}")),
         options: ExecOptions {
             resources: Resources::default(),
             ..ExecOptions::default()
