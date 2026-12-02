@@ -284,6 +284,19 @@ pub(super) enum Input {
     Closed,
 }
 
+impl Input {
+    /// Drop the write end of the pipe, which is what the child reads as the end of its input.
+    ///
+    /// One transition for the two callers that close the input: `close_input` answers when a write
+    /// holds the handle and `close` waits for it after ending the process, but what "closed" means is
+    /// the same either way.
+    pub(super) fn close(&mut self) {
+        if let Input::Open(_) = *self {
+            *self = Input::Closed;
+        }
+    }
+}
+
 /// Wait for the one process, or end it when the session asks.
 ///
 /// One task owns the child for the session's life, because `wait` and `start_kill` both need

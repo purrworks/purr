@@ -33,6 +33,14 @@ caller has to act on is named with the shape it changed.
 
 ### Fixed
 
+- `sandbox::host::local`: `Session::close` answers `Ok` for a session whose input a write holds. It
+  ended the process and then went through `close_input`, which answers `Conflict` at `stdin` when a
+  write holds the input — an answer that is right for a caller who can choose to retry, and wrong for a
+  release that has already ended the child. After the kill the parked writer is unpolled rather than
+  stuck: its next write fails on a read end that is gone and it drops the handle. `close` waits for the
+  input now, and both callers share the one `Open` → `Closed` transition. Found by macOS CI on #30,
+  whose scheduling lost the race; the test that pins it holds the input instead of hoping for it.
+
 - `sandbox::host::local`: four ways a working host could fail in the wrong shape. `close_input` now
   answers `Conflict` at `stdin` when a write holds the input, instead of queueing behind a write that
   is parked on a full pipe — the close was unavailable in exactly the case a caller reaches for it.
