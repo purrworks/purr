@@ -89,9 +89,10 @@ tool         Tool · ToolMeta · Registry · Binding
              Capability · CapSet · CapView · Allow
              Source · Static · Refresh · SourceStatus
              Listing · SourceFailure
-skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources · Warning
+skill        Skill · SkillName · SkillMeta · SkillIndex · Sources · Warning
              index/   Directory          a catalogue read from a directory, ranked by BM25
                       Live · Refresh     the same, rebuilt and swapped while it is being read
+search       Query · Document · Bm25     a question, a thing to rank, and the ranker
 ```
 
 Implementations sit in the capability they serve, and each one names only the routes it actually
@@ -147,10 +148,17 @@ Dependencies point one way:
 error ← message ← inference ← tool
              ↖        sandbox ←┘
               ↖       skill  ←┘
+                 search ←┘
 ```
 
 Nothing except application code depends on `tool`, so everything below it stays
 usable without it. A program that only embeds text does not need a registry.
+
+`search` sits below all of it and depends on nothing: it ranks text and knows nothing about what the
+text describes. `skill` borrows its own name and description into a `Document` and ranks a catalogue
+with it, and a tool index that ranks a name and the arguments a tool takes will borrow them the same
+way — which is why the ranker is a module of its own rather than a private part of `skill/index/`.
+Sitting below both is what lets the ranking be shared without `tool` depending on `skill`.
 
 ## Where a type goes
 
@@ -238,14 +246,14 @@ What the text _is_ stays the storage's business: one store matches a substring, 
 and ranks by BM25, a third embeds it and compares vectors. That is why several keywords need no parameter
 here — a query is text, and what to do with it is the thing the trait is a seam to.
 
-The directory index ranks. Okapi BM25 over two fields, with the name weighted three times the
-description, because a skill is reached by its name and the description is read second. A term prefix
-matches at half weight and only one match per field counts, so an exact hit outranks a prefix and a
-document cannot climb by prefixing several indexed terms at once. CJK is indexed as single characters
-plus adjacent pairs: those scripts have no spaces, and a pair is the smallest unit that carries meaning
-without a segmentation dictionary. A document matching nothing is absent rather than last, and equal
-scores keep catalogue order, so the same question twice cannot reorder a page. Nothing here is a knob;
-a caller wanting a different ranking wants a different index.
+The directory index ranks, through `search::Bm25`. Okapi BM25 over two fields, with the name weighted
+three times the description, because a skill is reached by its name and the description is read
+second. A term prefix matches at half weight and only one match per field counts, so an exact hit
+outranks a prefix and a document cannot climb by prefixing several indexed terms at once. CJK is
+indexed as single characters plus adjacent pairs: those scripts have no spaces, and a pair is the
+smallest unit that carries meaning without a segmentation dictionary. A document matching nothing is
+absent rather than last, and equal scores keep catalogue order, so the same question twice cannot
+reorder a page. Nothing here is a knob; a caller wanting a different ranking wants a different index.
 
 A name that disagrees with its directory is a **warning**, not a failure. The specification says they
 match, third-party skills break it often enough that refusing them would refuse skills that work, so the

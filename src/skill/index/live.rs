@@ -5,7 +5,8 @@ use std::sync::{Arc, RwLock};
 
 use super::Directory;
 use crate::error::Result;
-use crate::skill::{Query, Skill, SkillIndex, SkillName, Warning};
+use crate::search::Query;
+use crate::skill::{Skill, SkillIndex, SkillName, Warning};
 
 /// What a refresh changed.
 ///

@@ -36,7 +36,8 @@ OpenAI responses 面回答一个文本回合、在图像端点上生成或修改
 | `inference` | 模型身份、能力与上限、调用形状、流式事件，以及随答案返回的账目。                                 |
 | `sandbox`   | 边界及其四个维度、后端能enforce什么，以及它跑的那些会话。                                        |
 | `tool`      | `Tool`、`Registry`、`Binding`、`CapSet`：真正执行的那一半。`Source`、`Refresh`：这些工具从哪来。 |
-| `skill`     | `Skill`、`SkillName`、`SkillMeta`、`Query`、`SkillIndex`、`Sources`：小而可发现的说明。          |
+| `search`    | `Query`、`Document`、`Bm25`：一个问题、一个待排序的东西，以及名字与描述上的 Okapi BM25。         |
+| `skill`     | `Skill`、`SkillName`、`SkillMeta`、`SkillIndex`、`Sources`：小而可发现的说明。                   |
 
 依赖只有一个方向：
 
@@ -44,9 +45,11 @@ OpenAI responses 面回答一个文本回合、在图像端点上生成或修改
 error ← message ← inference ← tool
              ↖        sandbox ←┘
               ↖       skill  ←┘
+                 search ←┘
 ```
 
-除了你自己的代码，没有东西依赖 `tool`，所以它下面的每一层都能脱离它使用。
+除了你自己的代码，没有东西依赖 `tool`，所以它下面的每一层都能脱离它使用。`search` 在所有模块之下，
+不依赖任何东西：它只给一个名字和一段描述排序，并不知道它们描述的是什么。
 
 ## 不包含什么
 
