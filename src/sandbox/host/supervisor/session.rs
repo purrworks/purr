@@ -93,9 +93,7 @@ impl crate::sandbox::Session for Session {
             )
             .at("stdin"));
         };
-        if let Input::Open(_) = *input {
-            *input = Input::Closed;
-        }
+        input.close();
         Ok(())
     }
 
@@ -112,6 +110,64 @@ impl crate::sandbox::Session for Session {
         // holds the input side: closing it first would wait for a child that never reads, while
         // ending the process drops the read end and releases the writer.
         self.run.terminate().await?;
-        self.close_input().await
+        // The input is waited for here rather than asked about, and that is the one difference from
+        // `close_input`: answering `Conflict` is right for a caller who can choose to retry, and wrong
+        // for a release that has already ended the process. The writer still holding the input is
+        // unpolled rather than stuck — the read end is gone, so its next write fails and it drops the
+        // handle — which bounds this wait by a task the runtime will run.
+        let mut input = self.run.lock_stdin().await;
+        input.close();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::unwrap_used,
+        reason = "a test asserts, so a panic is how it reports the failure"
+    )]
+
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use super::super::process::reap;
+    use super::*;
+    use crate::sandbox::Session as _;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_close_waits_for_an_input_a_write_still_holds() {
+        // The guard is taken here rather than left to a write parked in a full pipe, because that
+        // parking is what the scheduler only sometimes produces: this is the ordering macOS CI lost, and
+        // holding the lock is the same state without the luck.
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let (run, killed) = Run::new(Some(stdin), 4096);
+        tokio::spawn(reap(child, killed, Arc::clone(&run)));
+        let session = Session::new(
+            "held".to_owned(),
+            vec!["sleep".to_owned()],
+            pid,
+            Arc::clone(&run),
+        );
+
+        let held = run.lock_stdin().await;
+        let mut closing = tokio::spawn(async move { session.close().await });
+
+        let answered = tokio::time::timeout(Duration::from_millis(500), &mut closing).await;
+        assert!(
+            answered.is_err(),
+            "close ended the process, so it must wait for an input no write can keep: {:?}",
+            answered.map(|joined| joined.unwrap())
+        );
+
+        drop(held);
+        closing.await.unwrap().unwrap();
     }
 }
