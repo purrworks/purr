@@ -33,6 +33,7 @@ use async_trait::async_trait;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::message::{Content, ToolArguments, ToolCall, ToolDefinition, ToolName, ToolResult};
+use crate::tracing::{Marked, Span, event, span};
 
 use super::binding::Binding;
 use super::capability::{Allow, CapSet, CapView};
@@ -191,6 +192,13 @@ impl Registry {
     /// That is left to heal on the next refresh rather than prevented here: ordering two callers who both
     /// asked is a sequence number kept for a race the caller created.
     pub async fn refresh(&self) -> Refresh {
+        // A span rather than an event: the fact is the interval, and a refresh that takes eight
+        // seconds because one source's network is slow is invisible in `Refresh`, which names what
+        // changed rather than how long asking took.
+        let _refresh: Span = span!(
+            "tools.refresh",
+            sources = crate::tracing::debug(self.sources.len())
+        );
         // Read before anything is awaited, so the report describes one attempt against one starting
         // point.
         let previous = self.snapshot();
@@ -199,7 +207,22 @@ impl Registry {
         // lock across that await would make every reader of `definitions` wait on a network.
         let mut entries = Vec::with_capacity(self.sources.len());
         for (index, source) in self.sources.iter().enumerate() {
-            entries.push(match source.list().await {
+            // One source's own latency, which `status` reports as a state rather than a duration: a
+            // server that answers in nine hundred milliseconds is working, and is what makes a refresh
+            // unusable.
+            let marked = Marked::now();
+            let answer = source.list().await;
+            if let Ok(listed) = &answer {
+                event!(
+                    info,
+                    parent: &_refresh,
+                    source = crate::tracing::display(source.name()),
+                    tools = crate::tracing::debug(listed.len()),
+                    millis = marked.millis(),
+                    "tools.source.listed"
+                );
+            }
+            entries.push(match answer {
                 Ok(tools) => match declared_nothing(&tools) {
                     Ok(()) => Entry {
                         source: source.name().to_owned(),
@@ -324,6 +347,9 @@ impl Registry {
         capabilities: &CapView<'_>,
         arguments: &ToolArguments,
     ) -> Result<Content> {
+        // The one thing a `ToolResult` cannot say: how long the tool ran. A call that answered in two
+        // seconds and one that answered in two minutes both arrive as content the model reads.
+        let _call: Span = span!("tool.call", tool = name.as_str());
         // Resolved and taken out of the snapshot before the await: an `Arc` is a value, so the lock is
         // released here and a refresh that lands while the tool runs replaces the snapshot rather than
         // waiting for the call.

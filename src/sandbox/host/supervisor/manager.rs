@@ -15,6 +15,7 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{
     Confine, ExecOptions, Session, SessionInfo, SessionManager, SessionSpec, SessionStream,
 };
+use crate::tracing::{Span, event, span};
 
 /// One boundary's worth of processes.
 ///
@@ -111,6 +112,9 @@ impl SessionManager for Manager {
     /// here, so the manager holds the sessions that could still produce something to read rather than
     /// every session it ever ran. A handle outlives its entry and still answers `wait` and `read`.
     async fn start(&self, spec: SessionSpec) -> Result<Box<dyn Session>> {
+        // The one span a session's own events hang from, created here because this is where the work
+        // starts: everything after it is a process this host will not see again.
+        let _session: Span = span!("session", session = crate::tracing::display(&spec.id));
         self.ensure_open()?;
         if spec.tty {
             return Err(Error::unsupported(
@@ -138,7 +142,20 @@ impl SessionManager for Manager {
         // Nothing else removes an entry, so without this a long-lived boundary would keep one child and
         // every byte its output ever held for every session it started; the rule is that a session is
         // forgotten once it has ended and the caller has had its chance to read the exit.
-        sessions.retain(|_, session| !matches!(session.process().exit(), Ok(Some(_))));
+        sessions.retain(|id, session| {
+            let ended = matches!(session.process().exit(), Ok(Some(_)));
+            if ended {
+                // A session that is forgotten is not in `list` and its output is gone, so the one place
+                // it can be said that it happened is here.
+                event!(
+                    debug,
+                    parent: &_session,
+                    session = crate::tracing::display(id),
+                    "sandbox.session.pruned"
+                );
+            }
+            !ended
+        });
         if sessions.contains_key(&spec.id) {
             return Err(Error::new(
                 ErrorKind::Conflict,
@@ -196,7 +213,7 @@ impl SessionManager for Manager {
             .narrowed_to(&spec.options.resources)
             .max_output_bytes
             .unwrap_or(super::log::DEFAULT_CAP);
-        let (run, killed) = Run::new(stdin, cap);
+        let (run, killed) = Run::new(stdin, cap, spec.id.clone());
         // Spawned rather than joined: a grandchild that inherited a pipe keeps it open after this
         // process ends, and a `close` that waited for a pump would wait for the grandchild.
         let out = Arc::clone(&run);
@@ -208,6 +225,15 @@ impl SessionManager for Manager {
 
         let session = session::Session::new(spec.id, argv, pid, run);
         sessions.insert(session.key().to_owned(), session.clone());
+        // The pid is the fact `SessionInfo` carries and a log line cannot guess, and the moment a
+        // session started is what lets a process on the host be joined to the session that asked for it.
+        event!(
+            info,
+            parent: &_session,
+            session = crate::tracing::display(session.key()),
+            pid = crate::tracing::debug(pid),
+            "sandbox.session.started"
+        );
         Ok(Box::new(session))
     }
 
@@ -258,15 +284,23 @@ impl SessionManager for Manager {
         self.closed.store(true, Ordering::SeqCst);
         // The table is emptied before anything is awaited: the boundary is gone, so nothing in it can
         // be reached again, and its lock is not held across a wait.
-        let runs: Vec<Arc<Run>> = {
+        let (runs, held): (Vec<Arc<Run>>, usize) = {
             let mut sessions = self.lock_sessions()?;
             let runs = sessions
                 .values()
                 .map(|session| Arc::clone(session.process()))
                 .collect();
+            let held = sessions.len();
             sessions.clear();
-            runs
+            (runs, held)
         };
+        // A boundary that was released is the one fact `close` returns nothing about: it answers `Ok`,
+        // and how many sessions it ended with it is gone from the table by then.
+        event!(
+            info,
+            sessions = crate::tracing::debug(held),
+            "sandbox.closed"
+        );
         // Every session is ended even when one refuses, and the first failure is what `close`
         // reports: one stuck process is not a reason to leave the rest running.
         let mut failure: Option<Error> = None;

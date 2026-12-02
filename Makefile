@@ -59,12 +59,15 @@ fmt-docs: $(PRETTIER)
 # No features first: a lint that only fires without the implementations, or only with them, is a lint
 # about the feature set rather than about the code. The third and fourth runs are the ones no other
 # covers: `--no-default-features` and `--all-features` both leave `sandbox-local` and `mcp` either off
-# or in company, and a feature that no run compiles alone is a feature nobody knows is broken.
+# or in company, and a feature that no run compiles alone is a feature nobody knows is broken. The
+# fifth is telemetry: a macro layer that forwards to `tracing` when it is on and to nothing when it is
+# not has two shapes, and the first four runs visit only one of them at a time.
 lint:
 	cargo clippy --all-targets --no-default-features -- -D warnings
 	cargo clippy --all-targets --all-features -- -D warnings
 	cargo clippy --all-targets --no-default-features --features sandbox-local -- -D warnings
 	cargo clippy --all-targets --no-default-features --features mcp -- -D warnings
+	cargo clippy --all-targets --no-default-features --features tracing -- -D warnings
 
 # Twice, on purpose: the first run is what proves the core stands alone, and it is the run that a
 # gate over the full feature set would not make. A core module that reached for a feature-gated
@@ -75,6 +78,7 @@ test:
 	cargo test --all-features
 	cargo test --no-default-features --features sandbox-local
 	cargo test --no-default-features --features mcp
+	cargo test --no-default-features --features tracing
 
 # Twice, for the same reason as the tests: a broken intra-doc link or a missing document is a property
 # of one feature set, and the core's set is the one that has to stand alone. A link to a gated module
@@ -92,6 +96,7 @@ doc:
 	cargo doc --no-deps --all-features
 	cargo doc --no-deps --no-default-features --features sandbox-local
 	cargo doc --no-deps --no-default-features --features mcp
+	cargo doc --no-deps --no-default-features --features tracing
 
 # Licenses, advisories and duplicate crates. The configuration is `deny.toml`, which
 # states what this crate will ship rather than what it happens to resolve today.

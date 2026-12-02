@@ -15,6 +15,7 @@ use super::exit::exit_of;
 use super::log::{CHUNK_BYTES, Log};
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{SessionExit, SessionOutput, SessionStream};
+use crate::tracing::event;
 
 /// How long "the process is gone and no pump is holding anything" must stay true before a reader
 /// stops.
@@ -28,6 +29,12 @@ const TAIL_GRACE: Duration = Duration::from_millis(500);
 
 /// What every handle on one process shares.
 pub(super) struct Run {
+    /// The id the caller gave this session.
+    ///
+    /// Kept here because the events a pump, a trim and an abandonment produce are raised by tasks that
+    /// hold nothing else: without it they could report that *a* log was trimmed and not which session
+    /// lost the bytes.
+    session: String,
     /// The exit, once the task that owns the child has recorded one.
     ///
     /// The failure is kept as it arrived rather than folded into a message at the recording site: a
@@ -64,6 +71,12 @@ pub(super) struct Run {
     /// log is not trimmed, so the grandchild's next bytes would be pushed at the very sequence number
     /// the page called unreadable, and a later read would deliver them.
     abandoned: AtomicBool,
+    /// Whether the one report about a trimmed log has been made.
+    ///
+    /// The first trim only: a chatty command crosses its cap on almost every read, and an event per
+    /// crawl of the window would bury the line an operator is looking for at exactly the moment the
+    /// log is unreadable.
+    trim_reported: AtomicBool,
 }
 
 impl Run {
@@ -74,6 +87,7 @@ impl Run {
     pub(super) fn new(
         stdin: Option<ChildStdin>,
         cap: u64,
+        session: String,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<()>) {
         let stdin = match stdin {
             Some(pipe) => Input::Open(pipe),
@@ -81,6 +95,7 @@ impl Run {
         };
         let (kill, killed) = mpsc::unbounded_channel();
         let run = Arc::new(Self {
+            session,
             exit: Mutex::new(None),
             stdin: AsyncMutex::new(stdin),
             log: Mutex::new(Log::new(cap)),
@@ -88,6 +103,7 @@ impl Run {
             kill,
             reading: AtomicUsize::new(0),
             abandoned: AtomicBool::new(false),
+            trim_reported: AtomicBool::new(false),
         });
         (run, killed)
     }
@@ -145,6 +161,18 @@ impl Run {
                     // The process is gone and, for a whole window, no pump has been holding anything:
                     // whatever the pipes still hold is held by someone else, so stopping here cannot
                     // truncate output this host took.
+                    //
+                    // A warning rather than a debug line: a lost tail is output the caller asked for and
+                    // did not get, and `tail_lost` on the page says a sequence number without saying why
+                    // or how long the host waited for a pipe that was already empty.
+                    event!(
+                        warn,
+                        session = crate::tracing::display(&self.session),
+                        after_seq = after_seq,
+                        quiet_millis =
+                            u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        "sandbox.tail.abandoned"
+                    );
                     self.abandon();
                     return Ok(SessionOutput {
                         next_seq: after_seq,
@@ -203,7 +231,21 @@ impl Run {
                 // it was given a lie.
                 return;
             }
-            log.push(stream, bytes);
+            if let Some((dropped, held, cap)) = log.push(stream, bytes)
+                && !self.trim_reported.swap(true, Ordering::SeqCst)
+            {
+                // What a caller sees is `dropped_before`, a sequence number, and only when it asked
+                // from behind the window. That the cap was reached at all is a fact about the session
+                // rather than about one page, and this is the one place it is recorded.
+                event!(
+                    debug,
+                    session = crate::tracing::display(&self.session),
+                    dropped = dropped,
+                    held = held,
+                    cap = cap,
+                    "sandbox.log.trimmed"
+                );
+            }
         }
         let _ = self.changes.send(());
     }
@@ -312,20 +354,36 @@ pub(super) async fn reap(mut child: Child, mut kill: mpsc::UnboundedReceiver<()>
             (child.wait().await, true)
         }
     };
-    run.record(status.map(|status| exit_of(status, terminated)));
+    let exit = status.map(|status| exit_of(status, terminated));
+    if let Ok(exit) = &exit {
+        // The code, the signal and the reason a session ended are returned by `wait`, and are recorded
+        // here because this is the one task that owns the child: a caller that never waited, or that is
+        // gone by the time the process ends, leaves no other trace of how it ended.
+        event!(
+            info,
+            session = crate::tracing::display(&run.session),
+            code = crate::tracing::debug(exit.code),
+            signal = crate::tracing::debug(exit.signal),
+            reason = crate::tracing::debug(exit.reason),
+            "sandbox.session.ended"
+        );
+    }
+    run.record(exit);
 }
 
 /// Read one pipe to its end, cutting what arrives into chunks.
 pub(super) async fn pump(mut pipe: impl AsyncRead + Unpin, stream: SessionStream, run: Arc<Run>) {
     let mut buffer = vec![0u8; CHUNK_BYTES];
     let mut carry: Vec<u8> = Vec::new();
+    let mut reason = "eof";
     loop {
         if run.abandoned() {
             // The reader has stopped, so this pipe has no consumer. Dropping it — which `break` does —
             // closes the read end, and the writer learns what a writer behind `head` learns: nobody is
             // listening. Reading on instead would drain a pipe into a discard, at whatever rate the
             // writer writes.
-            return;
+            reason = "abandoned";
+            break;
         }
         run.reading.fetch_add(1, Ordering::SeqCst);
         let read = pipe.read(&mut buffer).await;
@@ -343,7 +401,10 @@ pub(super) async fn pump(mut pipe: impl AsyncRead + Unpin, stream: SessionStream
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => break,
+            Err(_) => {
+                reason = "read failed";
+                break;
+            }
         }
     }
     // Whatever a stream ended in the middle of is emitted rather than kept: there is no next read to
@@ -352,6 +413,16 @@ pub(super) async fn pump(mut pipe: impl AsyncRead + Unpin, stream: SessionStream
         run.push(stream, &carry);
     }
     run.end_stream();
+    // Which of the three ways a pump stops is the fact the log cannot carry: a stream that ended because
+    // the child closed it, one that ended because a reader gave up, and one that ended because the pipe
+    // failed all read the same from a page.
+    event!(
+        debug,
+        session = crate::tracing::display(&run.session),
+        stream = crate::tracing::debug(stream),
+        reason = reason,
+        "sandbox.pump.stopped"
+    );
 }
 
 /// Where these bytes can be cut without splitting a character.
@@ -405,7 +476,7 @@ mod tests {
         // A panic in one task leaves the lock poisoned for the life of the process. `SessionExit` is a
         // plain value, so the poison says nothing about it: failing the read instead would make one
         // task's panic turn every later `list` and `read` on this boundary into `internal`.
-        let (run, _killed) = Run::new(None, 1024);
+        let (run, _killed) = Run::new(None, 1024, "poisoned".to_owned());
         run.record(Ok(SessionExit {
             code: Some(0),
             signal: None,

@@ -11,6 +11,47 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::error::{Error, ErrorKind, Result};
+use crate::tracing::{Marked, Span, event, span};
+
+/// The span one request runs under: which provider, which resource, and whether the answer streams.
+///
+/// A span rather than an event because the fact is an interval: no return value carries how long a
+/// call took, and a subscriber pairing a start with an end is the only thing that can report it.
+pub(crate) fn request_span(provider: &str, method: &str, streaming: bool) -> Span {
+    span!(
+        "driver.request",
+        provider = provider,
+        method = method,
+        stream = streaming
+    )
+}
+
+/// What crossed the wire, recorded where the driver already read it.
+///
+/// The status, the byte count and the interval are the three facts the decoded answer does not carry:
+/// a caller holding a `GenerateResponse` cannot say what the host answered with or how long it took.
+/// `request_id` is returned, and is repeated here because an event that cannot be joined to the
+/// host's own log is a line nobody can act on.
+///
+/// `bytes` is `None` for a streamed call: the body has not arrived yet, and the byte count of a stream
+/// is what `driver.stream.ended` reports when it ends rather than a zero claimed here.
+pub(crate) fn answered(
+    request: &Span,
+    status: u16,
+    bytes: Option<usize>,
+    request_id: Option<&str>,
+    marked: Marked,
+) {
+    event!(
+        debug,
+        parent: request,
+        status = crate::tracing::debug(status),
+        bytes = crate::tracing::debug(bytes),
+        millis = marked.millis(),
+        request_id = crate::tracing::debug(request_id),
+        "driver.response"
+    );
+}
 
 /// Join an endpoint's base URL to one of its vendor-known resource paths.
 ///

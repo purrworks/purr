@@ -20,6 +20,7 @@ use tokio::time::timeout;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::{GenerateResponse, StreamEvent};
+use crate::tracing::event;
 
 /// A source of frames, one future per frame.
 pub(crate) trait Source: Send {
@@ -126,6 +127,13 @@ pub(crate) struct ResponseStream<Assembler, S> {
     source: S,
     idle: Duration,
     ended: bool,
+    /// Frames the assembler was given, and what they weighed.
+    ///
+    /// Counted rather than derived: the answer a caller collects says nothing about how many frames
+    /// carried it, and a stream that took eighty frames where it used to take three is a vendor
+    /// change that no returned value reports.
+    frames: u64,
+    bytes: u64,
 }
 
 impl<Assembler, S: Source> ResponseStream<Assembler, S> {
@@ -136,7 +144,23 @@ impl<Assembler, S: Source> ResponseStream<Assembler, S> {
             source,
             idle,
             ended: false,
+            frames: 0,
+            bytes: 0,
         }
+    }
+
+    /// End the stream, recording what it carried.
+    ///
+    /// One method rather than a line at each of the three ends, so the count is reported once and
+    /// cannot be forgotten by a branch added later.
+    fn finish(&mut self) {
+        self.ended = true;
+        event!(
+            debug,
+            frames = self.frames,
+            bytes = self.bytes,
+            "driver.stream.ended"
+        );
     }
 }
 
@@ -153,7 +177,7 @@ where
         loop {
             let frame = match timeout(self.idle, self.source.next()).await {
                 Err(_) => {
-                    self.ended = true;
+                    self.finish();
                     return Some(Err(Error::new(
                         ErrorKind::Timeout,
                         format!("the stream said nothing for {:?}", self.idle),
@@ -166,16 +190,22 @@ where
                 // An empty event is a keep-alive, not a fragment: the driver skips it and waits for
                 // the next frame, because a stream that is quiet is not a stream that ended.
                 Ok(event) if event.data.is_empty() || event.data == "[DONE]" => continue,
-                Ok(event) => match self.assembler.apply(&event.data) {
-                    Ok(Some(event)) => return Some(Ok(event)),
-                    Ok(None) => continue,
-                    Err(error) => {
-                        self.ended = true;
-                        return Some(Err(error));
+                Ok(event) => {
+                    self.frames = self.frames.saturating_add(1);
+                    self.bytes = self
+                        .bytes
+                        .saturating_add(u64::try_from(event.data.len()).unwrap_or(u64::MAX));
+                    match self.assembler.apply(&event.data) {
+                        Ok(Some(event)) => return Some(Ok(event)),
+                        Ok(None) => continue,
+                        Err(error) => {
+                            self.finish();
+                            return Some(Err(error));
+                        }
                     }
-                },
+                }
                 Err(error) => {
-                    self.ended = true;
+                    self.finish();
                     // The assembler knows whether it settled: a stream that ended cleanly is not a
                     // stream that failed, and only the assembler can tell the two apart.
                     return if self.assembler.settled() {
