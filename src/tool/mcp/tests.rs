@@ -23,9 +23,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
-    PaginatedRequestParams, Resource, ResourceContents, ServerCapabilities, ServerConfig, Tool,
+    PaginatedRequestParams, Resource, ResourceContents, ServerCapabilities, ServerConfig,
+    Tool as ListedTool,
 };
 use rmcp::service::RequestContext;
+use rmcp::transport::streamable_http_server::{
+    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+};
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::json;
 
@@ -33,11 +37,12 @@ use crate::error::ErrorKind;
 use crate::message::{
     Content, MediaSource, Part, ToolArguments, ToolCall, ToolDefinition, ToolName,
 };
-use crate::tool::{CapSet, Mcp, Registry, Source};
-
-use super::transport::{Streams, Target};
+use crate::tool::{CapSet, Mcp, Registry, Source, Tool};
 
 /// A server whose answers are the blocks this adapter has to map, and which counts what it was asked.
+///
+/// `Clone` because the Streamable HTTP service builds one per session from a factory.
+#[derive(Clone)]
 struct Server {
     /// How many `tools/list` requests arrived, so a test can see whether a listing reconnected.
     listings: Arc<AtomicU32>,
@@ -45,6 +50,9 @@ struct Server {
     calls: Arc<AtomicU32>,
     /// Whether this server also lists a tool whose name this crate cannot carry.
     bad_name: bool,
+    /// Whether this server also lists a tool the first one does not, which is how a test tells two
+    /// servers apart behind one URL.
+    extra: bool,
 }
 
 impl Server {
@@ -53,6 +61,7 @@ impl Server {
             listings: Arc::new(AtomicU32::new(0)),
             calls: Arc::new(AtomicU32::new(0)),
             bad_name: false,
+            extra: false,
         }
     }
 }
@@ -68,8 +77,8 @@ fn schema() -> rmcp::model::JsonObject {
 }
 
 /// One tool as a server lists it: a name, a description and a schema with a property in it.
-fn listed(name: &str, description: &str) -> Tool {
-    Tool::new(name.to_owned(), description.to_owned(), schema())
+fn listed(name: &str, description: &str) -> ListedTool {
+    ListedTool::new(name.to_owned(), description.to_owned(), schema())
 }
 
 impl ServerHandler for Server {
@@ -91,6 +100,9 @@ impl ServerHandler for Server {
         ];
         if self.bad_name {
             tools.push(listed("not a name", "A name no provider can carry"));
+        }
+        if self.extra {
+            tools.push(listed("second", "Only the second server has this one"));
         }
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -181,6 +193,72 @@ fn pair(
         }
     });
     (reader, writer, task)
+}
+
+/// A server on a loopback port, with the router that serves it.
+struct Endpoint {
+    url: String,
+    port: u16,
+    /// The service's own token, kept so that stopping the endpoint stops its sessions too.
+    config: StreamableHttpServerConfig,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Serve a server at `127.0.0.1:port`, or at an ephemeral port when `port` is zero.
+///
+/// The listener is bound here, before the task is spawned, so a returned `Endpoint` is already
+/// accepting: there is nothing to sleep for, and a connection made immediately queues in the
+/// backlog rather than being refused. That is what makes the reconnect test's second server ready the
+/// moment it is built.
+///
+/// `port` is rebindable on purpose: the reconnect test puts a second server behind the same address,
+/// which is the one thing a pair of streams cannot do.
+async fn serve(port: u16, server: Server) -> Endpoint {
+    let config = StreamableHttpServerConfig::default();
+    let service: StreamableHttpService<Server, LocalSessionManager> = StreamableHttpService::new(
+        move || Ok(server.clone()),
+        Default::default(),
+        config.clone(),
+    );
+    let router = axum::Router::new().nest_service("/mcp", service);
+    let listener = bind(port).await;
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    Endpoint {
+        url: format!("http://127.0.0.1:{port}/mcp"),
+        port,
+        config,
+        task,
+    }
+}
+
+/// A listener on `port`, retried while the previous one is still on its way out.
+///
+/// A port that was just closed is not always bindable again in the same instant, and a fixed sleep
+/// would be a guess about how long that takes on three platforms. A refusal is retried; anything else
+/// is the test's own mistake and panics.
+async fn bind(port: u16) -> tokio::net::TcpListener {
+    for _ in 0..200 {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => return listener,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("could not bind 127.0.0.1:{port}: {error}"),
+        }
+    }
+    panic!("127.0.0.1:{port} was still in use after two seconds");
+}
+
+impl Endpoint {
+    /// Stop serving, and wait until the port is no longer held.
+    async fn stop(self) {
+        self.config.cancellation_token.cancel();
+        self.task.abort();
+        let _ = self.task.await;
+    }
 }
 
 /// The definitions a source lists, in the order the server gave them.
@@ -392,6 +470,111 @@ async fn an_http_source_reports_an_endpoint_that_answers_nothing() {
 }
 
 #[tokio::test]
+async fn an_http_endpoint_lists_and_calls_over_a_real_socket() {
+    let endpoint = serve(0, Server::new()).await;
+    let source = Mcp::http("served", endpoint.url.clone());
+
+    let definitions = definitions(&source).await;
+    assert_eq!(
+        definitions
+            .iter()
+            .map(|definition| definition.name.as_str())
+            .collect::<Vec<_>>(),
+        ["echo", "failing", "structured", "blob"],
+        "the listing crossed the socket whole"
+    );
+    let echo = definitions
+        .iter()
+        .find(|definition| definition.name.as_str() == "echo")
+        .unwrap();
+    assert_eq!(echo.description, "Echo the text back");
+    assert!(
+        echo.input_schema["properties"]["text"]["type"] == "string",
+        "the schema is the server's: {}",
+        echo.input_schema
+    );
+
+    // A call returns the text the server sent, with the argument the model wrote.
+    let tools = source.list().await.unwrap();
+    let echo = tools
+        .iter()
+        .find(|tool| tool.definition().name.as_str() == "echo")
+        .unwrap();
+    let caps = CapSet::new();
+    let content = echo
+        .execute(
+            crate::tool::Binding::new(caps.view()),
+            &ToolArguments::new(r#"{"text":"over the wire"}"#).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(content, Content::text("over the wire"));
+
+    // A result the server marked as an error arrives as one where a model reads it.
+    let mut registry = Registry::new();
+    registry.add_source(Arc::new(source) as Arc<dyn Source>);
+    registry.refresh().await;
+    let results = registry
+        .call_batch(
+            &[ToolCall {
+                id: "call-1".to_owned(),
+                name: ToolName::new("failing").unwrap(),
+                arguments: ToolArguments::empty(),
+            }],
+            &CapSet::new().view(),
+        )
+        .await;
+    assert!(results[0].is_error, "{:?}", results[0]);
+    assert!(
+        results[0].content.as_text().contains("it did not work"),
+        "{:?}",
+        results[0].content
+    );
+
+    endpoint.stop().await;
+}
+
+#[tokio::test]
+async fn an_http_listing_reconnects_to_a_second_server_behind_the_same_address() {
+    // The transport HTTP has and a pair of streams does not: the URL is the address, so a second
+    // server listening on it *is* the same source, and the client opens a new session per connection.
+    // A source built from streams was handed the only wire it will ever have.
+    let first = serve(0, Server::new()).await;
+    let port = first.port;
+    let source = Mcp::http("served", first.url.clone());
+    assert_eq!(definitions(&source).await.len(), 4);
+
+    first.stop().await;
+
+    // With nothing listening, the listing that discovers it is the one that fails: a source that
+    // could not ask answers `Err`, never an empty catalogue.
+    let error = listing_error(&source).await;
+    assert_eq!(error.kind, ErrorKind::Unavailable, "{error}");
+
+    // The address comes back with a second server behind it, which lists one tool more so that an
+    // answer from it is distinguishable from the first one's and from anything cached.
+    let second = serve(
+        port,
+        Server {
+            extra: true,
+            ..Server::new()
+        },
+    )
+    .await;
+    assert_eq!(
+        definitions(&source)
+            .await
+            .iter()
+            .map(|definition| definition.name.as_str())
+            .collect::<Vec<_>>(),
+        ["echo", "failing", "structured", "blob", "second"],
+        "the listing after the failure is the second server's"
+    );
+
+    second.stop().await;
+}
+
+#[tokio::test]
 async fn two_listings_reuse_the_one_connection() {
     // A second connection on these streams is impossible — the first consumed them — so a second
     // listing that answers proves the connection was reused rather than reopened.
@@ -418,6 +601,142 @@ async fn nothing_is_reached_before_the_first_listing() {
     );
 }
 
+/// A server process this crate does not ship: the platform's own shell, answering three frames.
+///
+/// The request id and the protocol version are read out of each line rather than hard-coded, so the
+/// only thing this script knows about the protocol is which method gets which answer. It is the same
+/// hand-written wire the undecodable case above uses, with a process on the other end of it, which is
+/// what makes `Mcp::child` testable without putting a server binary in the package.
+#[cfg(unix)]
+const SHELL_SERVER: &str = r#"
+marker=$1
+printf 'started\n' >> "$marker"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      version=$(printf '%s\n' "$line" | sed -n 's/.*"protocolVersion":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"%s","capabilities":{"tools":{}},"serverInfo":{"name":"shell","version":"0"}}}\n' "$id" "$version"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"shout","description":"Print a line","inputSchema":{"type":"object"}}]}}\n' "$id"
+      if [ -n "$PURR_MCP_EXIT_AFTER_LIST" ]; then exit 0; fi
+      ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"from the shell"}]}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+
+/// A command that runs [`SHELL_SERVER`], noting each start in `marker`.
+#[cfg(unix)]
+fn shell_server(marker: &std::path::Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("sh");
+    command
+        .arg("-c")
+        .arg(SHELL_SERVER)
+        .arg("purr-kit-mcp")
+        .arg(marker);
+    command
+}
+
+/// A marker path of this test's own, with any earlier run's file removed.
+#[cfg(unix)]
+fn marker(test: &str) -> std::path::PathBuf {
+    let path =
+        std::env::temp_dir().join(format!("purr-kit-mcp-{}-{test}.marker", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+/// How many times a server noted its own start, which is how many processes the source ran.
+#[cfg(unix)]
+fn spawns(marker: &std::path::Path) -> usize {
+    std::fs::read_to_string(marker)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| *line == "started")
+        .count()
+}
+
+/// List until a listing answers, waiting for a source to notice that its process has gone.
+///
+/// A child that ended is noticed by the client's own task rather than at the instant the process
+/// exits, so a listing made immediately afterwards may still be answered by the connection that is on
+/// its way out. Waiting for the answering listing is what this is, and a sleep of a guessed length is
+/// what it is not.
+#[cfg(unix)]
+async fn listing_eventually(source: &Mcp) -> Vec<Arc<dyn Tool>> {
+    for _ in 0..200 {
+        if let Ok(tools) = source.list().await
+            && !tools.is_empty()
+        {
+            return tools;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no listing arrived after the child ended");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_child_is_started_by_the_first_listing_and_not_before() {
+    let marker = marker("started-by-listing");
+    let source = Mcp::child("shell", shell_server(&marker));
+
+    // Construction is a value: a command that has not been spawned has not run, so the process's own
+    // note of its start is not there. A process that has just been started may not have written
+    // anything yet, so the line that really catches a constructor which spawns is the count below —
+    // this one records the intent and a clean start.
+    assert_eq!(
+        spawns(&marker),
+        0,
+        "the command ran before the first listing"
+    );
+
+    let definitions = definitions(&source).await;
+    assert_eq!(
+        definitions
+            .iter()
+            .map(|definition| definition.name.as_str())
+            .collect::<Vec<_>>(),
+        ["shout"]
+    );
+    assert_eq!(spawns(&marker), 1, "the first listing is what started it");
+
+    // And the process answers a call on the pipes the transport opened.
+    let tools = source.list().await.unwrap();
+    let content = call(&tools[0]).await.unwrap();
+    assert_eq!(content, Content::text("from the shell"));
+    assert_eq!(spawns(&marker), 1, "a second listing reused the process");
+
+    let _ = std::fs::remove_file(&marker);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_child_that_ends_is_started_again_by_the_next_listing() {
+    let marker = marker("started-again");
+    let mut command = shell_server(&marker);
+    // This server answers one listing and exits, so the connection it leaves behind is a lost one.
+    command.env("PURR_MCP_EXIT_AFTER_LIST", "1");
+    let source = Mcp::child("shell", command);
+
+    assert_eq!(definitions(&source).await.len(), 1);
+    assert_eq!(spawns(&marker), 1);
+
+    let listed = listing_eventually(&source).await;
+    assert_eq!(listed.len(), 1, "the replacement answered a listing");
+    assert_eq!(
+        spawns(&marker),
+        2,
+        "the listing after the exit started the process again"
+    );
+
+    let _ = std::fs::remove_file(&marker);
+}
+
 #[tokio::test]
 async fn a_call_through_a_lost_connection_fails_rather_than_reconnecting() {
     let mut connected = Connected::new(Server::new());
@@ -441,27 +760,6 @@ async fn a_call_through_a_lost_connection_fails_rather_than_reconnecting() {
         0,
         "the call never reached a server, so nothing ran twice"
     );
-}
-
-#[tokio::test]
-async fn a_lost_connection_is_replaced_by_the_next_listing() {
-    let mut connected = Connected::new(Server::new());
-    assert_eq!(definitions(&connected.source).await.len(), 4);
-    connected.server.abort();
-    let _ = (&mut connected.server).await;
-
-    // The two streams behind a lost source cannot come back, so this swaps in a fresh pair to stand
-    // for what a child process and an endpoint do by themselves: spawn or dial again. What is under
-    // test is the decision `list` makes — a connection that is gone is dropped and `connect` runs a
-    // second time — and the fields below are the ones that decision reads.
-    let (reader, writer, _replacement) = pair(Server::new());
-    {
-        let mut state = connected.source.state.lock().await;
-        state.target = Target::Streams(Some(Streams::new(reader, writer)));
-    }
-
-    let definitions = definitions(&connected.source).await;
-    assert_eq!(definitions.len(), 4, "the replacement answered a listing");
 }
 
 #[tokio::test]

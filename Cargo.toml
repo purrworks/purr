@@ -146,6 +146,11 @@ path = "examples/anthropic/main.rs"
 required-features = ["anthropic"]
 
 [[bench]]
+name = "mcp"
+harness = false
+required-features = ["mcp"]
+
+[[bench]]
 name = "openai"
 harness = false
 required-features = ["openai"]
@@ -161,11 +166,18 @@ harness = false
 required-features = ["anthropic"]
 
 [dev-dependencies]
-tokio = { version = "1", features = ["io-util", "macros", "rt"] }
-# The other half of the protocol: the tests run a real MCP server in this process, over a duplex pair
-# rather than a socket, so what they exercise is this crate's client against a server that speaks the
-# same wire. `server` brings the router the tests register tools on; nothing else does.
+tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
+# The other half of the protocol: the tests run a real MCP server in this process, both over a duplex
+# pair and over a loopback socket, so what they exercise is this crate's client against a server that
+# speaks the same wire. `server` is the router the tests answer from, `transport-async-rw` is the duplex
+# pair and `transport-streamable-http-server` is the endpoint; nothing that ships gets any of them.
 rmcp = { version = "3", default-features = false, features = [
     "server",
+    "server-side-http",
     "transport-async-rw",
+    "transport-streamable-http-server",
 ] }
+# What serves the loopback endpoint. `axum` is what rmcp's own tests use for it, with http1 only:
+# nothing here needs more, and a test dependency an order of magnitude larger than the test is its own
+# kind of accident.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

@@ -85,6 +85,7 @@ bench:
 	cargo bench --bench tool
 	cargo bench --features skill-directory --bench skill
 	cargo bench --features sandbox-local --bench log
+	cargo bench --features mcp --bench mcp
 
 doc:
 	cargo doc --no-deps --no-default-features
