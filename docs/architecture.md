@@ -589,6 +589,22 @@ that order rather than to a different one. A query that matches nothing is an em
 the whole catalogue, and a tool found by its name outranks one found by its description, because the
 name is what a caller types and the description is read second.
 
+One field of a definition is the caller's rather than the tool's: the description a model reads to
+decide whether to call it. `Described` wraps a tool and replaces that sentence, and nothing else — the
+name, the input schema, `needs()` and `meta()` are the inner tool's own. The last two are forwarded
+because a wrapper is not a place authority is granted: the registry narrows a binding to what a tool
+declared, and the wrapper declares what the tool it wraps declares and hands over the binding it was
+given. The name and the schema are deliberately not overridable. A schema is what an implementation
+parses its arguments with, so a definition that disagreed with it would make the call protocol and the
+implementation disagree at a place far from the cause; a name is the model's call target, the
+registry's key and part of what a cached prompt prefix holds, so an override there would rename a tool
+without renaming it. Two consequences follow, and both are the feature rather than a side effect: the
+next refresh reports the tool as `changed`, because `Refresh` compares definitions by value — which is
+also what invalidates that cached prefix — and a `Lexical` search reranks it, because a description is
+half of what the index reads. Fitting a prompt budget and tuning retrieval are one operation seen from
+two sides. An empty description is allowed and costs a tool its half of a search: it is found by its
+name and by no term that says what it is for.
+
 ## Stability
 
 Early. Module names and shapes may still move, and moving a type between modules

@@ -156,6 +156,9 @@ status codes. Adding a `kind` variant is a vocabulary change, so change the voca
   `helpers.rs` would not. Two types that are one vocabulary stay in one file: `Question`, `Candidate`
   and `Verdict` are `decision.rs`, and that is right. A file that grows past what one concept explains
   is a sign a second concept arrived; a file that is long because one concept is long is not.
+- **A wrapper is named for the field it adds, not for the trait it impersonates.** The `-Tool` suffix
+  belongs to the trait: `Described` wraps a tool and replaces the description a model reads, and an
+  `OverrideTool` or a `DescriptionTool` would name the mechanism instead of what the caller gets.
 - A private helper belongs in the file it serves. Only what more than one sibling imports earns its
   own module, and then it is named for what it is — `transport.rs`, `frames.rs`, `model.rs` — never
   for what it is not: there is no `utils`, and `common` is a name that says nothing about what is

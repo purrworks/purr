@@ -95,6 +95,22 @@ caller has to act on is named with the shape it changed.
   measures both halves of the per-query cost: the rebuild, and the `definitions()` clone that the
   documented path pays and the index itself never sees.
 
+- `tool::Described`: a tool whose description the caller writes. `Described::new` takes the tool and the
+  text, and the definition it serves is the inner tool's with that one field replaced — the name, the
+  `input_schema`, `needs()` and `meta()` are the inner tool's, byte for byte — while `execute`
+  forwards the binding the registry narrowed. A description is what a model reads to decide whether to
+  call a tool, and the one part of a definition a caller can rewrite without disagreeing with the
+  implementation, which is why the crate's own tools are not a frozen commitment to a sentence and a
+  server's — often long, sometimes vague — can be trimmed for a prompt budget. The name and the schema
+  are deliberately not overridable: a schema is what an implementation parses its arguments with, so
+  an override there would make the call protocol and the implementation disagree at a place far from
+  the cause, and a name is the model's call target, the registry's key and part of what a cached
+  prompt prefix holds. Two consequences for a caller, and both are the feature: the next `refresh`
+  reports the tool as `changed`, which is also what invalidates that cached prefix, and a `Lexical`
+  search reranks it, because a description is half of what the index reads. An empty description is
+  allowed and costs the tool its half of a search: it is found by its name and by no term that says
+  what it is for.
+
 ### Fixed
 
 - `sandbox::host::local`: `Session::close` answers `Ok` for a session whose input a write holds. It

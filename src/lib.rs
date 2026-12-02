@@ -9,7 +9,7 @@
 //! | [`message`] | Messages, their parts, and the tool definitions that ride beside them. |
 //! | [`inference`] | Model identity, capabilities, the call shapes, the driver traits, and what a call cost. |
 //! | [`inference::driver`] | Vendors, over a network, with one credential shape, one configuration shape, one model-reference rule, one URL-joining rule and one transport rule shared above them. Two ship: `openai` and `anthropic`, each behind its own feature. |
-//! | [`tool`] | Tool definitions in execution, the capabilities a tool declares, a registry that can be refreshed from sources, and an index over what it serves. |
+//! | [`tool`] | Tool definitions in execution, the capabilities a tool declares, a registry that can be refreshed from sources, an index over what it serves, and a wrapper that replaces the description a model reads. |
 //! | `tool::mcp` | An MCP server as a source of tools, behind `mcp`: a child process, a pair of streams, or a Streamable HTTP endpoint. That one directory sits under `tool/` because a source is what it produces, not because it is a tool. |
 //! | [`sandbox`] | Four independent boundary dimensions, and what a backend can enforce. |
 //! | `sandbox::host` | Platforms, behind `sandbox-local`. One ships: `local`, which starts a real process, gives it an allow-listed environment, and confines nothing — and declares that rather than pretending. A host says what it can enforce and how its confinement wraps the argv; one supervisor above it supplies the process, its pipes, its log by cursor, its exit and its lifecycle. |

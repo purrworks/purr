@@ -30,16 +30,16 @@ OpenAI responses 面回答一个文本回合、在图像端点上生成或修改
 
 ## 模块
 
-| 模块        | 里面是什么                                                                                                                                                                                                              |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `error`     | 一种错误形状，带一个指向请求具体位置的坐标。                                                                                                                                                                            |
-| `message`   | `Message`、`Content`、`Part`、`ToolCall`、`ToolResult`、`ToolName`、`ToolDefinition`。                                                                                                                                  |
-| `inference` | 模型身份、能力与上限、调用形状、流式事件，以及随答案返回的账目。                                                                                                                                                        |
-| `sandbox`   | 边界及其四个维度、后端能enforce什么，以及它跑的那些会话。                                                                                                                                                               |
-| `tool`      | `Tool`、`Registry`、`Binding`、`CapSet`：真正执行的那一半。`ToolIndex`、`Lexical`：目录大到放不进 prompt 时怎么找一个。`Source`、`Refresh`：这些工具从哪来。`Mcp`：一个作为来源的 MCP 服务器，藏在 `mcp` feature 后面。 |
-| `search`    | `Query`、`Document`、`Bm25`：一个问题、一个待排序的东西，以及名字与描述上的 Okapi BM25。                                                                                                                                |
-| `skill`     | `Skill`、`SkillName`、`SkillMeta`、`SkillIndex`、`Sources`：小而可发现的说明。                                                                                                                                          |
-| `tracing`   | 遥测层，crate 内部使用：`event!` 与 `span!` 两个宏，以及决定什么能成为一条事件的三条规则。`tracing` 特性关闭时为空。                                                                                                    |
+| 模块        | 里面是什么                                                                                                                                                                                                                                                     |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `error`     | 一种错误形状，带一个指向请求具体位置的坐标。                                                                                                                                                                                                                   |
+| `message`   | `Message`、`Content`、`Part`、`ToolCall`、`ToolResult`、`ToolName`、`ToolDefinition`。                                                                                                                                                                         |
+| `inference` | 模型身份、能力与上限、调用形状、流式事件，以及随答案返回的账目。                                                                                                                                                                                               |
+| `sandbox`   | 边界及其四个维度、后端能enforce什么，以及它跑的那些会话。                                                                                                                                                                                                      |
+| `tool`      | `Tool`、`Registry`、`Binding`、`CapSet`：真正执行的那一半。`ToolIndex`、`Lexical`：目录大到放不进 prompt 时怎么找一个。`Source`、`Refresh`：这些工具从哪来。`Described`：描述由调用方自己写的工具。`Mcp`：一个作为来源的 MCP 服务器，藏在 `mcp` feature 后面。 |
+| `search`    | `Query`、`Document`、`Bm25`：一个问题、一个待排序的东西，以及名字与描述上的 Okapi BM25。                                                                                                                                                                       |
+| `skill`     | `Skill`、`SkillName`、`SkillMeta`、`SkillIndex`、`Sources`：小而可发现的说明。                                                                                                                                                                                 |
+| `tracing`   | 遥测层，crate 内部使用：`event!` 与 `span!` 两个宏，以及决定什么能成为一条事件的三条规则。`tracing` 特性关闭时为空。                                                                                                                                           |
 
 依赖只有一个方向：
 

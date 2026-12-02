@@ -1042,3 +1042,160 @@ async fn a_tool_the_index_found_runs_under_the_name_it_answered_with() {
         .unwrap();
     assert_eq!(content, Content::text("shipped"));
 }
+
+/// A tool that reads a capability inside `execute`, so a test can assert what binding arrived rather
+/// than what the tool declared.
+struct Reading;
+
+#[async_trait]
+impl Tool for Reading {
+    fn definition(&self) -> crate::message::ToolDefinition {
+        definition("reading")
+    }
+
+    fn needs(&self) -> &'static [&'static str] {
+        &[<dyn Ledger as Capability>::NAME]
+    }
+
+    async fn execute(
+        &self,
+        binding: Binding<'_>,
+        _arguments: &ToolArguments,
+    ) -> crate::error::Result<Content> {
+        Ok(Content::text(
+            binding.get::<dyn Ledger>()?.entries().to_string(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_wrapped_tool_is_handed_the_binding_the_registry_narrowed() {
+    // Written so a wrapper that rebuilt the binding fails it: `Binding::empty()` hands the inner tool
+    // nothing and the call errors, and a wrapper that dropped the inner tool's `needs()` makes the
+    // registry narrow to nothing, which fails the same way. A wrapper may neither widen that narrowing
+    // nor lose it.
+    let mut registry = Registry::new();
+    registry.register(Arc::new(Described::new(
+        Arc::new(Reading),
+        "Read the ledger",
+    )));
+    let mut set = CapSet::new();
+    set.provide::<dyn Ledger>(Arc::new(Notebook(5)));
+
+    let content = registry
+        .call(&tool_name("reading"), &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(
+        content.as_text(),
+        "5",
+        "the inner tool read the capability it declared, through the binding this call granted"
+    );
+}
+
+#[tokio::test]
+async fn a_description_override_is_a_change_the_next_refresh_reports() {
+    // `Refresh::changed` compares a `ToolDefinition` by value, so a wrapper a source starts listing is a
+    // changed tool rather than the same one. That is also what invalidates a cached prompt prefix, which
+    // is why the report carries it.
+    let source = Arc::new(Controlled::new("remote"));
+    source.serves([says("readme", "shipped")]);
+    let mut registry = Registry::new();
+    registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
+    let arrived = registry.refresh().await;
+    assert_eq!(added(&arrived), ["readme"]);
+    assert!(changed(&arrived).is_empty());
+
+    source.serves([Arc::new(Described::new(
+        says("readme", "shipped"),
+        "Read a manifest at a path",
+    )) as Arc<dyn Tool>]);
+    let refresh = registry.refresh().await;
+
+    assert_eq!(
+        changed(&refresh),
+        ["readme"],
+        "the same name under a new description is a changed definition"
+    );
+    assert!(
+        added(&refresh).is_empty() && removed(&refresh).is_empty(),
+        "{refresh:?}"
+    );
+    assert_eq!(
+        registry.definitions()[0].description,
+        "Read a manifest at a path"
+    );
+}
+
+#[tokio::test]
+async fn a_description_override_moves_a_tool_in_a_search() {
+    // The same fact from the other side: `Lexical` indexes the name and the description, so a tool the
+    // index could not find becomes one it can without its name moving. An application tuning retrieval
+    // is doing this on purpose.
+    let source = Arc::new(Controlled::new("remote"));
+    source.serves([says("readme", "shipped")]);
+    let mut registry = Registry::new();
+    registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
+    registry.refresh().await;
+
+    let index = Lexical::new();
+    assert!(
+        index
+            .search(Query::new("kubernetes"), &registry.definitions())
+            .unwrap()
+            .is_empty(),
+        "the tool's own description says nothing about a manifest"
+    );
+
+    source.serves([Arc::new(Described::new(
+        says("readme", "shipped"),
+        "Read the kubernetes manifest at a path",
+    )) as Arc<dyn Tool>]);
+    registry.refresh().await;
+
+    assert_eq!(
+        index
+            .search(Query::new("kubernetes"), &registry.definitions())
+            .unwrap(),
+        [tool_name("readme")],
+        "the query reaches it once the description says what it is for"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_description_leaves_a_tool_findable_only_by_its_name() {
+    // The cost the type's doc states: a description reduced to nothing is a tool found by its name and
+    // by no term that says what it is for. The prompt budget is bought with the retrieval, so the other
+    // tool here still has its description and is found by it — without that control the miss below
+    // would also pass on a catalogue nothing indexed.
+    let source = Arc::new(Controlled::new("remote"));
+    source.serves([
+        Arc::new(Described::new(says("readme", "shipped"), "")) as Arc<dyn Tool>,
+        says("report", "Write a report"),
+    ]);
+    let mut registry = Registry::new();
+    registry.add_source(Arc::clone(&source) as Arc<dyn Source>);
+    registry.refresh().await;
+
+    let index = Lexical::new();
+    let searched = |text: &str| {
+        index
+            .search(Query::new(text), &registry.definitions())
+            .unwrap()
+    };
+    assert_eq!(registry.definitions()[0].description, "");
+    assert_eq!(
+        searched("readme"),
+        [tool_name("readme")],
+        "the name is still indexed"
+    );
+    assert_eq!(
+        searched("report"),
+        [tool_name("report")],
+        "a description still finds the tool that has one"
+    );
+    assert!(
+        searched("shipped").is_empty(),
+        "and the description that was emptied matches nothing"
+    );
+}
