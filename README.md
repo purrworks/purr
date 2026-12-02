@@ -45,6 +45,7 @@ so enabling either means being on tokio.
 | `tool`      | `Tool`, `Registry`, `Binding`, `CapSet`: the half that executes. `ToolIndex`, `Lexical`: finding one in a catalogue too big for a prompt. `Source`, `Refresh`: where those tools come from. `Mcp`: an MCP server as one of those sources, behind the `mcp` feature. |
 | `search`    | `Query`, `Document`, `Bm25`: a question, a thing to rank, and Okapi BM25 over a name and a description.                                                                                                                                                             |
 | `skill`     | `Skill`, `SkillName`, `SkillMeta`, `SkillIndex`, `Sources`: small, discoverable instructions.                                                                                                                                                                       |
+| `tracing`   | The telemetry layer, crate-internal: the `event!` and `span!` macros, and the three rules that decide what may be one. Empty unless the `tracing` feature is on.                                                                                                    |
 
 Dependencies point one way:
 
