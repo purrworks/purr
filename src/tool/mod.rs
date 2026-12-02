@@ -22,6 +22,8 @@
 mod binding;
 mod capability;
 mod index;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 mod refresh;
 mod registry;
 mod source;
@@ -31,6 +33,8 @@ mod tests;
 pub use binding::Binding;
 pub use capability::{Allow, CapSet, CapView, Capability};
 pub use index::{Lexical, ToolIndex};
+#[cfg(feature = "mcp")]
+pub use mcp::Mcp;
 pub use refresh::{Listing, Refresh, SourceFailure, SourceStatus};
 pub use registry::{Registry, Tool, ToolMeta};
 pub use source::{Source, Static};

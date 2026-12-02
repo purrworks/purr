@@ -1,0 +1,127 @@
+//! A `tools/call` result, as this crate's [`Content`].
+//!
+//! The protocol has five block kinds and this crate has nine part kinds, so the mapping is a choice
+//! per block and each one is written here with the reason it went the way it did. What is not a choice
+//! is coverage: every block becomes a part or the call fails. A block this adapter skipped would read
+//! to a model as a tool that returned nothing, and "nothing" is an answer — one the server did not
+//! give.
+
+use base64::Engine;
+use rmcp::model::{CallToolResult, ContentBlock, ResourceContents};
+
+use crate::error::{Error, ErrorKind, Result};
+use crate::message::{Content, MediaSource, Part};
+
+/// The media type of bytes whose own type the server did not name.
+///
+/// `application/octet-stream` is not a guess, it is the statement "these are bytes and nothing more
+/// specific is known", which is exactly the fact available. `MediaSource::Inline` has no way to say
+/// nothing.
+const UNKNOWN_MEDIA_TYPE: &str = "application/octet-stream";
+
+/// Every block of one result, in the order the server wrote them.
+///
+/// `structured_content` is appended rather than ignored: it is a second answer to the same call, and a
+/// server that sends only that one would otherwise arrive here as an empty result. It travels as a
+/// [`Part::Data`], because a JSON value is what it is.
+pub(super) fn parts(result: &CallToolResult) -> Result<Content> {
+    let mut parts = Vec::with_capacity(result.content.len() + 1);
+    for block in &result.content {
+        parts.push(part(block)?);
+    }
+    if let Some(value) = &result.structured_content {
+        parts.push(Part::Data {
+            media_type: Some("application/json".to_owned()),
+            value: value.clone(),
+        });
+    }
+    Ok(Content::new(parts))
+}
+
+/// One block as one part.
+fn part(block: &ContentBlock) -> Result<Part> {
+    match block {
+        ContentBlock::Text(text) => Ok(Part::Text {
+            text: text.text.clone(),
+        }),
+        ContentBlock::Image(image) => Ok(Part::Image {
+            source: inline(&image.mime_type, &image.data, "image")?,
+        }),
+        // The block names a media type and not a container format, and a format derived from the
+        // subtype would be a claim the server did not make.
+        ContentBlock::Audio(audio) => Ok(Part::Audio {
+            source: inline(&audio.mime_type, &audio.data, "audio")?,
+            format: None,
+            duration_millis: None,
+        }),
+        ContentBlock::Resource(resource) => contents(&resource.resource),
+        // A link is a place rather than a payload, so it travels as a URI the consumer fetches —
+        // downloading it here would be a second network door, and the URI is the whole of what the
+        // server sent.
+        ContentBlock::ResourceLink(link) => Ok(Part::File {
+            source: MediaSource::Url {
+                media_type: link
+                    .mime_type
+                    .clone()
+                    .unwrap_or_else(|| UNKNOWN_MEDIA_TYPE.to_owned()),
+                url: link.uri.clone(),
+            },
+            name: Some(link.name.clone()),
+        }),
+        // Unreachable through the SDK today: an unknown `type` tag fails the result's own decoding
+        // before a block exists to map. The arm is here because the enum is `non_exhaustive`, and it
+        // is the place a block kind added to the protocol lands with an answer instead of a drop.
+        other => Err(Error::new(
+            ErrorKind::Unsupported,
+            format!("an MCP content block this adapter does not map: {other:?}"),
+        )
+        .at("content")),
+    }
+}
+
+/// A resource embedded in a result.
+fn contents(resource: &ResourceContents) -> Result<Part> {
+    match resource {
+        // The text is the answer a model reads; the URI is where it came from, and a part that
+        // carried both would be a file a provider has no field for.
+        ResourceContents::TextResourceContents { text, .. } => {
+            Ok(Part::Text { text: text.clone() })
+        }
+        // A blob's bytes are inline, and the URI is the only name the server gave it.
+        ResourceContents::BlobResourceContents {
+            uri,
+            mime_type,
+            blob,
+            ..
+        } => Ok(Part::File {
+            source: inline(
+                mime_type.as_deref().unwrap_or(UNKNOWN_MEDIA_TYPE),
+                blob,
+                "resource",
+            )?,
+            name: Some(uri.clone()),
+        }),
+        other => Err(Error::new(
+            ErrorKind::Unsupported,
+            format!("an MCP resource this adapter does not map: {other:?}"),
+        )
+        .at("content")),
+    }
+}
+
+/// Bytes the wire carried base64-encoded, decoded or refused.
+fn inline(media_type: &str, data: &str, block: &str) -> Result<MediaSource> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|error| {
+            Error::new(
+                ErrorKind::Unusable,
+                format!("an MCP {block} block is not base64: {error}"),
+            )
+            .at("content")
+        })?;
+    Ok(MediaSource::Inline {
+        media_type: media_type.to_owned(),
+        bytes,
+    })
+}

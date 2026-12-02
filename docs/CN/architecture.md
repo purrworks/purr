@@ -28,6 +28,7 @@ skill-directory = ["dep:yaml_serde"]
 openai = ["dep:reqwest", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
 # 第二个驱动指名的是同一批 crate：它们是任何走 HTTP 的驱动都需要的，不属于某一家供应商。
 anthropic = ["dep:reqwest", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
+mcp = ["dep:base64", "dep:rmcp", "dep:tokio", "rmcp/client", "rmcp/reqwest", "rmcp/transport-child-process", "rmcp/transport-streamable-http-client-reqwest"]
 ```
 
 `default = []` 是让上面那句话成立的关键：核心除了 `serde`、`serde_json`、`async-trait` 什么都
@@ -38,11 +39,12 @@ anthropic = ["dep:reqwest", "dep:eventsource-stream", "dep:futures-util", "dep:b
 实现在它服务的能力**内部**，每个能力一个子目录——因为读者就是去那里找，也因为一个驱动和一个
 沙箱宿主彼此无话可说：
 
-| 目录                | 绑定什么           | 例子                                                            |
-| ------------------- | ------------------ | --------------------------------------------------------------- |
-| `inference/driver/` | 供应商，经过网络   | 某个模型供应商的 HTTP 客户端                                    |
-| `sandbox/host/`     | 平台，经过操作系统 | `supervisor`：每个宿主共享的那一半；`local`：不做任何限制的宿主 |
-| `skill/index/`      | 指令存放的地方     | 一个装着 `SKILL.md` 的目录                                      |
+| 目录                | 绑定什么                 | 例子                                                            |
+| ------------------- | ------------------------ | --------------------------------------------------------------- |
+| `inference/driver/` | 供应商，经过网络         | 某个模型供应商的 HTTP 客户端                                    |
+| `sandbox/host/`     | 平台，经过操作系统       | `supervisor`：每个宿主共享的那一半；`local`：不做任何限制的宿主 |
+| `skill/index/`      | 指令存放的地方           | 一个装着 `SKILL.md` 的目录                                      |
+| `tool/mcp/`         | 一套协议，经过管道或网络 | `Mcp`：一个服务器的工具，作为 `Source`                          |
 
 `supervisor` 是宿主中与限制无关的那一半：它启动进程、按游标保留输出、回收退出并管理生命周期；
 一个宿主只提供自己能 enforce 什么，以及它的限制怎样包在 argv 前面，此外什么都没有——`local`
@@ -50,8 +52,8 @@ anthropic = ["dep:reqwest", "dep:eventsource-stream", "dep:futures-util", "dep:b
 在会话的整个生命周期里持有子进程，而一次停住的读是被一块输出叫醒的，不是被时钟问醒的。正因为
 这个运行时，宿主藏在 `sandbox-local` 后面，而不是在每个构建里。
 
-`tool/` 没有这样的目录。工具是应用自己的代码——工具**就是**这个——所以这个 crate 只提供执行一个
-工具的机制，一个工具都不提供。
+`tool/` 有这样一个目录，但里面没有一个工具。工具是应用自己的代码——工具**就是**这个——所以这个
+crate 只提供执行一个工具的机制；`tool/mcp/` 绑定的是一套协议，它产出的是一个来源，而不是工具。
 
 两条规则防止 feature 集合漂移：
 
@@ -86,6 +88,7 @@ tool         Tool · ToolMeta · Registry · Binding
              Capability · CapSet · CapView · Allow
              Source · Static · Refresh · SourceStatus
              Listing · SourceFailure
+             mcp/     Mcp              一个 MCP 服务器，作为工具来源
 skill        Skill · SkillName · SkillMeta · SkillIndex · Sources · Warning
              index/   Directory          从 SKILL.md 目录读出的目录册，BM25 排序
                       Live · Refresh     同一份目录册，在读取过程中重建并整体替换
@@ -103,6 +106,9 @@ inference/driver/
              anthropic
                       Config · Endpoint
                       MessagesOptions    一次对话，走 POST /messages：散文、工具调用、思考
+tool/mcp/    transport  服务器在哪，以及这个来源与它保持的那一条连接
+             content    一次调用的结果，逐块映射，或者拒绝
+             error      协议层的失败，翻成本 crate 的词汇
 ```
 
 `Auth`、`config`、`frames`、`model` 与 `transport` 都在供应商那一行之上：header 的名字属于凭据，不属于收下它的
@@ -238,6 +244,43 @@ trait。
 `skill/index/` 里，藏在 feature 后面——crate 在那里可以指名 YAML 解析器，规则和驱动可以指名 HTTP
 客户端是同一条。
 
+## 一个 MCP 服务器就是一个来源
+
+Model Context Protocol 是一套线协议：问一个服务器它有哪些工具，然后调用其中一个。这正是 `Source`
+已经有的形状——一个名字，一次异步列举——所以一个服务器在这里以来源的身份出现，而不是第二个注册表
+或第二类工具：`tool::Mcp` 把服务器的工具列成本 crate 的工具，调用其中一个就是在那条列举出它的连接上
+发一次 `tools/call`。两种传输共用一个 feature `mcp`，因为这个 crate 里的 feature 是一个能力，而不是
+一根线：`Mcp::child` 启动一个服务器，`Mcp::stream` 驱动一个由调用方打开好的一对流的服务器，
+`Mcp::http` 连到 Streamable HTTP 端点上的服务器。
+
+**构造不连接任何东西。** `child`、`stream`、`http` 只记下服务器在哪然后返回；第一次 `list` 才启动、
+才拨号、才握手。这正是 `Registry::add_source` 已经在守的规则，也是应用能在运行时存在之前就组装好注册表
+的原因——测试就是在运行时之外构造这三者来守住这一点的。来源的名字由调用方给，也是同一个道理：一份
+报告在什么都没连上之前就要说出这个来源的名字，所以从握手结果里读来的名字，是一个当时还不存在的名字。
+
+**列举会重连，调用从不重试。** 列举的作用就是再问一次目录，所以它是唯一一个等得起一次握手的操作；
+丢掉的连接在那里被丢掉并被替换，别处都不做这件事。调用不做：工具可能已经改动过状态，所以要不要再跑
+一次是调用方的决定，不是传输的决定。一个工具绑定在列举出它的那条连接上，所以一条已经死掉的连接上的
+调用是 `Err`——派发器会把它变成 `is_error` 的 `ToolResult`——而让模型重新看到活工具的是下一次
+`refresh`。由一对流构造出来的来源会直接说出自己做不到，而不是假装：那对流已经被第一条连接吃掉，
+第二条连接不可能存在。
+
+**内容要么被映射，要么这次调用被拒绝。** 结果里的每一块变成 `Part`——文本变 `Text`，内联的图片或录音
+变带 `MediaSource::Inline` 的 `Image`/`Audio`，资源的文本变 `Text`，二进制资源的字节变 `File`，链接的
+URI 变按 `MediaSource::Url` 走的 `File`——而结果里的 `structuredContent` 会以 `Part::Data` 追加在后面，
+因为只带这一项的服务器否则会表现为一个空结果。这一串背后的规则是覆盖面而不是口味：这个适配器不认识的
+块是一个指名它的错误，绝不是被丢掉的一块，因为被丢掉的一块在模型看来是"工具什么都没返回"，而"什么都没
+返回"是一个服务器没有给出的答案。协议还没定义的块类型在适配器看到它之前就已经让结果的解码失败，所以
+在那条路上调用方读到的是 `Unusable` 而不是 `Unsupported`；适配器自己那个未知分支是 `non_exhaustive`
+枚举要付给编译器的价钱，也是将来新增的块类型落在一个有答案的地方。
+
+一个来源列举的工具不声明任何能力，这个来源也不例外：能力是通向本进程的把手，而一个从别的进程回答的
+工具拿不到它。这个客户端同样不回答 prompts、resources、sampling、roots 和 elicitation——回答那些就是
+替应用回答了。
+
+因此 `rmcp` 永远不在核心里：它是一个协议客户端，所以藏在 `dep:` 和一个 feature 后面，并且关掉默认
+feature，因为那组默认里有 `server`。不想要 MCP 客户端的构建不会背上任何 MCP 客户端，规则和驱动一样。
+
 ## 依赖
 
 一直存在的，就这三个：
@@ -250,14 +293,15 @@ trait。
 
 实现自己的依赖单独一行，藏在 feature 后面；`dep:` 让没启用的实现根本不在依赖图里。
 
-| Feature                                | Crate                | 为什么                                                                                                                                                                                                                                                                                                                                                |
-| -------------------------------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `skill-directory`                      | `yaml_serde`         | `SKILL.md` 的 frontmatter 是 YAML，而目录索引是唯一必须解析它的东西。核心从不读文件，所以不启用这个 feature 的调用方不会背上一个 YAML 解析器。                                                                                                                                                                                                        |
-| `openai`、`anthropic`                  | `reqwest`            | 一个供应商的 HTTP 面。默认 features 关掉：默认那组会选 native-tls，而一个二进制链接哪套 TLS 是这个二进制的决定。                                                                                                                                                                                                                                      |
-| `openai`、`anthropic`                  | `eventsource-stream` | server-sent events 是一个有边角情形的线格式（CRLF、多行 `data:`、跨读边界的分片），手写解析就是每个边角一个 bug。                                                                                                                                                                                                                                     |
-| `openai`、`anthropic`                  | `futures-util`       | 在 `eventsource-stream` 产出的流上取 `.next()`。                                                                                                                                                                                                                                                                                                      |
-| `openai`、`anthropic`                  | `base64`             | 内联媒体按 data URL 走，答案里的字节也是 base64 回来的。                                                                                                                                                                                                                                                                                              |
-| `openai`、`anthropic`、`sandbox-local` | `tokio`              | 对驱动来说是 `time` 模块：一个不出声的流就是超时，而自己造这座钟是生态里已经有的轮子。对宿主来说：`process` 与 `io-util` 给管道，`rt` 给读管道的任务，`sync` 给停住的读等的那次唤醒，`macros` 给「子进程退出」与「一次 kill」之间的竞速。cargo 会合并 feature，所以只开 `openai` 的构建也会编译进进程相关的机器——一个 crate 服务三个 feature 的代价。 |
+| Feature                                       | Crate                | 为什么                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| --------------------------------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skill-directory`                             | `yaml_serde`         | `SKILL.md` 的 frontmatter 是 YAML，而目录索引是唯一必须解析它的东西。核心从不读文件，所以不启用这个 feature 的调用方不会背上一个 YAML 解析器。                                                                                                                                                                                                                                                                              |
+| `openai`、`anthropic`、`mcp`                  | `reqwest`            | 一个供应商的 HTTP 面，也是 MCP Streamable HTTP 传输下面的客户端。默认 features 关掉：默认那组会选 native-tls，而一个二进制链接哪套 TLS 是这个二进制的决定。`rmcp` 指名的是同一个 crate 而不是第二个 HTTP 客户端，所以一个构建里只有一份，不是两份。                                                                                                                                                                         |
+| `mcp`                                         | `rmcp`               | MCP 协议，以客户端身份。一个走线协议的来源需要那套协议的解码器，手写一个就是每个边角情形一个 bug。默认 features 关掉，因为里面有 `server`：一个连服务器的库不该编译进一个服务器。                                                                                                                                                                                                                                           |
+| `openai`、`anthropic`                         | `eventsource-stream` | server-sent events 是一个有边角情形的线格式（CRLF、多行 `data:`、跨读边界的分片），手写解析就是每个边角一个 bug。                                                                                                                                                                                                                                                                                                           |
+| `openai`、`anthropic`                         | `futures-util`       | 在 `eventsource-stream` 产出的流上取 `.next()`。                                                                                                                                                                                                                                                                                                                                                                            |
+| `openai`、`anthropic`、`mcp`                  | `base64`             | 内联媒体按 data URL 走，答案里的字节也是 base64 回来的——包括 MCP 一块里的载荷，那套协议上没有别的编码。                                                                                                                                                                                                                                                                                                                     |
+| `openai`、`anthropic`、`sandbox-local`、`mcp` | `tokio`              | 对驱动来说是 `time` 模块：一个不出声的流就是超时，而自己造这座钟是生态里已经有的轮子。对宿主来说：`process` 与 `io-util` 给管道，`rt` 给读管道的任务，`sync` 给停住的读等的那次唤醒，`macros` 给「子进程退出」与「一次 kill」之间的竞速。对 MCP 来源来说：`process` 启动服务器，`sync` 是它连接状态后面那把锁。cargo 会合并 feature，所以只开 `openai` 的构建也会编译进进程相关的机器——一个 crate 服务四个 feature 的代价。 |
 
 `tests/core_dependencies.rs` 同时守住这两半：必需依赖就是上面那三个，而每个可选依赖都必须被某个
 feature 以 `dep:` 指名，这样就没有哪个能躺在 manifest 里无人可达。

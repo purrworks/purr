@@ -44,6 +44,38 @@ caller has to act on is named with the shape it changed.
   else cannot be given. There is no retry, timer or listener here; the schedule of a refresh is the
   application's, and a reconnect belongs to the transport below a source.
 
+- `tool::mcp::Mcp`, behind the `mcp` feature: an MCP server as a `Source`. `Mcp::child` starts one,
+  `Mcp::stream` drives one over a pair of streams the caller opened, and `Mcp::http` reaches one at a
+  Streamable HTTP endpoint — one feature for both transports, because a feature in this crate is a
+  capability and not a wire. Nothing is reached at construction: the first `list()` spawns, dials or
+  handshakes, which is the rule `Registry::add_source` already keeps and what lets an application
+  assemble its registry before its runtime exists. `list()` maps every tool the server lists — name,
+  description and `inputSchema` verbatim — and a listing is mapped whole or refused: a tool whose name
+  this crate cannot hand a provider is an `Error` naming it rather than a catalogue that quietly lost
+  one.
+
+  A lost connection is replaced by the next `list()`, and a tool call never retries: a tool may have
+  mutated state, so whether to repeat one is the caller's decision and not a transport's. A tool is
+  bound to the connection that listed it, so a call through a connection that has died is an `Err` —
+  a `ToolResult` with `is_error` once a dispatcher renders it — and the next `refresh` is what puts
+  live tools in front of the model. A source built from a pair of streams says it cannot reconnect
+  rather than pretending, because the first connection consumed them.
+
+  A result is mapped block by block: text, an inlined image or recording as `MediaSource::Inline`, a
+  resource's text, a blob's bytes, a link's URI, and `structuredContent` as a `Part::Data`. A block
+  this adapter does not map is an error naming it, never a part dropped — a dropped block reads to a
+  model as "the tool returned nothing", which is an answer the server did not give. A block kind the
+  protocol has not defined yet fails the result's own decoding before the adapter sees it, so it
+  arrives as `Unusable`; the adapter's arm for an unknown variant is the compiler's price for a
+  `non_exhaustive` enum and the place a future block kind gets an answer. A tool listed here declares
+  no capability, for the reason a source may not. The client answers no prompts, resources, sampling,
+  roots or elicitation, because answering those would be answering for the application.
+
+  `rmcp` is what makes this possible, and it never enters the core: it is a protocol client, behind
+  `dep:` and the feature, with its default `server` feature set off. `mcp` also names `base64` for a
+  block's inline payload and `tokio` for the child process and the lock its connection state sits
+  behind.
+
 - `tool`: an index over what a registry serves. `ToolIndex` is the seam — `search` takes a `Query` and
   the definitions and answers with names, in the order they should be presented, at most `query.limit`
   of them after skipping `query.offset` — and what matching means is the implementation's decision,

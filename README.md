@@ -21,7 +21,7 @@ graph. An implementation lives inside the capability it serves —
 `inference/driver/`, `sandbox/host/`, `skill/index/` — so a driver binds a vendor and a
 sandbox host binds a platform, and neither leaks into the other.
 
-Four ship today: `skill-directory`, a catalogue read from a directory of `SKILL.md`
+Five ship today: `skill-directory`, a catalogue read from a directory of `SKILL.md`
 files; `openai`, a driver that answers a text turn over the OpenAI responses surface,
 an image over its image endpoints, speech or a transcript over its audio ones, a batch of
 documents into vectors over its embeddings endpoint, and typed questions into verdicts over its
@@ -29,20 +29,22 @@ decisions endpoint; `anthropic`, a driver that answers one conversation over
 `POST /v1/messages`, whole or streamed, with tool calls and the thinking a replay needs; and
 `sandbox-local`, a sandbox host that starts a real process, gives it an allow-listed environment,
 reads its output by cursor and kills it — and confines nothing, which it declares rather than
-pretends. Every one of them is a feature: an implementation binds something outside this crate, and
-for the host that something is a runtime, so enabling it means being on tokio.
+pretends; and `mcp`, an MCP server reached as a source of tools over a child process, a pair of
+streams or a Streamable HTTP endpoint. Every one of them is a feature: an implementation binds
+something outside this crate, and for the host and the MCP source that something includes a runtime,
+so enabling either means being on tokio.
 
 ## The modules
 
-| Module      | What it holds                                                                                                                                                                               |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `error`     | One error shape, with a coordinate in the request.                                                                                                                                          |
-| `message`   | `Message`, `Content`, `Part`, `ToolCall`, `ToolResult`, `ToolName`, `ToolDefinition`.                                                                                                       |
-| `inference` | Model identity, capabilities and limits, call shapes, streaming, and the accounting attached to an answer.                                                                                  |
-| `sandbox`   | The boundary and its four dimensions, what a backend can enforce, and the sessions it runs.                                                                                                 |
-| `tool`      | `Tool`, `Registry`, `Binding`, `CapSet`: the half that executes. `ToolIndex`, `Lexical`: finding one in a catalogue too big for a prompt. `Source`, `Refresh`: where those tools come from. |
-| `search`    | `Query`, `Document`, `Bm25`: a question, a thing to rank, and Okapi BM25 over a name and a description.                                                                                     |
-| `skill`     | `Skill`, `SkillName`, `SkillMeta`, `SkillIndex`, `Sources`: small, discoverable instructions.                                                                                               |
+| Module      | What it holds                                                                                                                                                                                                                                                       |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `error`     | One error shape, with a coordinate in the request.                                                                                                                                                                                                                  |
+| `message`   | `Message`, `Content`, `Part`, `ToolCall`, `ToolResult`, `ToolName`, `ToolDefinition`.                                                                                                                                                                               |
+| `inference` | Model identity, capabilities and limits, call shapes, streaming, and the accounting attached to an answer.                                                                                                                                                          |
+| `sandbox`   | The boundary and its four dimensions, what a backend can enforce, and the sessions it runs.                                                                                                                                                                         |
+| `tool`      | `Tool`, `Registry`, `Binding`, `CapSet`: the half that executes. `ToolIndex`, `Lexical`: finding one in a catalogue too big for a prompt. `Source`, `Refresh`: where those tools come from. `Mcp`: an MCP server as one of those sources, behind the `mcp` feature. |
+| `search`    | `Query`, `Document`, `Bm25`: a question, a thing to rank, and Okapi BM25 over a name and a description.                                                                                                                                                             |
+| `skill`     | `Skill`, `SkillName`, `SkillMeta`, `SkillIndex`, `Sources`: small, discoverable instructions.                                                                                                                                                                       |
 
 Dependencies point one way:
 
@@ -64,7 +66,9 @@ runs one rather than shipping any. Two drivers ship — `openai`, serving severa
 vendor, and `anthropic`, serving the one endpoint that vendor is a conversation at — each behind a
 feature, and their code lives in `inference/driver/` beside the traits they implement. One sandbox
 host ships — `sandbox-local`, which starts a process and confines nothing — behind a feature like
-the rest, because it needs a tokio runtime to run a session on.
+the rest, because it needs a tokio runtime to run a session on. One tool source ships too — `mcp`,
+which reaches a server over a child process, a pair of streams or a Streamable HTTP endpoint and lists
+its tools through the same `Source` seam an application's own sources use.
 
 ## Where a type goes
 
