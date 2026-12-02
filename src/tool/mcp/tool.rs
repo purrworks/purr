@@ -1,0 +1,89 @@
+//! One tool a server listed, as this crate's [`Tool`].
+//!
+//! A listing is mapped whole — every tool, in the order the server gave them — so a tool here is the
+//! smallest thing that can answer a call: the definition a model reads, and the peer of the connection
+//! that listed it. Nothing else lives on it, which is why a call never reconnects: the connection is
+//! a fact this value was built with, not a lookup it performs.
+
+use async_trait::async_trait;
+use rmcp::RoleClient;
+use rmcp::model::{CallToolRequestParams, JsonObject};
+use rmcp::service::Peer;
+
+use crate::error::{Error, ErrorKind, Result};
+use crate::message::{Content, ToolArguments, ToolDefinition, ToolName};
+
+use crate::tool::{Binding, Tool};
+
+use super::content;
+use super::error;
+
+/// A tool that answers over an MCP connection.
+pub(super) struct Remote {
+    definition: ToolDefinition,
+    peer: Peer<RoleClient>,
+}
+
+impl Remote {
+    /// Map one listed tool, named for the caller and refusing a name this crate cannot carry.
+    ///
+    /// The description and the schema travel as the server wrote them: `input_schema` is the server's
+    /// JSON Schema object, copied rather than reinterpreted, because a model reads the schema the tool
+    /// will actually be called with. A tool whose name is not one this crate can hand a provider is
+    /// refused by name instead of being skipped — a listing is mapped whole or it is an `Err`.
+    pub(super) fn new(peer: &Peer<RoleClient>, listed: rmcp::model::Tool) -> Result<Self> {
+        let name = ToolName::new(listed.name.as_ref()).map_err(|error| error.at("tool.name"))?;
+        let description = listed
+            .description
+            .as_deref()
+            .map(str::to_owned)
+            .unwrap_or_default();
+        Ok(Self {
+            definition: ToolDefinition {
+                name,
+                description,
+                input_schema: serde_json::Value::Object(listed.input_schema.as_ref().clone()),
+            },
+            peer: peer.clone(),
+        })
+    }
+}
+
+#[async_trait]
+impl Tool for Remote {
+    fn definition(&self) -> ToolDefinition {
+        self.definition.clone()
+    }
+
+    /// No capability, for the reason a listing may declare none: a capability is a handle into this
+    /// process, and this tool answers from another one.
+    async fn execute(&self, _binding: Binding<'_>, arguments: &ToolArguments) -> Result<Content> {
+        let arguments = arguments.decode::<JsonObject>()?;
+        let request = CallToolRequestParams::new(self.definition.name.as_str().to_owned())
+            .with_arguments(arguments);
+        let result = self
+            .peer
+            .call_tool(request)
+            .await
+            .map_err(|error| error::call(self.definition.name.as_str(), &error))?;
+
+        // A result the server marked as an error is the failure the model must read, and the summary
+        // is the whole signal this crate's error shape can carry: the parts are the recovery
+        // information and a caller that needs them can call again with its own handling. The kind is
+        // `Denied` because the tool answered — it is the tool's own refusal, not a transport that
+        // could not deliver the request.
+        if result.is_error == Some(true) {
+            let message = content::parts(&result)?.as_text();
+            return Err(Error::new(
+                ErrorKind::Denied,
+                if message.is_empty() {
+                    format!("{} failed and said nothing about it", self.definition.name)
+                } else {
+                    message
+                },
+            )
+            .at("tool"));
+        }
+        content::parts(&result)
+    }
+}

@@ -18,26 +18,27 @@
 能力内部——`inference/driver/`、`sandbox/host/`、`skill/index/`——所以驱动绑的是供应商，沙箱宿主
 绑的是平台，两者互不渗漏。
 
-目前真正带着四个：`skill-directory`，从 `SKILL.md` 目录读出的一份目录册；`openai`，走
+目前真正带着五个：`skill-directory`，从 `SKILL.md` 目录读出的一份目录册；`openai`，走
 OpenAI responses 面回答一个文本回合、在图像端点上生成或修改一张图、在音频端点合成语音或
 转写一段录音、在 `POST /embeddings` 上把一批文档变成向量、在 `POST /decisions` 上把一批带类型的
 问题变成判定的驱动；`anthropic`，走 `POST /v1/messages` 回答一次对话（一次性或流式）、
 带工具调用、也带回放所需的思考的驱动；以及 `sandbox-local`，一个沙箱宿主：它启动一个真实进程，
 给它一份白名单环境变量，按游标读它的输出，也能杀掉它——但它不限制任何东西，而这它是说出来的，
-不是装出来的。这四个都是 feature：实现绑的是这个 crate 之外的东西，对宿主来说那个东西就是一个
-运行时，所以启用它就意味着跑在 tokio 上。
+不是装出来的；以及 `mcp`，把一个 MCP 服务器当作工具来源来用：子进程、一对流或一个 Streamable HTTP
+端点。这几个都是 feature：实现绑的是这个 crate 之外的东西，对宿主和 MCP 来源来说那个东西里就有一个
+运行时，所以启用它们就意味着跑在 tokio 上。
 
 ## 模块
 
-| 模块        | 里面是什么                                                                                                                                                   |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `error`     | 一种错误形状，带一个指向请求具体位置的坐标。                                                                                                                 |
-| `message`   | `Message`、`Content`、`Part`、`ToolCall`、`ToolResult`、`ToolName`、`ToolDefinition`。                                                                       |
-| `inference` | 模型身份、能力与上限、调用形状、流式事件，以及随答案返回的账目。                                                                                             |
-| `sandbox`   | 边界及其四个维度、后端能enforce什么，以及它跑的那些会话。                                                                                                    |
-| `tool`      | `Tool`、`Registry`、`Binding`、`CapSet`：真正执行的那一半。`ToolIndex`、`Lexical`：目录大到放不进 prompt 时怎么找一个。`Source`、`Refresh`：这些工具从哪来。 |
-| `search`    | `Query`、`Document`、`Bm25`：一个问题、一个待排序的东西，以及名字与描述上的 Okapi BM25。                                                                     |
-| `skill`     | `Skill`、`SkillName`、`SkillMeta`、`SkillIndex`、`Sources`：小而可发现的说明。                                                                               |
+| 模块        | 里面是什么                                                                                                                                                                                                              |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `error`     | 一种错误形状，带一个指向请求具体位置的坐标。                                                                                                                                                                            |
+| `message`   | `Message`、`Content`、`Part`、`ToolCall`、`ToolResult`、`ToolName`、`ToolDefinition`。                                                                                                                                  |
+| `inference` | 模型身份、能力与上限、调用形状、流式事件，以及随答案返回的账目。                                                                                                                                                        |
+| `sandbox`   | 边界及其四个维度、后端能enforce什么，以及它跑的那些会话。                                                                                                                                                               |
+| `tool`      | `Tool`、`Registry`、`Binding`、`CapSet`：真正执行的那一半。`ToolIndex`、`Lexical`：目录大到放不进 prompt 时怎么找一个。`Source`、`Refresh`：这些工具从哪来。`Mcp`：一个作为来源的 MCP 服务器，藏在 `mcp` feature 后面。 |
+| `search`    | `Query`、`Document`、`Bm25`：一个问题、一个待排序的东西，以及名字与描述上的 Okapi BM25。                                                                                                                                |
+| `skill`     | `Skill`、`SkillName`、`SkillMeta`、`SkillIndex`、`Sources`：小而可发现的说明。                                                                                                                                          |
 
 依赖只有一个方向：
 
@@ -57,7 +58,9 @@ error ← message ← inference ← tool
 不提供任何工具。驱动有两个——`openai`，覆盖一个供应商的几个端点；以及 `anthropic`，覆盖那个
 供应商唯一算得上「一次对话」的端点——都藏在 feature 后面，代码属于 `inference/driver/`，
 挨着它们实现的那些 trait。沙箱宿主有一个——`sandbox-local`，启动一个进程、不限制任何东西——和
-其余实现一样藏在 feature 后面，因为跑一个会话需要 tokio 运行时。
+其余实现一样藏在 feature 后面，因为跑一个会话需要 tokio 运行时。工具来源也有一个——`mcp`：它通过
+子进程、一对流或一个 Streamable HTTP 端点连到一个服务器，并用应用自己的来源所用的同一个 `Source`
+接缝把它的工具列出来。
 
 ## 类型放哪
 

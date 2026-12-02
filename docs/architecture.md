@@ -29,9 +29,10 @@ paid with features rather than with dependencies:
 default = []
 sandbox-local = ["dep:tokio"]
 skill-directory = ["dep:yaml_serde"]
-openai = ["dep:reqwest", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
+openai = ["dep:reqwest", "dep:rustls", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
 # A second driver names the same crates: they are what any driver over HTTP needs, not one vendor's.
-anthropic = ["dep:reqwest", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
+anthropic = ["dep:reqwest", "dep:rustls", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
+mcp = ["dep:base64", "dep:rmcp", "dep:rustls", "dep:tokio", "rmcp/client", "rmcp/reqwest-tls-no-provider", "rmcp/transport-child-process", "rmcp/transport-streamable-http-client-reqwest"]
 ```
 
 `default = []` is what makes the claim true: the core needs nothing beyond `serde`,
@@ -51,9 +52,11 @@ have nothing to say to each other:
 | `inference/driver/` | a vendor, over a network                 | an HTTP client for one model provider                   |
 | `sandbox/host/`     | a platform, through the operating system | `local`: a process on this machine, confined by nothing |
 | `skill/index/`      | a place instructions are stored          | a directory of `SKILL.md` files                         |
+| `tool/mcp/`         | a protocol, over a pipe or a network     | `Mcp`: a server's tools, as a `Source`                  |
 
-`tool/` has no such directory. Tools are the application's own code — that is what a
-tool _is_ — so this crate ships the mechanism that runs one and no tool at all.
+`tool/` has one such directory and no tools of its own. A tool is the application's own code — that is
+what a tool _is_ — so this crate ships the mechanism that runs one; what `tool/mcp/` binds is a
+protocol, and what it produces is a source rather than a tool.
 
 Two rules keep the feature set from drifting:
 
@@ -90,6 +93,7 @@ tool         Tool · ToolMeta · Registry · Binding
              Capability · CapSet · CapView · Allow
              Source · Static · Refresh · SourceStatus
              Listing · SourceFailure
+             mcp/     Mcp               an MCP server, reached as a source of tools
 skill        Skill · SkillName · SkillMeta · SkillIndex · Sources · Warning
              index/   Directory          a catalogue read from a directory, ranked by BM25
                       Live · Refresh     the same, rebuilt and swapped while it is being read
@@ -118,6 +122,9 @@ inference/driver/    Auth              a credential shape: a bearer token, or a 
                      anthropic         one conversation, whole or streamed: prose, tool calls, thinking
 sandbox/host/        supervisor        one process per session: its pipes, its log by cursor, its exit, its lifecycle
                      local             the host that applies no confinement, so the argv is the spec's own
+tool/mcp/            transport         where a server is, and the one connection this source keeps to it
+                     content           a call result, mapped block by block or refused
+                     error             a protocol failure, in this crate's vocabulary
 ```
 
 The supervisor is the half of a host that does not depend on a confinement: it starts the process,
@@ -127,14 +134,14 @@ nothing. Underneath, a session is tasks on a tokio runtime: two drain the pipes 
 the child for the session's life, and a parked read is woken by a chunk rather than by a clock. That
 runtime is why the host is behind `sandbox-local` and not in every build.
 
-Four implementations ship today: the directory index, two vendor drivers, and one sandbox host.
-`openai` and `anthropic` are one vendor each, and each directory grows one route at a time; the routes
+Five implementations ship today: the directory index, two vendor drivers, one sandbox host, and one
+tool source. `openai` and `anthropic` are one vendor each, and each directory grows one route at a time; the routes
 a driver does not carry are absent from its option types, not stubbed behind them. `local` starts a
 real process, passes it an allow-listed environment, reads its two streams by cursor, writes to its
 input and kills it; it refuses a pty, a file boundary, a network posture and a resource ceiling,
 because it can keep none of them.
 
-All four are features, and the sandbox host is one for the same reason the drivers are: it binds
+All five are features, and the sandbox host is one for the same reason the drivers are: it binds
 something outside the crate. What it binds is a runtime, so `sandbox-local` is what buys the tasks. A
 build that enables nothing compiles no implementation and runs no command; a caller who wants one
 writes its name down.
@@ -301,6 +308,53 @@ An implementation of that seam parses the frontmatter, because it is the only th
 `name` and a `description` from a file. That parsing lives in `skill/index/`, behind a feature, where
 the crate may name a YAML parser — the same rule as a driver naming an HTTP client.
 
+## An MCP server is a source
+
+The Model Context Protocol is a wire for asking a server what tools it has and for calling one of them.
+That is the shape `Source` already has — a name, and an async listing — so a server arrives here as a
+source rather than as a second registry or a second kind of tool: `tool::Mcp` lists a server's tools as
+this crate's tools, and calling one is a `tools/call` on the connection that listed it. Both transports
+are one feature, `mcp`, because a feature in this crate is a capability and not a wire: `Mcp::child`
+starts a server, `Mcp::stream` drives one over a pair of streams the caller opened, and `Mcp::http`
+reaches one at a Streamable HTTP endpoint.
+
+**Construction connects to nothing.** `child`, `stream` and `http` record where the server is and
+return; the first `list` is what spawns, dials or initialises. This is the rule `Registry::add_source`
+already keeps, and it is what lets an application assemble its registry before its runtime exists — the
+tests hold that, by building all three outside one. It is also why the source's name is the caller's:
+a report names a source before anything has been reached, so a name read out of a handshake would be a
+name that does not exist yet.
+
+**A listing reconnects, and a call never retries.** A listing asks for the catalogue again, so it is
+the one operation that can afford a handshake; a connection that has been lost is dropped and replaced
+there, and nowhere else. A call does not: a tool may have mutated state, so whether to repeat one is
+the caller's decision and not a transport's. A tool is bound to the connection that listed it, so a
+call through a connection that has since died is `Err` — which a dispatcher turns into a
+`ToolResult` with `is_error` — and the next refresh is what puts live tools in front of the model. A
+source built from a pair of streams says so instead of pretending: those streams were consumed by the
+first connection, and a second one is impossible.
+
+**Content is mapped, or the call is refused.** A result's blocks become `Part`s — text as `Text`, an
+inlined image or recording as `Image`/`Audio` with `MediaSource::Inline`, a resource's text as `Text`,
+a blob's bytes as a `File`, a link's URI as a `File` by `MediaSource::Url` — and a result's
+`structuredContent` is appended as a `Part::Data`, because a server that answered with only that would
+otherwise arrive as an empty result. The rule behind the list is coverage rather than taste: a block
+this adapter does not map is an error naming it, never a part dropped, because a dropped block reads to
+a model as "the tool returned nothing" and "nothing" is an answer the server did not give. A block kind
+the protocol has not defined yet fails the result's own decoding before the adapter sees it, so the
+refusal a caller reads in that case is `Unusable` rather than `Unsupported`; the adapter's own arm for
+an unknown variant is the compiler's price for a `non_exhaustive` enum, and the place a new block kind
+lands with an answer.
+
+A tool a source lists declares no capability, and this source does not diverge from that: a capability
+is a handle into this process, and a tool answering from another one cannot be given it. The client
+answers no prompts, resources, sampling, roots or elicitation either — a client that answered those
+would be answering for the application.
+
+`rmcp` is therefore never in the core: it is a protocol client, so it is behind `dep:` and a feature,
+with its default feature set left off because that set includes `server`. A build that wants no MCP
+client carries no MCP client, which is the same rule as a driver's.
+
 ## Dependencies
 
 Always present, and three is the whole list:
@@ -314,14 +368,16 @@ Always present, and three is the whole list:
 An implementation that needs a crate adds its own row here, behind a feature, and `dep:` keeps an
 implementation that is not enabled out of the dependency graph entirely.
 
-| Feature                                | Crate                | Why                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| -------------------------------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `skill-directory`                      | `yaml_serde`         | `SKILL.md` frontmatter is YAML, and a directory index is the only thing that has to parse it. The core never reads a file, so a caller who does not enable it never carries a YAML parser.                                                                                                                                                                                                                                                                                               |
-| `openai`, `anthropic`                  | `reqwest`            | A vendor's HTTP surface. Default features are off: the default set selects native-tls, and which TLS stack a binary links is the binary's decision.                                                                                                                                                                                                                                                                                                                                      |
-| `openai`, `anthropic`                  | `eventsource-stream` | Server-sent events are a wire format with edge cases (CRLF, multi-line `data:`, a boundary that spans reads), and parsing them by hand is a bug per edge case.                                                                                                                                                                                                                                                                                                                           |
-| `openai`, `anthropic`                  | `futures-util`       | `.next()` over the event stream `eventsource-stream` produces.                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `openai`, `anthropic`                  | `base64`             | Inline media travels as a data URL, and an answer's bytes arrive base64-encoded.                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `openai`, `anthropic`, `sandbox-local` | `tokio`              | For a driver, the `time` module: a stream that says nothing is a timeout, and hand-rolling that clock is a wheel the ecosystem already has. For the host: `process` and `io-util` for the pipes, `rt` for the tasks that drain them, `sync` for the wakeup a parked read waits on, `macros` for racing the child's exit against a kill. Cargo unifies features, so a build that enables only `openai` compiles the process machinery too — the cost of one crate serving three features. |
+| Feature                                       | Crate                | Why                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| --------------------------------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skill-directory`                             | `yaml_serde`         | `SKILL.md` frontmatter is YAML, and a directory index is the only thing that has to parse it. The core never reads a file, so a caller who does not enable it never carries a YAML parser.                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `openai`, `anthropic`, `mcp`                  | `reqwest`            | A vendor's HTTP surface, and the client under the MCP Streamable HTTP transport. Default features are off: the default set selects native-tls, and which TLS stack a binary links is the binary's decision. It is asked for `rustls-no-provider`, so the provider is whoever links one — the next row. `rmcp` names the same crate rather than a second HTTP client, so a build has one of these in it and not two.                                                                                                                                                                                                              |
+| `openai`, `anthropic`, `mcp`                  | `rustls`             | The provider, linked here rather than chosen by `reqwest`. `reqwest` 0.13 has no ring feature: its `rustls` feature expands to aws-lc-rs, a C and CMake build that a library would then require of every machine that compiles it, which is what this crate had on 0.12 and keeps. So the manifest asks for `rustls-no-provider`, enables exactly one provider — ring — and installs it where it builds a client, because `reqwest` reads the installed default rather than deriving one from crate features. The trust store is the platform's, through `rustls-platform-verifier`, so the bundled-root-list rule is untouched. |
+| `mcp`                                         | `rmcp`               | The MCP protocol, as a client. A source that speaks a wire needs a decoder for that wire, and a hand-written one is a bug per edge case. Default features are off because `server` is in them: a library that reaches servers compiles no server.                                                                                                                                                                                                                                                                                                                                                                                |
+| `openai`, `anthropic`                         | `eventsource-stream` | Server-sent events are a wire format with edge cases (CRLF, multi-line `data:`, a boundary that spans reads), and parsing them by hand is a bug per edge case.                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `openai`, `anthropic`                         | `futures-util`       | `.next()` over the event stream `eventsource-stream` produces.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `openai`, `anthropic`, `mcp`                  | `base64`             | Inline media travels as a data URL, and an answer's bytes arrive base64-encoded — including an MCP block's payload, which has no other encoding on that wire.                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `openai`, `anthropic`, `sandbox-local`, `mcp` | `tokio`              | For a driver, the `time` module: a stream that says nothing is a timeout, and hand-rolling that clock is a wheel the ecosystem already has. For the host: `process` and `io-util` for the pipes, `rt` for the tasks that drain them, `sync` for the wakeup a parked read waits on, `macros` for racing the child's exit against a kill. For the MCP source, `process` starts a server and `sync` is the lock its connection state sits behind. Cargo unifies features, so a build that enables only `openai` compiles the process machinery too — the cost of one crate serving four features.                                   |
 
 `tests/core_dependencies.rs` keeps both halves honest: the required list is exactly the three above,
 and every optional dependency must be named by a feature as `dep:`, so none can sit in the manifest

@@ -10,6 +10,7 @@
 //! | [`inference`] | Model identity, capabilities, the call shapes, the driver traits, and what a call cost. |
 //! | [`inference::driver`] | Vendors, over a network, with one credential shape, one configuration shape, one model-reference rule, one URL-joining rule and one transport rule shared above them. Two ship: `openai` and `anthropic`, each behind its own feature. |
 //! | [`tool`] | Tool definitions in execution, the capabilities a tool declares, a registry that can be refreshed from sources, and an index over what it serves. |
+//! | `tool::mcp` | An MCP server as a source of tools, behind `mcp`: a child process, a pair of streams, or a Streamable HTTP endpoint. That one directory sits under `tool/` because a source is what it produces, not because it is a tool. |
 //! | [`sandbox`] | Four independent boundary dimensions, and what a backend can enforce. |
 //! | `sandbox::host` | Platforms, behind `sandbox-local`. One ships: `local`, which starts a real process, gives it an allow-listed environment, and confines nothing — and declares that rather than pretending. A host says what it can enforce and how its confinement wraps the argv; one supervisor above it supplies the process, its pipes, its log by cursor, its exit and its lifecycle. |
 //! | [`search`] | A question, a document, and Okapi BM25 over a name and a description. |
@@ -20,7 +21,8 @@
 //! implementation of a seam — a driver, a sandbox host, a skill index — is a feature a caller enables,
 //! so a build that enables none of them carries no vendor interface at all. `openai` and `anthropic`
 //! are such features, and each carries the routes its own vendor serves; `sandbox-local` is one too,
-//! because a host binds a runtime and a caller who does not want a process host should not compile one.
+//! because a host binds a runtime and a caller who does not want a process host should not compile one;
+//! and `mcp` is one because a protocol client is a thing a build either asked for or did not.
 //! `docs/architecture.md` states the rules that decide where a type lives.
 
 pub mod error;
