@@ -12,7 +12,7 @@
 /// `text` is **opaque**. The crate does not say what a query is made of: a store may treat it as one
 /// substring, split it on spaces, stem it, or embed it and compare vectors — which is what makes
 /// several keywords, a BM25 ranker, or a phrase query a storage decision rather than a parameter here.
-/// The trait promises only that the answer comes back in the order the store ranks it.
+/// What the crate promises is only that the answer comes back in the order the store ranks it.
 ///
 /// The same goes for paging: `offset` skips into **that** order, so a page is stable only while the
 /// catalogue does not change between two calls. A store that reorders on every access makes the second
