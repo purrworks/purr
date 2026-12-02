@@ -32,6 +32,14 @@ allow = [
 # build happens to pull one in. Without this line every run reports the unused entries, which trains
 # a reader to ignore the output.
 unused-allowed-license = "allow"
+# One crate, and not as a licence this crate accepts in general. `webpki-root-certs` is a data crate
+# rather than a code crate: it is a list of root certificates, and it is in the graph only because
+# `rustls-platform-verifier` names it for `cfg(target_arch = "wasm32")`. No build of this crate
+# compiles it — `reqwest` does not enable the platform verifier on wasm32, where the browser owns TLS —
+# so nothing this crate ships carries the data, and the allow list above still refuses a bundled root
+# list for every dependency that could. Named here rather than added above so a reader sees one fact
+# about one crate instead of a licence this kit decided to accept.
+exceptions = [{ crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] }]
 confidence-threshold = 0.9
 
 [bans]

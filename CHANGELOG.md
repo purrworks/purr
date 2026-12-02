@@ -85,6 +85,25 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
+- The two vendor drivers are built on `reqwest` 0.13, and what a binary links changes with it. 0.13
+  renamed its TLS features: `rustls-tls-native-roots` is now `rustls`, which is rustls against the
+  platform's trust store (`rustls-platform-verifier`) rather than `rustls-native-certs`, and its
+  crypto provider is aws-lc-rs rather than ring. The decision the manifest states is unchanged — a
+  library does not choose the TLS stack, the binary does — and it is now kept more closely, because a
+  platform trust store is the opposite of the bundled root list this crate refuses.
+
+  Two facts a caller should read before the first build. `aws-lc-sys` is a native crate: it needs a C
+  compiler and CMake where 0.12's ring did not, so a build environment that only had a Rust
+  toolchain needs those now. And no startup call is required: `reqwest` installs the aws-lc-rs
+  provider itself, so a client builds and connects with nothing installed by the application; a
+  binary that wants a different provider enables `rustls-no-provider` and installs one, which is the
+  binary's decision and not this crate's.
+
+  `deny.toml` gains one named exception for it: `rustls-platform-verifier` names the data crate
+  `webpki-root-certs` for `cfg(target_arch = "wasm32")`, no build of this crate compiles that target's
+  branch, and its licence (`CDLA-Permissive-2.0`) is refused by the global allow list that still
+  refuses a bundled root list for everything else.
+
 - `search`: the BM25 engine is a module of its own, and `skill::Query` is gone rather than re-exported.
   `Query` is `search::Query` and the ranker is `search::Bm25`; there is no `skill::Query` path, so a
   caller must change its `use` — `use purr_kit::search::Query;` — and no second spelling exists to

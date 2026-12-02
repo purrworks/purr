@@ -69,16 +69,19 @@ serde_json = { version = "1", features = ["raw_value"] }
 yaml_serde = { version = "0.10", optional = true }
 
 # A driver's dependencies. `default-features = false` on `reqwest` is deliberate: its default set
-# selects native-tls, and a library deciding which TLS implementation a binary links is a decision
-# the binary owns. The roots are the platform's rather than a bundled Mozilla list, because a bundled
-# list is a data dependency (`CDLA-Permissive-2.0`) that every build would carry and nobody asked for.
+# selects `default-tls`, and a library deciding which TLS implementation a binary links is a decision
+# the binary owns. `rustls` is rustls against the platform's trust store (`rustls-platform-verifier`)
+# rather than a bundled Mozilla list, because a bundled list is a data dependency every build would
+# carry and nobody asked for. The provider is aws-lc-rs, which `reqwest` installs itself: a caller has
+# nothing to call at startup, and a binary that wants a different provider enables `rustls-no-provider`
+# and installs one, which is the decision this manifest leaves to the binary.
 base64 = { version = "0.22", optional = true }
 eventsource-stream = { version = "0.2", optional = true }
 futures-util = { version = "0.3", optional = true }
-reqwest = { version = "0.12", default-features = false, features = [
+reqwest = { version = "0.13", default-features = false, features = [
     "json",
     "multipart",
-    "rustls-tls-native-roots",
+    "rustls",
     "stream",
 ], optional = true }
 # `time` is one module here: a stream that goes quiet is a timeout, and a driver that had to invent its
