@@ -1,14 +1,14 @@
-//! Ranking: Okapi BM25 over a name and a description.
+//! Okapi BM25 over a name and a description.
 //!
-//! A skill catalogue is a few hundred short documents, and the query is a handful of words someone
-//! typed. Substring matching answers "does this text contain that text" and nothing else: it cannot
-//! say that a hit in the **name** is worth more than a hit in the description, and it cannot match
-//! `webf` against `webfetch` without also matching `webfetcher` equally.
+//! A catalogue is a few hundred short documents, and the query is a handful of words someone typed.
+//! Substring matching answers "does this text contain that text" and nothing else: it cannot say that
+//! a hit in the **name** is worth more than a hit in the description, and it cannot match `webf`
+//! against `webfetch` without also matching `webfetcher` equally.
 //!
 //! Three decisions, each of them a rule rather than a tuning knob:
 //!
-//! - **The name counts three times the description.** A skill is reached by its name; the description
-//!   is what a caller reads after the name caught their eye.
+//! - **The name counts three times the description.** A document is reached by its name; the
+//!   description is what a caller reads after the name caught their eye.
 //! - **A prefix matches at half weight, and only one match per field counts.** Half, so an exact hit
 //!   outranks a prefix; one, so a document cannot climb by prefixing several indexed terms at once.
 //! - **CJK is indexed as single characters plus adjacent pairs.** Chinese, Japanese and Korean have no
@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 
-use crate::skill::Skill;
+use super::Document;
 
 /// Okapi's term-frequency saturation.
 const K1: f64 = 1.2;
@@ -43,14 +43,14 @@ type Term = u32;
 /// One hit: the document and how often the term occurs in that field.
 type Posting = (u32, u32);
 
-/// The index over one catalogue.
+/// The index over one set of documents.
 ///
 /// Terms are interned to `u32` and stored as postings (term → documents), not as a map per document.
 /// The difference is the shape of a query: scanning every document's own vocabulary costs time
-/// proportional to the catalogue, so a five-thousand-skill deployment pays for all five thousand on a
-/// query that matches one. With postings, a query costs time proportional to its matches.
+/// proportional to the catalogue, so a five-thousand-document deployment pays for all five thousand on
+/// a query that matches one. With postings, a query costs time proportional to its matches.
 #[derive(Debug)]
-pub(super) struct Ranker {
+pub struct Bm25 {
     /// Term text to id, for looking up what a query wrote.
     index: HashMap<String, Term>,
     /// Term id to text, in id order.
@@ -69,18 +69,20 @@ pub(super) struct Ranker {
     average_description: f64,
 }
 
-impl Ranker {
-    /// Index every skill's name and description.
-    pub(super) fn new(skills: &[Skill]) -> Self {
+impl Bm25 {
+    /// Index every document's name and description.
+    pub fn new<'a>(documents: impl IntoIterator<Item = Document<'a>>) -> Self {
+        let documents = documents.into_iter();
+        let expected = documents.size_hint().0;
         let mut builder = Builder::default();
-        let mut name_lengths = Vec::with_capacity(skills.len());
-        let mut description_lengths = Vec::with_capacity(skills.len());
+        let mut name_lengths = Vec::with_capacity(expected);
+        let mut description_lengths = Vec::with_capacity(expected);
         let mut seen: Vec<Term> = Vec::new();
 
-        for (document, skill) in skills.iter().enumerate() {
+        for (document, item) in documents.enumerate() {
             let document = document as u32;
-            let name = tokenize(skill.name.as_str());
-            let description = tokenize(&skill.description);
+            let name = tokenize(item.name);
+            let description = tokenize(item.description);
             name_lengths.push(name.len() as u32);
             description_lengths.push(description.len() as u32);
 
@@ -88,10 +90,10 @@ impl Ranker {
             builder.post(&name, document, Field::Name, &mut seen);
             builder.post(&description, document, Field::Description, &mut seen);
 
-            // Document frequency counts **documents**, so a term in both fields of one skill is that
-            // skill once. Counting it twice lets `df` exceed the number of documents, and with the
-            // `1 +` inside the log the score would still be positive — but the *ranking* would treat a
-            // common term as rarer than it is.
+            // Document frequency counts **documents**, so a term in both fields of one document is
+            // that document once. Counting it twice lets `df` exceed the number of documents, and with
+            // the `1 +` inside the log the score would still be positive — but the *ranking* would
+            // treat a common term as rarer than it is.
             seen.sort_unstable();
             seen.dedup();
             for &term in &seen {
@@ -99,7 +101,7 @@ impl Ranker {
             }
         }
 
-        let count = skills.len().max(1) as f64;
+        let count = name_lengths.len().max(1) as f64;
         let name_total: u64 = name_lengths.iter().map(|&length| u64::from(length)).sum();
         let description_total: u64 = description_lengths
             .iter()
@@ -129,7 +131,7 @@ impl Ranker {
     ///
     /// A document with no matching term is absent rather than last: a caller distinguishing "nothing
     /// matched" from "the best match is poor" cannot do it from a list of zero scores.
-    pub(super) fn rank(&self, query: &str) -> Vec<usize> {
+    pub fn rank(&self, query: &str) -> Vec<usize> {
         let terms = tokenize(query);
         if terms.is_empty() || self.name_lengths.is_empty() {
             return Vec::new();
@@ -366,14 +368,13 @@ impl Builder {
 /// Split text into terms: runs of letters and digits, lowercased, plus CJK characters and adjacent
 /// CJK pairs.
 ///
-/// No stopword list: a skill named `the-thing` is searchable by `the`, and dropping it would make the
-/// index disagree with what a caller can see. The query is tokenized by this same function, so the two
-/// sides cannot drift.
+/// No stopword list: a document named `the-thing` is searchable by `the`, and dropping it would make
+/// the index disagree with what a caller can see. The query is tokenized by this same function, so the
+/// two sides cannot drift.
 ///
 /// No Unicode normalisation either: `café` written as one code point and as `e` plus a combining accent
 /// index differently, and a full-width digit never folds to its ASCII form. A caller with such text
-/// should normalise before writing it; doing it here would mean holding a second copy of the text, and
-/// the names are ASCII by [`SkillName`](crate::skill::SkillName) anyway.
+/// should normalise before writing it; doing it here would mean holding a second copy of the text.
 fn tokenize(text: &str) -> Vec<String> {
     let text = text.to_lowercase();
     let mut terms = Vec::new();
@@ -419,61 +420,51 @@ fn is_cjk(character: char) -> bool {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::unwrap_used,
-    reason = "a test asserts, so a panic is how it reports the failure"
-)]
 mod tests {
     use super::*;
-    use crate::skill::{SkillMeta, SkillName};
 
-    fn catalogue() -> Vec<Skill> {
-        let entries = [
-            ("review", "Check a diff against the house rules"),
-            ("webfetch", "Download a page and return its text"),
-            ("pdf-tables", "Extract tables from a PDF"),
-            ("cjk", "从 PDF 提取表格"),
-        ];
-        entries
-            .into_iter()
-            .map(|(name, description)| {
-                Skill::new(
-                    SkillName::new(name).unwrap(),
-                    description,
-                    format!("/srv/skills/{name}"),
-                    SkillMeta::default(),
-                )
-                .unwrap()
-            })
-            .collect()
+    fn catalogue() -> Vec<Document<'static>> {
+        vec![
+            Document {
+                name: "review",
+                description: "Check a diff against the house rules",
+            },
+            Document {
+                name: "webfetch",
+                description: "Download a page and return its text",
+            },
+            Document {
+                name: "pdf-tables",
+                description: "Extract tables from a PDF",
+            },
+            Document {
+                name: "cjk",
+                description: "从 PDF 提取表格",
+            },
+        ]
     }
 
     fn ranked(query: &str) -> Vec<String> {
-        let skills = catalogue();
-        let ranker = Ranker::new(&skills);
-        ranker
-            .rank(query)
+        let documents = catalogue();
+        let bm25 = Bm25::new(documents.iter().copied());
+        bm25.rank(query)
             .into_iter()
-            .map(|index| skills[index].name.as_str().to_owned())
+            .map(|index| documents[index].name.to_owned())
             .collect()
     }
+
     #[test]
-    fn a_term_in_both_fields_of_one_skill_is_not_penalised_for_matching_twice() {
+    fn a_term_in_both_fields_of_one_document_is_not_penalised_for_matching_twice() {
         // Document frequency counts *documents*, not fields. Counting a term once per field makes
         // `df` exceed the number of documents, the inverse document frequency goes negative, and a
-        // skill whose name and description both mention the query scores below zero — which this
-        // ranker then drops as "no match".
-        let skills = vec![
-            Skill::new(
-                SkillName::new("review").unwrap(),
-                "Check a review diff",
-                "/srv/skills/review",
-                SkillMeta::default(),
-            )
-            .unwrap(),
-        ];
-        let ranker = Ranker::new(&skills);
-        assert_eq!(ranker.rank("review"), vec![0], "the only skill must match");
+        // document whose name and description both mention the query scores below zero — which this
+        // index then drops as "no match".
+        let documents = [Document {
+            name: "review",
+            description: "Check a review diff",
+        }];
+        let bm25 = Bm25::new(documents);
+        assert_eq!(bm25.rank("review"), vec![0], "the only document must match");
     }
 
     #[test]
@@ -481,49 +472,37 @@ mod tests {
         // The rule the whole weighting exists for: someone who typed a name meant the name. The
         // descriptions are one term each, so both sides normalise identically and only the weight
         // separates them — with `NAME_WEIGHT = 1` this fixture produces an exact tie and fails.
-        let skills = vec![
-            Skill::new(
-                SkillName::new("archive").unwrap(),
-                "review",
-                "/srv/skills/archive",
-                SkillMeta::default(),
-            )
-            .unwrap(),
-            Skill::new(
-                SkillName::new("review").unwrap(),
-                "x",
-                "/srv/skills/review",
-                SkillMeta::default(),
-            )
-            .unwrap(),
+        let documents = [
+            Document {
+                name: "archive",
+                description: "review",
+            },
+            Document {
+                name: "review",
+                description: "x",
+            },
         ];
-        let ranker = Ranker::new(&skills);
-        assert_eq!(ranker.rank("review"), vec![1, 0]);
+        let bm25 = Bm25::new(documents);
+        assert_eq!(bm25.rank("review"), vec![1, 0]);
     }
 
     #[test]
     fn a_prefix_finds_a_name_but_an_exact_one_still_wins() {
-        let skills = vec![
-            Skill::new(
-                SkillName::new("webfetch").unwrap(),
-                "Download a page",
-                "/srv/skills/webfetch",
-                SkillMeta::default(),
-            )
-            .unwrap(),
-            Skill::new(
-                SkillName::new("web").unwrap(),
-                "Something else",
-                "/srv/skills/web",
-                SkillMeta::default(),
-            )
-            .unwrap(),
+        let documents = [
+            Document {
+                name: "webfetch",
+                description: "Download a page",
+            },
+            Document {
+                name: "web",
+                description: "Something else",
+            },
         ];
-        let ranker = Ranker::new(&skills);
+        let bm25 = Bm25::new(documents);
 
-        assert_eq!(ranker.rank("web"), vec![1, 0], "exact first, prefix second");
+        assert_eq!(bm25.rank("web"), vec![1, 0], "exact first, prefix second");
         assert_eq!(
-            ranker.rank("webf"),
+            bm25.rank("webf"),
             vec![0],
             "a prefix search finds the longer name"
         );
@@ -533,24 +512,18 @@ mod tests {
     fn repeating_a_prefixed_term_does_not_outrank_saying_it() {
         // The discount belongs to the score, not to the term frequency: with it on the frequency, a
         // document that prefixes `web` four times scores 2.0 against an exact hit's 1.0 and wins.
-        let skills = vec![
-            Skill::new(
-                SkillName::new("web").unwrap(),
-                "Something else entirely",
-                "/srv/skills/web",
-                SkillMeta::default(),
-            )
-            .unwrap(),
-            Skill::new(
-                SkillName::new("webfetch").unwrap(),
-                "webfetch webfetch webfetch webfetch",
-                "/srv/skills/webfetch",
-                SkillMeta::default(),
-            )
-            .unwrap(),
+        let documents = [
+            Document {
+                name: "web",
+                description: "Something else entirely",
+            },
+            Document {
+                name: "webfetch",
+                description: "webfetch webfetch webfetch webfetch",
+            },
         ];
-        let ranker = Ranker::new(&skills);
-        assert_eq!(ranker.rank("web"), vec![0, 1], "the exact name still wins");
+        let bm25 = Bm25::new(documents);
+        assert_eq!(bm25.rank("web"), vec![0, 1], "the exact name still wins");
     }
 
     #[test]
@@ -596,31 +569,25 @@ mod tests {
 
     #[test]
     fn equal_scores_keep_the_order_the_catalogue_declared() {
-        // Two skills that differ only in name: the ranking must not shuffle them between calls, or a
-        // page of results moves under a caller that asked the same question twice.
-        let skills = vec![
-            Skill::new(
-                SkillName::new("aa").unwrap(),
-                "same description",
-                "/srv/skills/aa",
-                SkillMeta::default(),
-            )
-            .unwrap(),
-            Skill::new(
-                SkillName::new("bb").unwrap(),
-                "same description",
-                "/srv/skills/bb",
-                SkillMeta::default(),
-            )
-            .unwrap(),
+        // Two documents that differ only in name: the ranking must not shuffle them between calls, or
+        // a page of results moves under a caller that asked the same question twice.
+        let documents = [
+            Document {
+                name: "aa",
+                description: "same description",
+            },
+            Document {
+                name: "bb",
+                description: "same description",
+            },
         ];
-        let ranker = Ranker::new(&skills);
+        let bm25 = Bm25::new(documents);
         assert_eq!(
-            ranker.rank("same"),
+            bm25.rank("same"),
             vec![0, 1],
             "declaration order, not hash order"
         );
-        assert_eq!(ranker.rank("same"), vec![0, 1], "and the same answer twice");
+        assert_eq!(bm25.rank("same"), vec![0, 1], "and the same answer twice");
     }
 
     #[test]
@@ -634,20 +601,17 @@ mod tests {
         // index is an independent draw, and a rule that does not exist would make all of them agree
         // with probability 2^-63.
         let names = ["weba-webb", "weba", "webb", "weba-x"];
-        let skills: Vec<Skill> = names
-            .iter()
-            .map(|name| {
-                Skill::new(
-                    SkillName::new(*name).unwrap(),
-                    "same",
-                    format!("/srv/skills/{name}"),
-                    SkillMeta::default(),
-                )
-                .unwrap()
+        let documents: Vec<Document<'_>> = names
+            .into_iter()
+            .map(|name| Document {
+                name,
+                description: "same",
             })
             .collect();
 
-        let answers: Vec<Vec<usize>> = (0..64).map(|_| Ranker::new(&skills).rank("web")).collect();
+        let answers: Vec<Vec<usize>> = (0..64)
+            .map(|_| Bm25::new(documents.iter().copied()).rank("web"))
+            .collect();
         let first = &answers[0];
         assert!(
             answers.iter().all(|answer| answer == first),
@@ -655,16 +619,12 @@ mod tests {
         );
         // The rule, not just self-consistency: the lexicographically smaller indexed term wins the
         // tie, which gives `weba` — the more common term — the lower score for `weba-webb`, so that
-        // skill lands after `weba` itself.
+        // document lands after `weba` itself.
         assert_eq!(first, &vec![2, 1, 0, 3], "smallest term wins the tie");
     }
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::unwrap_used,
-    reason = "a test asserts, so a panic is how it reports the failure"
-)]
 mod differential {
     //! The rules, written the slow way, compared against the index on generated catalogues.
     //!
@@ -677,10 +637,9 @@ mod differential {
     use std::collections::{BTreeSet, HashMap};
 
     use super::*;
-    use crate::skill::{Skill, SkillMeta, SkillName};
 
     /// One document as the rules see it: two fields of term counts, and their lengths.
-    type Document = (HashMap<String, u32>, HashMap<String, u32>, u32, u32);
+    type Counted = (HashMap<String, u32>, HashMap<String, u32>, u32, u32);
 
     /// Okapi's parameters, and the two weights this design chose — written out rather than imported.
     ///
@@ -732,12 +691,12 @@ mod differential {
         best
     }
 
-    fn reference(skills: &[Skill], query: &str) -> Vec<(usize, f64)> {
-        let documents: Vec<Document> = skills
+    fn reference(catalogue: &[Document<'_>], query: &str) -> Vec<(usize, f64)> {
+        let documents: Vec<Counted> = catalogue
             .iter()
-            .map(|skill| {
-                let name = tokenize(skill.name.as_str());
-                let description = tokenize(&skill.description);
+            .map(|item| {
+                let name = tokenize(item.name);
+                let description = tokenize(item.description);
                 (
                     counts(&name),
                     counts(&description),
@@ -833,20 +792,27 @@ mod differential {
     /// Words chosen to repeat, so term frequency varies.
     const WORDS: &[&str] = &["web", "fetch", "data", "表格", "提取", "hook", "database"];
 
-    fn catalogue(rng: &mut Rng, size: usize) -> Vec<Skill> {
+    /// A catalogue as owned text, because the documents that index it borrow from it.
+    fn catalogue(rng: &mut Rng, size: usize) -> Vec<(String, String)> {
         (0..size)
             .map(|_| {
                 let name = *rng.pick(NAMES);
-                // At least one word: an empty description is not a skill the crate accepts.
+                // At least one word: the catalogues generated here are the ones this test has always
+                // compared, so the fixture does not gain an empty-description case by accident.
                 let length = 1 + rng.next() % 5;
                 let words: Vec<&str> = (0..length).map(|_| *rng.pick(WORDS)).collect();
-                Skill::new(
-                    SkillName::new(name).unwrap(),
-                    words.join(" "),
-                    format!("/srv/skills/{name}"),
-                    SkillMeta::default(),
-                )
-                .unwrap()
+                (name.to_owned(), words.join(" "))
+            })
+            .collect()
+    }
+
+    /// The generated catalogue, as the borrowed documents an index takes.
+    fn as_documents(entries: &[(String, String)]) -> Vec<Document<'_>> {
+        entries
+            .iter()
+            .map(|(name, description)| Document {
+                name: name.as_str(),
+                description: description.as_str(),
             })
             .collect()
     }
@@ -877,17 +843,18 @@ mod differential {
     #[test]
     fn the_index_ranks_exactly_as_the_rules_do() {
         // Four hundred catalogues: enough for the generator to reach repeated terms, prefix collisions,
-        // empty catalogues, single-skill catalogues, and queries that miss everything.
+        // empty catalogues, single-document catalogues, and queries that miss everything.
         let mut rng = Rng(0x5eed);
         let mut compared = 0;
 
         for _ in 0..400 {
             let size = rng.next() % 13;
-            let skills = catalogue(&mut rng, size);
-            let ranker = Ranker::new(&skills);
+            let entries = catalogue(&mut rng, size);
+            let documents = as_documents(&entries);
+            let bm25 = Bm25::new(documents.iter().copied());
             for query in queries(&mut rng) {
-                let expected = reference(&skills, &query);
-                let actual: Vec<(usize, f64)> = ranker
+                let expected = reference(&documents, &query);
+                let actual: Vec<(usize, f64)> = bm25
                     .rank(&query)
                     .into_iter()
                     .map(|index| {
@@ -906,8 +873,8 @@ mod differential {
                 assert_eq!(
                     actual_order,
                     expected_order,
-                    "query {query:?} over {} skills",
-                    skills.len()
+                    "query {query:?} over {} documents",
+                    documents.len()
                 );
 
                 for (index, score) in &actual {
@@ -918,7 +885,7 @@ mod differential {
                         .unwrap_or(f64::NAN);
                     assert!(
                         (score - expected_score).abs() < 1e-9,
-                        "query {query:?}: skill {index} scored {score}, rules say {expected_score}"
+                        "query {query:?}: document {index} scored {score}, rules say {expected_score}"
                     );
                 }
                 compared += 1;
@@ -934,16 +901,17 @@ mod differential {
         // the answer instead of being folded through per-document bookkeeping. Both halves are
         // asserted: the page is the rules' page, and the shortcut actually ran — without the second,
         // deleting the branch would leave this test green.
-        let skills = catalogue(&mut Rng(7), 6);
-        let ranker = Ranker::new(&skills);
+        let entries = catalogue(&mut Rng(7), 6);
+        let documents = as_documents(&entries);
+        let bm25 = Bm25::new(documents.iter().copied());
 
         let before = FAST_PATH.with(std::cell::Cell::get);
         for query in ["web", "data", "hook"] {
-            let expected: Vec<usize> = reference(&skills, query)
+            let expected: Vec<usize> = reference(&documents, query)
                 .into_iter()
                 .map(|(index, _)| index)
                 .collect();
-            assert_eq!(ranker.rank(query), expected, "query {query:?}");
+            assert_eq!(bm25.rank(query), expected, "query {query:?}");
         }
         let after = FAST_PATH.with(std::cell::Cell::get);
         assert!(after > before, "the shortcut never ran");

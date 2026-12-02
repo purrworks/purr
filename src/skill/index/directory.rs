@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::skill::index::rank::Ranker;
-use crate::skill::{Query, Skill, SkillIndex, SkillMeta, SkillName, Warning};
+use crate::search::{Bm25, Document, Query};
+use crate::skill::{Skill, SkillIndex, SkillMeta, SkillName, Warning};
 
 /// The entry point every skill directory has.
 const ENTRY: &str = "SKILL.md";
@@ -33,7 +33,7 @@ const MAX_BYTES: usize = 1 << 20;
 #[derive(Debug)]
 pub struct Directory {
     skills: Vec<Skill>,
-    ranker: Ranker,
+    ranker: Bm25,
     warnings: Vec<Warning>,
 }
 
@@ -147,7 +147,10 @@ impl Directory {
             }
         }
 
-        let ranker = Ranker::new(&skills);
+        let ranker = Bm25::new(skills.iter().map(|skill| Document {
+            name: skill.name.as_str(),
+            description: &skill.description,
+        }));
         Ok(Self {
             skills,
             ranker,

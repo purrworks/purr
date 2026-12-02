@@ -66,6 +66,18 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
+- `search`: the BM25 engine is a module of its own, and `skill::Query` is gone rather than re-exported.
+  `Query` is `search::Query` and the ranker is `search::Bm25`; there is no `skill::Query` path, so a
+  caller must change its `use` — `use purr_kit::search::Query;` — and no second spelling exists to
+  keep working by accident. The engine takes a borrowed `search::Document` — a name and a description
+  — rather than a `&[Skill]`, which is the one shape change: it no longer knows what a skill is, so a
+  tool index that ranks a name and the arguments a tool takes can use it without `tool` depending on
+  `skill`. `skill::index::Directory` builds the document from a skill, and ranks exactly what it
+  ranked before: same weights, same prefix rule, same CJK tokenisation, same order on a tie. The
+  module needs nothing but `std`, so it is not behind a feature and the engine's tests now run in every
+  build rather than only under `skill-directory` — the core test count rises by fourteen and the
+  full-feature count does not move.
+
 - `tool::Registry`: `get` is gone rather than changed. `call`, `meta` and `definitions` answer every
   question it answered, and an owned `Arc<dyn Tool>` handed to a caller would be a way to run a tool
   while skipping the declared-needs check and the binding narrowing that `call` exists to perform —

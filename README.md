@@ -41,7 +41,8 @@ for the host that something is a runtime, so enabling it means being on tokio.
 | `inference` | Model identity, capabilities and limits, call shapes, streaming, and the accounting attached to an answer.         |
 | `sandbox`   | The boundary and its four dimensions, what a backend can enforce, and the sessions it runs.                        |
 | `tool`      | `Tool`, `Registry`, `Binding`, `CapSet`: the half that executes. `Source`, `Refresh`: where those tools come from. |
-| `skill`     | `Skill`, `SkillName`, `SkillMeta`, `Query`, `SkillIndex`, `Sources`: small, discoverable instructions.             |
+| `search`    | `Query`, `Document`, `Bm25`: a question, a thing to rank, and Okapi BM25 over a name and a description.            |
+| `skill`     | `Skill`, `SkillName`, `SkillMeta`, `SkillIndex`, `Sources`: small, discoverable instructions.                      |
 
 Dependencies point one way:
 
@@ -49,10 +50,12 @@ Dependencies point one way:
 error ← message ← inference ← tool
              ↖        sandbox ←┘
               ↖       skill  ←┘
+                 search ←┘
 ```
 
 Nothing except your own code depends on `tool`, so everything below it works
-without it.
+without it. `search` is below all of them and depends on nothing: it ranks a name and a
+description, and does not know what they describe.
 
 ## Not included
 

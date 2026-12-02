@@ -85,9 +85,10 @@ tool         Tool · ToolMeta · Registry · Binding
              Capability · CapSet · CapView · Allow
              Source · Static · Refresh · SourceStatus
              Listing · SourceFailure
-skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources · Warning
+skill        Skill · SkillName · SkillMeta · SkillIndex · Sources · Warning
              index/   Directory          从 SKILL.md 目录读出的目录册，BM25 排序
                       Live · Refresh     同一份目录册，在读取过程中重建并整体替换
+search       Query · Document · Bm25     一个问题、一个待排序的东西，和排序器
 inference/driver/
              Auth       凭据的形状：一个 bearer token，或一个指名的 header
              config     所有供应商共用的配置形状，供应商独有字段放在 `extra`
@@ -116,10 +117,16 @@ host，而配置形状、流循环、模型引用规则、URL 拼接和 HTTP 规
 error ← message ← inference ← tool
              ↖        sandbox ←┘
               ↖       skill  ←┘
+                 search ←┘
 ```
 
 除了应用自己的代码，没有东西依赖 `tool`，所以它下面的每一层都能脱离它使用。一个只嵌入
 文本的程序不需要注册表。
+
+`search` 在所有模块之下，并且不依赖任何东西：它只给文本排序，不知道这段文本描述的是什么。
+`skill` 把自己的名字和描述借进一个 `Document`，用它给目录册排序；将来一个给工具的名字和参数
+排序的工具索引也照同样的方式借用——这就是排序器是一个独立模块、而不是 `skill/index/` 的私有细节
+的原因。它同时在两者之下，`tool` 才不必为了一个排序去依赖 `skill`。
 
 ## 类型放哪
 
@@ -190,7 +197,7 @@ error ← message ← inference ← tool
 文本**是什么**仍然是存储的事：一个存储按子串匹配，另一个用 BM25 排序，第三个把文本变成向量比相似度。
 所以"多个关键词"在这里不需要参数——查询就是一段文本，怎么处理它是这个 seam 指向的东西。
 
-目录索引会排序：Okapi BM25，两个字段，名字权重是描述的三倍——技能是靠名字被找到的，描述是第二眼才读的
+目录索引通过 `search::Bm25` 排序：Okapi BM25，两个字段，名字权重是描述的三倍——技能是靠名字被找到的，描述是第二眼才读的
 东西。词的前缀以半权重命中，且每个字段只取一次最佳命中，所以精确命中压过前缀，一个文档也无法靠同时前缀
 命中多个索引词项往上爬。CJK 按单字加相邻双字索引：这些文字没有空格，双字是不依赖分词词典的最小有意义
 单位。匹配不到的文档是缺席而不是排在最后，同分则保持目录册顺序，所以同一个问题问两次不会把一页结果重排。

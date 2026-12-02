@@ -12,6 +12,7 @@
 //! | [`tool`] | Tool definitions in execution, the capabilities a tool declares, and a registry that can be refreshed from sources. |
 //! | [`sandbox`] | Four independent boundary dimensions, and what a backend can enforce. |
 //! | `sandbox::host` | Platforms, behind `sandbox-local`. One ships: `local`, which starts a real process, gives it an allow-listed environment, and confines nothing — and declares that rather than pretending. A host says what it can enforce and how its confinement wraps the argv; one supervisor above it supplies the process, its pipes, its log by cursor, its exit and its lifecycle. |
+//! | [`search`] | A question, a document, and Okapi BM25 over a name and a description. |
 //! | [`skill`] | Instructions with a name, one line, and a path to the body. |
 //!
 //! What is absent is as deliberate as what is present. There is no loop, no storage and no session:
@@ -26,6 +27,7 @@ pub mod error;
 pub mod inference;
 pub mod message;
 pub mod sandbox;
+pub mod search;
 pub mod skill;
 pub mod tool;
 

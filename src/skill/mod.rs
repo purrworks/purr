@@ -18,6 +18,6 @@ mod name;
 #[cfg(test)]
 mod tests;
 
-pub use catalogue::{Query, SkillIndex, Sources, Warning, find};
+pub use catalogue::{SkillIndex, Sources, Warning, find};
 pub use item::{Skill, SkillMeta};
 pub use name::SkillName;
