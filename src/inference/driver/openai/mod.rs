@@ -81,13 +81,14 @@ use reqwest::header::HeaderMap;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::inference::driver::transport::{
-    Client, header, insert, now, request_id, retry_after_millis, transport,
+    Client, answered, header, insert, now, request_id, request_span, retry_after_millis, transport,
 };
 use crate::inference::{
     Decider, DecisionRequest, DecisionResponse, EmbedRequest, EmbedResponse, Embedder,
     GenerateResponse, Generator, ModelRef, ModelRequest, Provider, Stream,
     driver::openai::config::Resource,
 };
+use crate::tracing::{Marked, event};
 use route::{ACCEPTS, DECISION_ACCEPTS, EMBED_ACCEPTS, Route, route};
 
 /// One endpoint, one credential, and the deadlines between them.
@@ -144,6 +145,17 @@ impl Driver {
             )
         };
 
+        let span = request_span(
+            self.config.vendor(),
+            if edits {
+                Resource::ImageEdits
+            } else {
+                Resource::Images
+            }
+            .path(),
+            false,
+        );
+        let marked = Marked::now();
         let mut builder = self.client.post(url, false).headers(self.header_map()?);
         builder = match prepared.form {
             Some(form) => builder.multipart(form),
@@ -154,6 +166,13 @@ impl Driver {
         let request_id = request_id(response.headers());
         let retry_after = header(response.headers(), "retry-after");
         let text = response.text().await.map_err(transport)?;
+        answered(
+            &span,
+            status.as_u16(),
+            Some(text.len()),
+            request_id.as_deref(),
+            marked,
+        );
         if !status.is_success() {
             let mut error = http::status_error(status.as_u16(), &text);
             if let Some(delay) = retry_after.and_then(|value| retry_after_millis(&value, now())) {
@@ -189,6 +208,8 @@ impl Driver {
             .unwrap_or_default();
         let prepared = embeddings::build(&request, &self.config, &options)?;
         let url = self.config.endpoint.url(Resource::Embeddings);
+        let span = request_span(self.config.vendor(), Resource::Embeddings.path(), false);
+        let marked = Marked::now();
 
         let response = self
             .client
@@ -202,6 +223,13 @@ impl Driver {
         let request_id = request_id(response.headers());
         let retry_after = header(response.headers(), "retry-after");
         let text = response.text().await.map_err(transport)?;
+        answered(
+            &span,
+            status.as_u16(),
+            Some(text.len()),
+            request_id.as_deref(),
+            marked,
+        );
         if !status.is_success() {
             let mut error = http::status_error(status.as_u16(), &text);
             if let Some(delay) = retry_after.and_then(|value| retry_after_millis(&value, now())) {
@@ -228,6 +256,8 @@ impl Driver {
             .unwrap_or_default();
         let prepared = decisions::build(&request, &self.config, &options)?;
         let url = self.config.endpoint.url(Resource::Decisions);
+        let span = request_span(self.config.vendor(), Resource::Decisions.path(), false);
+        let marked = Marked::now();
 
         let response = self
             .client
@@ -241,6 +271,13 @@ impl Driver {
         let request_id = request_id(response.headers());
         let retry_after = header(response.headers(), "retry-after");
         let text = response.text().await.map_err(transport)?;
+        answered(
+            &span,
+            status.as_u16(),
+            Some(text.len()),
+            request_id.as_deref(),
+            marked,
+        );
         if !status.is_success() {
             let mut error = http::status_error(status.as_u16(), &text);
             if let Some(delay) = retry_after.and_then(|value| retry_after_millis(&value, now())) {
@@ -272,6 +309,8 @@ impl Driver {
             .ok_or_else(|| Error::invalid("a speech call needs its own options").at("options"))?;
         let prepared = audio::speech_request(&request, &self.config, options)?;
         let url = self.config.endpoint.url(Resource::AudioSpeech);
+        let span = request_span(self.config.vendor(), Resource::AudioSpeech.path(), false);
+        let marked = Marked::now();
 
         let response = self
             .client
@@ -287,6 +326,13 @@ impl Driver {
         // Read as bytes rather than text, because a success is audio and `text()` would refuse
         // bytes that are not UTF-8. A refusal is still JSON, so the status path lossily decodes.
         let bytes = response.bytes().await.map_err(transport)?;
+        answered(
+            &span,
+            status.as_u16(),
+            Some(bytes.len()),
+            request_id.as_deref(),
+            marked,
+        );
         if !status.is_success() {
             let mut error = http::status_error(status.as_u16(), &String::from_utf8_lossy(&bytes));
             if let Some(delay) = retry_after.and_then(|value| retry_after_millis(&value, now())) {
@@ -313,6 +359,12 @@ impl Driver {
             .ok_or_else(|| Error::invalid("a transcription needs its own options").at("options"))?;
         let prepared = audio::transcription_request(&request, &self.config, options)?;
         let url = self.config.endpoint.url(Resource::AudioTranscriptions);
+        let span = request_span(
+            self.config.vendor(),
+            Resource::AudioTranscriptions.path(),
+            false,
+        );
+        let marked = Marked::now();
 
         let response = self
             .client
@@ -326,6 +378,13 @@ impl Driver {
         let request_id = request_id(response.headers());
         let retry_after = header(response.headers(), "retry-after");
         let text = response.text().await.map_err(transport)?;
+        answered(
+            &span,
+            status.as_u16(),
+            Some(text.len()),
+            request_id.as_deref(),
+            marked,
+        );
         if !status.is_success() {
             // A refusal here can arrive as `text/plain` holding a JSON envelope, which the status
             // reader decodes as far as it can and otherwise reports as the status.
@@ -349,6 +408,8 @@ impl Driver {
     async fn answer(&self, request: ModelRequest) -> Result<GenerateResponse> {
         let prepared = responses::request::build(&request, &self.config, false)?;
         let url = self.config.endpoint.url(Resource::Responses);
+        let span = request_span(self.config.vendor(), Resource::Responses.path(), false);
+        let marked = Marked::now();
 
         let response = self
             .client
@@ -364,6 +425,13 @@ impl Driver {
         let request_id = request_id(response.headers());
         let retry_after = header(response.headers(), "retry-after");
         let text = response.text().await.map_err(transport)?;
+        answered(
+            &span,
+            status.as_u16(),
+            Some(text.len()),
+            request_id.as_deref(),
+            marked,
+        );
 
         if !status.is_success() {
             let mut error = http::status_error(status.as_u16(), &text);
@@ -393,6 +461,8 @@ impl Driver {
     async fn stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>> {
         let prepared = responses::request::build(&request, &self.config, true)?;
         let url = self.config.endpoint.url(Resource::Responses);
+        let span = request_span(self.config.vendor(), Resource::Responses.path(), true);
+        let marked = Marked::now();
 
         let response = self
             .client
@@ -406,6 +476,7 @@ impl Driver {
         let status = response.status();
         let request_id = request_id(response.headers());
         let retry_after = header(response.headers(), "retry-after");
+        answered(&span, status.as_u16(), None, request_id.as_deref(), marked);
         if !status.is_success() {
             let text = response.text().await.map_err(transport)?;
             let mut error = http::status_error(status.as_u16(), &text);
@@ -477,7 +548,16 @@ impl Generator for Driver {
     }
 
     async fn generate(&self, request: ModelRequest) -> Result<GenerateResponse> {
-        match route(&request)? {
+        let route = route(&request)?;
+        // The one fact an operator cannot get any other way: which endpoint the caller's options
+        // selected, and for which model. What a call costs is decided here, before anything is sent.
+        event!(
+            info,
+            route = crate::tracing::debug(route),
+            model = crate::tracing::debug(request.model.as_ref()),
+            "driver.route"
+        );
+        match route {
             Route::Text => self.answer(request).await,
             Route::Images => self.image(request, false).await,
             Route::Edits => self.image(request, true).await,
@@ -487,7 +567,14 @@ impl Generator for Driver {
     }
 
     async fn generate_stream(&self, request: ModelRequest) -> Result<Box<dyn Stream>> {
-        match route(&request)? {
+        let route = route(&request)?;
+        event!(
+            info,
+            route = crate::tracing::debug(route),
+            model = crate::tracing::debug(request.model.as_ref()),
+            "driver.route"
+        );
+        match route {
             Route::Text => self.stream(request).await,
             // A partial image is a `Chunk` with a template, and the SSE dialect for it is a second
             // parser; answering `Unsupported` is the honest half a driver can ship.

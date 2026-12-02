@@ -150,7 +150,7 @@ mod tests {
             .unwrap();
         let pid = child.id().unwrap();
         let stdin = child.stdin.take().unwrap();
-        let (run, killed) = Run::new(Some(stdin), 4096);
+        let (run, killed) = Run::new(Some(stdin), 4096, "held".to_owned());
         tokio::spawn(reap(child, killed, Arc::clone(&run)));
         let session = Session::new(
             "held".to_owned(),

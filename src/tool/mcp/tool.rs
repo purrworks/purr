@@ -12,6 +12,7 @@ use rmcp::service::Peer;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::message::{Content, ToolArguments, ToolDefinition, ToolName};
+use crate::tracing::event;
 
 use crate::tool::{Binding, Tool};
 
@@ -66,6 +67,19 @@ impl Tool for Remote {
             .call_tool(request)
             .await
             .map_err(|error| error::call(self.definition.name.as_str(), &error))?;
+
+        // A remote call's failure becomes prose inside a conversation: the model reads it, and the
+        // operator sees neither the failure nor the fact that the call reached the server at all.
+        event!(
+            debug,
+            blocks = crate::tracing::display(result.content.len()),
+            kind = if result.is_error == Some(true) {
+                "error"
+            } else {
+                "content"
+            },
+            "mcp.result"
+        );
 
         // A result the server marked as an error is the failure the model must read, and the summary
         // is the whole signal this crate's error shape can carry: the parts are the recovery

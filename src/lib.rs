@@ -15,6 +15,7 @@
 //! | `sandbox::host` | Platforms, behind `sandbox-local`. One ships: `local`, which starts a real process, gives it an allow-listed environment, and confines nothing — and declares that rather than pretending. A host says what it can enforce and how its confinement wraps the argv; one supervisor above it supplies the process, its pipes, its log by cursor, its exit and its lifecycle. |
 //! | [`search`] | A question, a document, and Okapi BM25 over a name and a description. |
 //! | [`skill`] | Instructions with a name, one line, and a path to the body. |
+//! | `tracing` | The telemetry layer, crate-internal: the event and span macros, and the three rules that decide what may be one. Empty unless the `tracing` feature is on. |
 //!
 //! What is absent is as deliberate as what is present. There is no loop, no storage and no session:
 //! the application owns the conversation and decides when to call a model or run a tool. An
@@ -22,7 +23,9 @@
 //! so a build that enables none of them carries no vendor interface at all. `openai` and `anthropic`
 //! are such features, and each carries the routes its own vendor serves; `sandbox-local` is one too,
 //! because a host binds a runtime and a caller who does not want a process host should not compile one;
-//! and `mcp` is one because a protocol client is a thing a build either asked for or did not.
+//! and `mcp` is one because a protocol client is a thing a build either asked for or did not. The
+//! `tracing` feature is a fifth kind: it enables no implementation, it turns on the events this crate
+//! emits about its own work, and a build without it expands every one of them to nothing.
 //! `docs/architecture.md` states the rules that decide where a type lives.
 
 pub mod error;
@@ -32,6 +35,8 @@ pub mod sandbox;
 pub mod search;
 pub mod skill;
 pub mod tool;
+
+mod tracing;
 
 pub use error::{Error, ErrorKind, Result};
 pub use inference::{

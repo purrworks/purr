@@ -10,6 +10,7 @@ use serde::Deserialize;
 use crate::error::{Error, ErrorKind, Result};
 use crate::search::{Bm25, Document, Query};
 use crate::skill::{Skill, SkillIndex, SkillMeta, SkillName, Warning};
+use crate::tracing::{Marked, event};
 
 /// The entry point every skill directory has.
 const ENTRY: &str = "SKILL.md";
@@ -64,6 +65,7 @@ impl Directory {
     /// one skill. Precedence between *roots* is [`Sources`](crate::skill::Sources), which is told the
     /// order.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        let marked = Marked::now();
         let root = absolute(root.into())?;
 
         let entries =
@@ -151,6 +153,16 @@ impl Directory {
             name: skill.name.as_str(),
             description: &skill.description,
         }));
+        // How long a catalogue took to read is the fact a caller cannot get back: it holds the skills
+        // and their warnings, not the interval that produced them, and a root that used to open in
+        // twelve milliseconds and now takes two seconds is a mount nobody noticed was remote.
+        event!(
+            info,
+            skills = crate::tracing::display(skills.len()),
+            warnings = crate::tracing::display(warnings.len()),
+            millis = marked.millis(),
+            "skills.opened"
+        );
         Ok(Self {
             skills,
             ranker,

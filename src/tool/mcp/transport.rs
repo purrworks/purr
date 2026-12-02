@@ -112,6 +112,15 @@ fn install_provider() {
 }
 
 impl Target {
+    /// Which of the three transports this is, for an event that reports a connection.
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            Self::Command(_) => "child",
+            Self::Streams(_) => "streams",
+            Self::Http(_) => "http",
+        }
+    }
+
     /// Open a connection, reporting why not if it cannot be opened.
     pub(super) async fn connect(&mut self, name: &str) -> Result<Connection> {
         match self {

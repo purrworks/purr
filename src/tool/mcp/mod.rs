@@ -57,6 +57,7 @@ use rmcp::RoleClient;
 use rmcp::service::Peer;
 
 use crate::error::Result;
+use crate::tracing::{Marked, event};
 
 use self::tool::Remote;
 use self::transport::{Connection, Streams, Target};
@@ -140,9 +141,29 @@ impl Mcp {
         }
         // Dropped before the reconnect, which kills the process behind a lost child rather than
         // leaving it running beside its replacement.
-        state.connection = None;
+        let lost = state.connection.take();
+        // The invisible half: a connection that is replaced and works leaves nothing in any return
+        // value, so an operator watching a source flap between "fine" and "fine" would never see it.
+        if lost.is_some() {
+            event!(
+                warn,
+                source = crate::tracing::display(self.name.as_str()),
+                kind = "transport closed",
+                "mcp.reconnecting"
+            );
+        }
+        let marked = Marked::now();
         let connection = state.target.connect(&self.name).await?;
         let peer = connection.peer();
+        // A handshake is slow, fallible and paid by whoever waits for it; `list` reports the tools it
+        // produced and nothing about what reaching the server cost.
+        event!(
+            info,
+            source = crate::tracing::display(self.name.as_str()),
+            transport = state.target.label(),
+            millis = marked.millis(),
+            "mcp.connected"
+        );
         state.connection = Some(connection);
         Ok(peer)
     }

@@ -76,7 +76,11 @@ impl Log {
     ///
     /// A read arrives as a slice, because a joined read is only copied into the chunk that already
     /// holds its bytes: the one allocation is `to_vec`, on the path that starts a chunk.
-    pub(super) fn push(&mut self, stream: SessionStream, bytes: &[u8]) {
+    /// Answers what a trim dropped, if it dropped anything: `(dropped, held, cap)` in bytes.
+    ///
+    /// The three numbers are the whole of what a caller can act on after the window has moved — a page
+    /// says where to read from, not that its bytes were ever discarded.
+    pub(super) fn push(&mut self, stream: SessionStream, bytes: &[u8]) -> Option<(u64, u64, u64)> {
         let run = self.run_bound();
         if let Some(last) = self.chunks.back_mut()
             && last.stream == stream
@@ -85,8 +89,7 @@ impl Log {
         {
             last.bytes.extend_from_slice(bytes);
             self.bytes = self.bytes.saturating_add(bytes.len());
-            self.trim();
-            return;
+            return self.trim();
         }
         let seq = self.first_seq + self.chunks.len() as u64;
         self.bytes = self.bytes.saturating_add(bytes.len());
@@ -95,7 +98,7 @@ impl Log {
             stream,
             bytes: bytes.to_vec(),
         });
-        self.trim();
+        self.trim()
     }
 
     /// How large a run may grow: the smaller of one read and the cap.
@@ -113,7 +116,8 @@ impl Log {
     ///
     /// The newest chunk is kept even when it alone is over the cap: a page has to carry something, and
     /// a chunk that arrived is a fact a caller may already be reading.
-    fn trim(&mut self) {
+    fn trim(&mut self) -> Option<(u64, u64, u64)> {
+        let before = self.bytes;
         while self.bytes > self.cap && self.chunks.len() > 1 {
             let Some(dropped) = self.chunks.pop_front() else {
                 break;
@@ -121,6 +125,8 @@ impl Log {
             self.bytes = self.bytes.saturating_sub(dropped.bytes.len());
             self.first_seq = dropped.seq + 1;
         }
+        let dropped = before.saturating_sub(self.bytes);
+        (dropped > 0).then(|| (dropped as u64, self.bytes as u64, self.cap as u64))
     }
 
     /// Say that one stream has ended.
