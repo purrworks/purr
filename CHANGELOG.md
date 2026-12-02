@@ -86,7 +86,8 @@ caller has to act on is named with the shape it changed.
   caller must change its `use` — `use purr_kit::search::Query;` — and no second spelling exists to
   keep working by accident. The engine takes a borrowed `search::Document` — a name and a description
   — rather than a `&[Skill]`, which is the one shape change: it no longer knows what a skill is, so a
-  tool index that ranks a name and a description uses it without `tool` depending on `skill`. `skill::index::Directory` builds the document from a skill, and ranks exactly what it
+  tool index that ranks a name and a description uses it without `tool` depending on `skill`.
+  `skill::index::Directory` builds the document from a skill, and ranks exactly what it
   ranked before: same weights, same prefix rule, same CJK tokenisation, same order on a tie. The
   module needs nothing but `std`, so it is not behind a feature and the engine's tests now run in every
   build rather than only under `skill-directory` — the core test count rises by fourteen and the
