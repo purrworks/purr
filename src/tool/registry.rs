@@ -1,8 +1,9 @@
-//! The tools a caller registers, and the one place a call becomes an execution.
+//! The tools a caller registers, the sources it asks, and the one place a call becomes an execution.
 //!
-//! A registry is what the application hands its own tools to. It answers three questions and no
-//! others: is there a tool by this name, did it declare a capability this program can serve, and what
-//! did it return.
+//! A registry is what the application hands its own tools to, and what it points at the places other
+//! tools come from. It answers four questions and no others: is there a tool by this name, did it
+//! declare a capability this program can serve, what did it return, and what did each source say the
+//! last time it was asked.
 //!
 //! # Why the binding is narrowed here
 //!
@@ -10,8 +11,23 @@
 //! is narrowed to exactly the names that tool declared, even though the set holds more. A tool that did
 //! not declare a name therefore cannot reach one, and the refusal happens by absence rather than by a
 //! check the tool could be written to bypass.
+//!
+//! # Why a registry serves a snapshot
+//!
+//! Tools are read on every turn and listed again when the application decides to, and the two must not
+//! be the same operation. [`definitions`](Registry::definitions), [`status`](Registry::status),
+//! [`meta`](Registry::meta) and [`call`](Registry::call) read one `Arc` of what is serving, and
+//! [`refresh`](Registry::refresh) builds the next snapshot outside the lock and swaps it in whole. A
+//! source that takes a second to answer therefore delays the next prompt and never a reader, and a
+//! query answers from one snapshot even if a refresh lands while it runs.
+//!
+//! [`Clone`] copies that snapshot rather than sharing it. A clone starts out serving the same tools and
+//! the two are independent afterwards: sharing the cell would be sharing half a registry, because a
+//! refresh rebuilds it from the source list *this* registry holds, so a clone that added a source would
+//! lose those tools the next time the original refreshed — with nothing on its own report saying so.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 
@@ -20,6 +36,8 @@ use crate::message::{Content, ToolArguments, ToolCall, ToolDefinition, ToolName,
 
 use super::binding::Binding;
 use super::capability::{Allow, CapSet, CapView};
+use super::refresh::{Listing, Refresh, SourceFailure, SourceStatus};
+use super::source::Source;
 
 /// Advisory, execution-relevant metadata.
 ///
@@ -45,6 +63,10 @@ pub trait Tool: Send + Sync {
 
     /// The capabilities it will read, by name. Declaring nothing is what makes a tool testable with
     /// no scaffolding at all.
+    ///
+    /// A tool that a [`Source`] lists must declare nothing, because a capability is a handle into this
+    /// process and a tool that answers from somewhere else cannot be given one: the registry refuses
+    /// such a listing rather than narrowing the handle — see [`Source::list`].
     fn needs(&self) -> &'static [&'static str] {
         &[]
     }
@@ -67,28 +89,60 @@ pub trait Tool: Send + Sync {
     async fn execute(&self, binding: Binding<'_>, arguments: &ToolArguments) -> Result<Content>;
 }
 
-/// The tools one caller registered, in registration order.
-#[derive(Clone, Default)]
+/// The tools one caller assembled, and what is serving now.
+///
+/// The schedule of a refresh is the caller's: a timer, a signal, a check before each turn or a user
+/// pressing a key are all policies of the application, and a library that owned a thread would be
+/// owning a runtime. Nothing here retries either — a source below the seam owns its own reconnection.
+///
+/// A clone is a copy: it starts out serving the same tools, and after that the two registries are
+/// independent, so a refresh on one is not a refresh of the other. `register`, `extend` and `add_source`
+/// take `&mut self` because editing one registry is not an edit to another.
 pub struct Registry {
-    tools: Vec<Arc<dyn Tool>>,
+    /// The tools this process holds. What `register` and `extend` fill.
+    ///
+    /// Kept apart from the sources rather than wrapped in one: a tool here is published the moment it is
+    /// registered, with no listing to await and no name to invent for it, and it is the first
+    /// contributor — so a source added later replaces a tool of the same name, which is the rule for
+    /// every other pair of contributors too.
+    local: Vec<Arc<dyn Tool>>,
+    /// The sources asked on refresh, in the order they were added.
+    sources: Vec<Arc<dyn Source>>,
+    /// What is serving, and what each source last said.
+    snapshot: Arc<RwLock<Arc<Snapshot>>>,
 }
 
 impl Registry {
     /// An empty registry.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            local: Vec::new(),
+            sources: Vec::new(),
+            snapshot: Arc::new(RwLock::new(Arc::new(Snapshot::default()))),
+        }
     }
 
-    /// Register a tool, replacing any tool with the same name.
+    /// Register a tool, replacing any tool **this process registered** with the same name.
     ///
     /// Replacing rather than appending: two tools answering to one name would make dispatch depend on
     /// registration order, and the model only ever sees one definition per name.
+    ///
+    /// A source takes precedence over it. The process's own tools are the first contributor and a
+    /// source's are added after, so a source that lists this name is the one served — whether it was
+    /// added before or after this call. A caller therefore cannot shadow a source's tool from here, and
+    /// that is the stated order rather than an accident: the order of sources is the one fact that
+    /// decides a collision, and it does not also depend on when `register` happened to be called. A
+    /// source that should not offer a name filters it out of `list`, where the decision is visible next
+    /// to the transport that produced it.
+    ///
+    /// Published immediately, unlike a source's tools: this tool is a value the caller holds, so there
+    /// is nothing to ask and nothing to wait for.
     pub fn register(&mut self, tool: Arc<dyn Tool>) -> &mut Self {
         let name = tool.definition().name;
-        self.tools
+        self.local
             .retain(|registered| registered.definition().name != name);
-        self.tools.push(tool);
+        self.local.push(tool);
         self
     }
 
@@ -103,28 +157,121 @@ impl Registry {
         self
     }
 
+    /// Add a source, to be read on the next [`refresh`](Registry::refresh) and not before.
+    ///
+    /// Nothing is listed here. A connection, a handshake and a first listing are slow, fallible, and
+    /// belong to a caller that is ready for them — which is the same reason `refresh` is the only
+    /// asynchronous operation on this type. Until it is called, the source's status is
+    /// [`Listing::Never`], which is not the same fact as a source that listed nothing.
+    pub fn add_source(&mut self, source: Arc<dyn Source>) -> &mut Self {
+        self.sources.push(source);
+        self
+    }
+
+    /// Ask every source, swap in what they answer, and report what changed.
+    ///
+    /// Sources are asked in the order they were added, one at a time, because that order decides name
+    /// collisions: asking them concurrently would make "which source answers to this name" depend on
+    /// which network was quicker. Waiting one after another is a real cost when two sources are slow,
+    /// and it is the caller's to remove rather than this type's: the crate owns no runtime and will not
+    /// pick one, while a source that fronts several servers can join them itself, below the seam, where
+    /// its own transport and its own runtime already are.
+    ///
+    /// A source that cannot be listed keeps the tools it served before and is reported in
+    /// [`Refresh::failed`]. A first-time failure serves nothing from it and says so. A source that
+    /// answered and was refused — a tool it offered declared a capability — lands there the same way,
+    /// because the attempt produced nothing usable: `failed` is about this attempt rather than about
+    /// reachability, and a refusal reported only as a missing tool would be retried as though a retry
+    /// could help. Either way the answer is visible twice: at this call, and in
+    /// [`status`](Registry::status) until a later refresh replaces it — absence is never silent, because
+    /// a tool that quietly stops existing is a conversation that breaks for a reason nobody can see.
+    ///
+    /// Two concurrent refreshes both build and the later swap wins, and because each source's answer is
+    /// captured at its own moment, a swap can also put an older listing over a newer one for one source.
+    /// That is left to heal on the next refresh rather than prevented here: ordering two callers who both
+    /// asked is a sequence number kept for a race the caller created.
+    pub async fn refresh(&self) -> Refresh {
+        // Read before anything is awaited, so the report describes one attempt against one starting
+        // point.
+        let previous = self.snapshot();
+
+        // Built outside the lock: a source takes as long as its transport does, and holding the write
+        // lock across that await would make every reader of `definitions` wait on a network.
+        let mut entries = Vec::with_capacity(self.sources.len());
+        for (index, source) in self.sources.iter().enumerate() {
+            entries.push(match source.list().await {
+                Ok(tools) => match declared_nothing(&tools) {
+                    Ok(()) => Entry {
+                        source: source.name().to_owned(),
+                        listing: Listing::Succeeded,
+                        listed: tools,
+                    },
+                    Err(error) => carried(previous.entries.get(index), source, error),
+                },
+                Err(error) => carried(previous.entries.get(index), source, error),
+            });
+        }
+
+        let next = Snapshot { entries };
+        let refresh = difference(&self.local, &previous, &next);
+        // Swapped in whole, so a reader either sees the snapshot it was reading or the new one and never
+        // a half-built catalogue.
+        self.replace(next);
+        refresh
+    }
+
     /// Every definition, in name order.
     #[must_use]
     pub fn definitions(&self) -> Vec<ToolDefinition> {
-        let mut definitions: Vec<ToolDefinition> =
-            self.tools.iter().map(|tool| tool.definition()).collect();
-        // Sorted by name so two identical configurations produce identical prompts whatever order
-        // they were registered in. A prompt whose tool order changes between runs is a cache miss and
-        // a diff nobody can explain.
-        definitions.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
-        definitions
+        let snapshot = self.snapshot();
+        // Sorted by name, because what is served is keyed by name: two identical configurations produce
+        // identical prompts whatever order they were registered in. A prompt whose tool order changes
+        // between runs is a cache miss and a diff nobody can explain.
+        serving(&self.local, &snapshot)
+            .into_values()
+            .map(|(_, tool)| tool.definition())
+            .collect()
     }
 
     /// The tools whose declared needs the set cannot satisfy.
     ///
     /// The construction-time check: a caller compares this with what it assembled, so a deployment gap
-    /// is reported once rather than discovered by a model whose call failed for no visible reason.
+    /// is reported once rather than discovered by a model whose call failed for no visible reason. The
+    /// tools counted are the ones serving, which is what a call can reach.
     #[must_use]
     pub fn unsatisfied(&self, capabilities: &CapSet) -> Vec<ToolName> {
-        self.tools
+        let snapshot = self.snapshot();
+        serving(&self.local, &snapshot)
+            .into_iter()
+            .filter(|(_, (_, tool))| !capabilities.missing(tool.needs()).is_empty())
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// Where every source stands: its name, its last listing, and how many names it serves.
+    ///
+    /// Read after a refresh, this is the answer to "why is that tool missing" without replaying logs: a
+    /// source that answered and offered nothing, one that has never been asked, and one that could not
+    /// be reached are three different lines.
+    #[must_use]
+    pub fn status(&self) -> Vec<SourceStatus> {
+        let snapshot = self.snapshot();
+        let served = serving(&self.local, &snapshot);
+        self.sources
             .iter()
-            .filter(|tool| !capabilities.missing(tool.needs()).is_empty())
-            .map(|tool| tool.definition().name)
+            .enumerate()
+            .map(|(index, source)| {
+                let entry = snapshot.entries.get(index);
+                SourceStatus {
+                    source: entry
+                        .map_or_else(|| source.name().to_owned(), |entry| entry.source.clone()),
+                    listing: entry.map_or(Listing::Never, |entry| entry.listing.clone()),
+                    tools: served
+                        .values()
+                        .filter(|(owner, _)| *owner == Owner::Source(index))
+                        .count(),
+                }
+            })
             .collect()
     }
 
@@ -162,15 +309,7 @@ impl Registry {
     /// what keeps the declarations from being write-only.
     #[must_use]
     pub fn meta(&self, name: &str) -> Option<ToolMeta> {
-        self.get(name).map(|tool| tool.meta())
-    }
-
-    /// The tool a name refers to.
-    #[must_use]
-    pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
-        self.tools
-            .iter()
-            .find(|tool| tool.definition().name.as_str() == name)
+        self.resolve(name).map(|tool| tool.meta())
     }
 
     /// Run one call by name.
@@ -185,7 +324,10 @@ impl Registry {
         capabilities: &CapView<'_>,
         arguments: &ToolArguments,
     ) -> Result<Content> {
-        let tool = self.get(name.as_str()).ok_or_else(|| {
+        // Resolved and taken out of the snapshot before the await: an `Arc` is a value, so the lock is
+        // released here and a refresh that lands while the tool runs replaces the snapshot rather than
+        // waiting for the call.
+        let tool = self.resolve(name.as_str()).ok_or_else(|| {
             Error::new(ErrorKind::NotFound, format!("no tool named {name}")).at("tool")
         })?;
 
@@ -212,6 +354,63 @@ impl Registry {
         let narrowed = capabilities.narrowed(&allow);
         tool.execute(Binding::new(narrowed), arguments).await
     }
+
+    /// The tool a name refers to, when something serves it.
+    ///
+    /// Private, and owned rather than borrowed: a reference cannot outlive the lock, and an `Arc` handed
+    /// to a caller would be a way to run a tool while skipping the declared-needs check and the
+    /// narrowing that [`call`](Registry::call) exists to perform. `call`, `meta` and `definitions`
+    /// answer every question a caller had for a tool.
+    fn resolve(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        let snapshot = self.snapshot();
+        serving(&self.local, &snapshot)
+            .into_iter()
+            .find(|(registered, _)| registered.as_str() == name)
+            .map(|(_, (_, tool))| tool)
+    }
+
+    /// The snapshot that is serving.
+    fn snapshot(&self) -> Arc<Snapshot> {
+        // Poison carries no information here: the value is a single `Arc` replaced whole, so a panic
+        // while holding the write lock cannot leave a half-built snapshot behind. Refusing to read would
+        // turn one panicked caller into a permanently broken one.
+        Arc::clone(
+            &self
+                .snapshot
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    fn replace(&self, snapshot: Snapshot) {
+        *self
+            .snapshot
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(snapshot);
+    }
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for Registry {
+    /// A copy: it starts out serving the same tools, and the two registries are independent afterwards.
+    ///
+    /// The snapshot is deep-cloned rather than shared. Sharing the cell would share half a registry: a
+    /// refresh rebuilds the snapshot from the source list *this* registry holds, so a clone that added a
+    /// source would lose those tools the next time the original refreshed, and `status` would turn that
+    /// source back into [`Listing::Never`] without a [`Refresh`] ever saying a tool went away.
+    fn clone(&self) -> Self {
+        let snapshot = self.snapshot();
+        Self {
+            local: self.local.clone(),
+            sources: self.sources.clone(),
+            snapshot: Arc::new(RwLock::new(Arc::new(Snapshot::clone(&snapshot)))),
+        }
+    }
 }
 
 impl std::fmt::Debug for Registry {
@@ -223,9 +422,157 @@ impl std::fmt::Debug for Registry {
                 &self
                     .definitions()
                     .iter()
-                    .map(|d| &d.name)
+                    .map(|definition| &definition.name)
+                    .collect::<Vec<_>>(),
+            )
+            .field(
+                "sources",
+                &self
+                    .sources
+                    .iter()
+                    .map(|source| source.name())
                     .collect::<Vec<_>>(),
             )
             .finish()
     }
+}
+
+/// What is serving at one moment: what each source said, by the index it was added at.
+#[derive(Clone, Default)]
+struct Snapshot {
+    /// One entry per source that has been asked, in the order the sources are consulted.
+    ///
+    /// An entry is pushed when a refresh reaches a source, and a source added after the last refresh has
+    /// none — which is why an absent entry reads as [`Listing::Never`] rather than as an empty listing.
+    entries: Vec<Entry>,
+}
+
+/// One source's last answer.
+#[derive(Clone)]
+struct Entry {
+    /// The name the source gave when it was asked.
+    source: String,
+    /// What the attempt came back with.
+    listing: Listing,
+    /// The tools it last listed. Carried across a failure, so a blip does not erase them.
+    listed: Vec<Arc<dyn Tool>>,
+}
+
+/// Which contributor serves a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    /// The tools this process registered.
+    Process,
+    /// The source at this index in the registry's list.
+    Source(usize),
+}
+
+/// The tools serving right now, one per name, and which contributor answers for each.
+///
+/// Keyed by name, so two identical configurations produce the same list in the same order, and later
+/// contributors replace earlier ones: two tools answering to one name would make dispatch depend on
+/// order, so the order is stated here rather than left to whichever was read first.
+fn serving(
+    local: &[Arc<dyn Tool>],
+    snapshot: &Snapshot,
+) -> BTreeMap<ToolName, (Owner, Arc<dyn Tool>)> {
+    let mut served: BTreeMap<ToolName, (Owner, Arc<dyn Tool>)> = BTreeMap::new();
+    for tool in local {
+        served.insert(tool.definition().name, (Owner::Process, Arc::clone(tool)));
+    }
+    for (index, entry) in snapshot.entries.iter().enumerate() {
+        for tool in &entry.listed {
+            served.insert(
+                tool.definition().name,
+                (Owner::Source(index), Arc::clone(tool)),
+            );
+        }
+    }
+    served
+}
+
+/// The entry a source keeps when this attempt failed: what it served last time, and why it could not be
+/// asked now.
+fn carried(previous: Option<&Entry>, source: &Arc<dyn Source>, error: Error) -> Entry {
+    Entry {
+        source: source.name().to_owned(),
+        listing: Listing::Failed(error),
+        listed: previous
+            .map(|entry| entry.listed.clone())
+            .unwrap_or_default(),
+    }
+}
+
+/// Whether a listing may be served at all.
+///
+/// A capability is a handle into this process, and a source's tools reach it from somewhere else, so the
+/// registry refuses a tool that declares one instead of narrowing a handle to a second process — a
+/// boundary that runs anyway is the silent downgrade this crate does not do. The listing is refused
+/// whole: a source that cannot be believed about one of its tools is not believed about the rest, and
+/// the previous listing keeps serving, exactly as it does for a source that could not be reached.
+fn declared_nothing(tools: &[Arc<dyn Tool>]) -> Result<()> {
+    for tool in tools {
+        let needs = tool.needs();
+        if !needs.is_empty() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "{} declares {}, and a tool a source lists cannot be given a capability: a \
+                     capability is a handle into this process",
+                    tool.definition().name,
+                    needs.join(", ")
+                ),
+            )
+            .at("tool"));
+        }
+    }
+    Ok(())
+}
+
+/// What changed between two snapshots.
+///
+/// Reported per contributor rather than per name. A name a later source has taken over is one the
+/// earlier source no longer serves, so it appears in both `removed` and `added`: what changed is who
+/// answers to it, and the snapshot serves one tool under that name before and after. A caller that
+/// rebuilds its prompt over the report pays a rebuild and learns nothing false; one that watched for a
+/// name disappearing sees a name that is still callable, which is the safe direction to be wrong in.
+fn difference(local: &[Arc<dyn Tool>], previous: &Snapshot, next: &Snapshot) -> Refresh {
+    let before = serving(local, previous);
+    let after = serving(local, next);
+
+    let mut refresh = Refresh {
+        failed: next
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.listing {
+                Listing::Failed(error) => Some(SourceFailure {
+                    source: entry.source.clone(),
+                    error: error.clone(),
+                }),
+                Listing::Never | Listing::Succeeded => None,
+            })
+            .collect(),
+        ..Refresh::default()
+    };
+
+    for (name, (owner, tool)) in &after {
+        match before.get(name) {
+            None => refresh.added.push(name.clone()),
+            Some((before_owner, _)) if before_owner != owner => refresh.added.push(name.clone()),
+            Some((_, before_tool)) if before_tool.definition() != tool.definition() => {
+                refresh.changed.push(name.clone());
+            }
+            Some(_) => {}
+        }
+    }
+
+    for (name, (owner, _)) in &before {
+        match after.get(name) {
+            None => refresh.removed.push(name.clone()),
+            Some((after_owner, _)) if after_owner != owner => refresh.removed.push(name.clone()),
+            Some(_) => {}
+        }
+    }
+
+    refresh
 }

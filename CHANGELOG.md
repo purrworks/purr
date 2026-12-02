@@ -31,6 +31,19 @@ caller has to act on is named with the shape it changed.
   or `anthropic` alone now compile tokio's process machinery too, because one crate serves all three
   features.
 
+- `tool`: a registry can now be told where tools come from. `Source` is the seam — `name()` and an
+  async `list()` — and `Registry::add_source` adds one without connecting to it, `Registry::refresh`
+  asks every source in the order they were added and reports an `added`/`changed`/`removed`/`failed`
+  `Refresh`, and `Registry::status` says what each source's last listing came back with (`Listing`,
+  `SourceStatus`, `SourceFailure`). `Static` is the one source the crate ships: a fixed list, for tools
+  this process already holds. What is served is a snapshot built outside any lock and swapped in
+  whole, so a slow source delays the next prompt and never a reader of `definitions()`. A source that
+  cannot be listed keeps the tools it served before, a source that never listed contributes nothing,
+  and a listing whose tools declare `Tool::needs()` is refused with `Unsupported` at `tool` rather
+  than narrowed — a capability is a handle into this process, which a tool answering from somewhere
+  else cannot be given. There is no retry, timer or listener here; the schedule of a refresh is the
+  application's, and a reconnect belongs to the transport below a source.
+
 ### Fixed
 
 - `sandbox::host::local`: `Session::close` answers `Ok` for a session whose input a write holds. It
@@ -52,6 +65,22 @@ caller has to act on is named with the shape it changed.
   than left as a bare number.
 
 ### Changed
+
+- `tool::Registry`: `get` is gone rather than changed. `call`, `meta` and `definitions` answer every
+  question it answered, and an owned `Arc<dyn Tool>` handed to a caller would be a way to run a tool
+  while skipping the declared-needs check and the binding narrowing that `call` exists to perform —
+  the one rule this module keeps.
+
+- `tool::Registry` now holds a snapshot rather than a `Vec`, and `Clone` copies it: a clone starts out
+  serving the same tools and the two registries are independent afterwards, so a refresh on one is not a
+  refresh of the other. Sharing the cell would have shared half a registry — a refresh rebuilds the
+  snapshot from the source list the refreshing registry holds, so a clone that added a source would lose
+  those tools the next time the original refreshed, with nothing on its own report saying so.
+  `register` and `extend` still publish a tool immediately — a registered tool is a value the process
+  holds, not a listing — and a source replaces a registered tool of the same name, whichever of the two
+  was added first: the process's own tools are the first contributor, so a caller cannot shadow a
+  source's tool from `register`, and a source that should not offer a name filters it out of its own
+  `list`.
 
 - `sandbox::host::supervisor`: the bounded log has tests at the sizes it actually sees — a cap that is
   a whole number of pump-sized chunks, a chunk larger than the cap, and two readers where one keeps up

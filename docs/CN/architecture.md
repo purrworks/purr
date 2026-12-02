@@ -83,6 +83,8 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
              host/    Local              本机的一个进程，不限制任何东西
 tool         Tool · ToolMeta · Registry · Binding
              Capability · CapSet · CapView · Allow
+             Source · Static · Refresh · SourceStatus
+             Listing · SourceFailure
 skill        Skill · SkillName · SkillMeta · Query · SkillIndex · Sources · Warning
              index/   Directory          从 SKILL.md 目录读出的目录册，BM25 排序
                       Live · Refresh     同一份目录册，在读取过程中重建并整体替换
@@ -329,6 +331,33 @@ seam 是**进程会话**，不是一次性调用：后端实现"启动、按游�
 执行工具是应用的事，而 `Registry` 就是应用拿来执行它的东西：单个调用用 `call`，模型一次返回的
 多个调用用 `call_batch`。批次是串行、按给定顺序作答的，因为模型的 tool 消息与它的调用一一对应；
 跑不起来的调用变成带 `is_error` 的结果，而不是让整批失败——整批失败会掩盖那些确实跑通了的调用。
+
+工具也从别处来，而 `Source` 就是那个 seam：它回答“此刻我提供什么”，`Registry::refresh` 按添加顺序
+逐个去问，然后把它建好的整份快照换上去。这个 crate 只带一个实现——`Static`，一个固定列表——不带任
+何客户端：MCP 服务器、插件目录、数据库，都是应用自己写的 source，它已有的传输就待在下面。
+
+source 提供的工具不声明任何能力。像上一节说的，一个能力是伸进这个进程的句柄，而一个在别处作答的
+工具，在这个进程里没有东西可读它；registry 会拒绝这样的列表，并继续提供上一份，而不是把一个句柄
+收窄到另一个进程然后宣称边界守住了。这是边界，而不是限制：一个需要凭据才能碰到自己工具的 source，
+把凭据放在 seam 下面，也就是传输所在的那一层。
+
+什么时候 refresh 是调用方的事。这里没有定时器、没有 watcher、没有监听、也没有重试——重连属于
+source 下面的传输——因为一个自己拥有线程的库，就是在拥有一个 runtime；而“这一轮的工具列表什么时候
+变成真的”是这个 kit 里和别的每一条一样的策略。
+
+被提供的东西是一份快照，理由和目录册那份一样：refresh 在锁外面建好下一份快照，然后整份换上去，
+所以一个要一秒才回答的 source 只会推迟下一次 prompt，永远不会挡住读者，而同一轮里的两次读取回答的
+是同一份列表。列不出来的 source 保留它之前提供的工具——网络抖一下不该在对话中途抹掉一个工具——
+并且说两次：调用处的 `Refresh.failed`，以及直到下一次 refresh 之前的 `Registry::status`。从来没被
+列过的 source 报 `Listing::Never`，这和“列过但什么都没有”不是同一个事实。registry 的 clone 复制这份
+快照，而不是共享它：clone 一开始提供的工具与原件相同，之后两者彼此独立——共享那个格子等于共享半个
+registry，因为 refresh 是拿正在刷新的那个 registry 自己的 source 列表重建它的。
+
+重名是被明说的，而不是留给“谁先被读到”。进程自己的工具是第一个贡献者，source 按添加顺序跟在后面，
+靠后的会替换靠前的那一个同名工具——这正是 `register` 在进程自己那份列表里早就用的规则。所以同名时
+source 永远赢过 `register` 登记的工具，两者谁先加进来都一样；调用方若想让某个名字由别人来答，就在那
+个 source 的 `list` 里把它过滤掉。一个换了手的名字会同时出现在 `removed` 和 `added` 里，因为变的是谁
+在回答这个名字。
 
 ## 稳定性
 
