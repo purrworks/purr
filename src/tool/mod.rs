@@ -18,9 +18,14 @@
 //! A catalogue too large to render is searched through [`ToolIndex`], which is derived from what the
 //! registry serves rather than held by it: the caller hands [`Registry::definitions`] over, so no cache
 //! here can outlive a refresh nobody told it about.
+//!
+//! One part of a definition is the caller's rather than the tool's: the description a model reads.
+//! [`Described`] wraps a tool and replaces that text, which is how a prompt budget and a retrieval rank
+//! are adjusted without a second implementation of the tool.
 
 mod binding;
 mod capability;
+mod describe;
 mod index;
 #[cfg(feature = "mcp")]
 pub mod mcp;
@@ -32,6 +37,7 @@ mod tests;
 
 pub use binding::Binding;
 pub use capability::{Allow, CapSet, CapView, Capability};
+pub use describe::Described;
 pub use index::{Lexical, ToolIndex};
 #[cfg(feature = "mcp")]
 pub use mcp::Mcp;
