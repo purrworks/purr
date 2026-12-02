@@ -6,12 +6,14 @@
 //! what these tests hold is this crate's mapping, and a mapping tested against a mock proves only that
 //! the mock agrees with it.
 //!
-//! What is not exercised here is a child process and an HTTP endpoint. A child's handshake needs a
-//! server binary this crate does not ship, so `Mcp::child` is covered up to the rule it shares with
-//! every target — construction connects to nothing — and the reconnect below is asserted on the
-//! transport that cannot come back, which is the harder half of the same rule. The HTTP transport's
-//! endpoint is the SDK's rather than this adapter's; what this adapter adds to it is the mapping, the
-//! listing and the connection state, and those are the same on every wire.
+//! Every transport is driven here the same way: `Mcp::stream` over a duplex pair, `Mcp::http` over a
+//! real `rmcp` server on a loopback port, and `Mcp::child` over a shell process that speaks the wire.
+//! Nothing is mocked, and nothing needs a server binary this crate does not ship.
+//!
+//! The child tests are Unix-only, because `sh` and `sed` are not things this crate may assume on
+//! Windows. What such an item needs is therefore named where it is used rather than imported at the
+//! top: a name imported for a `#[cfg(unix)]` item alone is an unused import on the platform that
+//! compiles those items out, and this crate denies warnings.
 
 #![expect(
     clippy::unwrap_used,
@@ -37,7 +39,7 @@ use crate::error::ErrorKind;
 use crate::message::{
     Content, MediaSource, Part, ToolArguments, ToolCall, ToolDefinition, ToolName,
 };
-use crate::tool::{CapSet, Mcp, Registry, Source, Tool};
+use crate::tool::{CapSet, Mcp, Registry, Source};
 
 /// A server whose answers are the blocks this adapter has to map, and which counts what it was asked.
 ///
@@ -667,7 +669,7 @@ fn spawns(marker: &std::path::Path) -> usize {
 /// its way out. Waiting for the answering listing is what this is, and a sleep of a guessed length is
 /// what it is not.
 #[cfg(unix)]
-async fn listing_eventually(source: &Mcp) -> Vec<Arc<dyn Tool>> {
+async fn listing_eventually(source: &Mcp) -> Vec<Arc<dyn crate::tool::Tool>> {
     for _ in 0..200 {
         if let Ok(tools) = source.list().await
             && !tools.is_empty()
