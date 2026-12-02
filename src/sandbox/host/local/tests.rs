@@ -984,12 +984,17 @@ mod processes {
         // A command may print without limit, so the log keeps the newest output rather than all of it:
         // the room is the confine's cap, and the page says where the output a caller can still read
         // begins. A log that grew with its command would make the host's memory a property of whatever
-        // it was asked to run. Sixteen kilobytes against a four-kilobyte cap, so more than one chunk is
-        // filled and the drop is something the page can name.
+        // it was asked to run.
+        //
+        // The cap is above one pump read on purpose. The newest chunk is kept even when it alone is over
+        // the cap — a page has to carry something — so a cap below one read would hold a read's worth
+        // instead of filling to the cap, and how much that is depends on how the pipes were scheduled.
+        // Above one read, `held <= cap` is what the documented rules say rather than a number a load
+        // decided. Eighty kilobytes through sixteen, so the drop is more than the boundary case.
         let manager = Sandbox::new(Local::new())
             .open(&Confine {
                 resources: Resources {
-                    max_output_bytes: Some(4096),
+                    max_output_bytes: Some(16 * 1024),
                     ..Resources::default()
                 },
                 ..Confine::default()
@@ -1002,7 +1007,7 @@ mod processes {
                 &[
                     "/bin/sh",
                     "-c",
-                    "i=0; while [ $i -lt 400 ]; do echo 0123456789012345678901234567890123456789; \
+                    "i=0; while [ $i -lt 2000 ]; do echo 0123456789012345678901234567890123456789; \
                      i=$((i+1)); done",
                 ],
             ))
@@ -1013,6 +1018,17 @@ mod processes {
         assert_eq!(exit.reason, ExitReason::Exited, "{exit:?}");
         assert_eq!(exit.code, Some(0), "{exit:?}");
 
+        // `eof` is the pipes' answer, so the log is only final once both pumps have ended: reading to
+        // the end, from a cursor that is already past the gap, is what makes the page below the whole of
+        // what the cap kept.
+        let mut cursor = 0;
+        loop {
+            let page = session.read(cursor, 1 << 20).await.unwrap();
+            cursor = page.next_seq;
+            if page.eof {
+                break;
+            }
+        }
         let page = session.read(0, 1 << 20).await.unwrap();
         assert!(page.eof, "{page:?}");
         let Some(dropped) = page.dropped_before else {
@@ -1030,8 +1046,8 @@ mod processes {
         );
         let held: usize = page.chunks.iter().map(|chunk| chunk.bytes.len()).sum();
         assert!(
-            held <= 4096,
-            "the log kept {held} bytes under a 4096-byte cap: {page:?}"
+            held <= 16 * 1024,
+            "the log kept {held} bytes under a 16384-byte cap: {page:?}"
         );
         assert!(
             page.next_seq > dropped,
@@ -1044,15 +1060,38 @@ mod processes {
     async fn an_undeclared_cap_leaves_the_host_default_in_place() {
         // A cap nobody declared is not a cap of zero and not unlimited: the host keeps its own bound, so
         // a command that prints past it is still bounded by the host rather than by the caller's memory.
+        //
+        // `eof` is the pipes' answer rather than the child's: a child exits before its pumps have drained
+        // what is already in the pipe, so one read taken the moment `wait` returns can still find both
+        // streams open. Reading until `eof` is what makes the whole output what this test judges.
         let manager = open().await;
         let session = manager
             .start(spec("ordinary", &["/bin/echo", "hello"]))
             .await
             .unwrap();
         session.wait().await.unwrap();
-        let page = session.read(0, 1 << 20).await.unwrap();
-        assert_eq!(page.dropped_before, None, "{page:?}");
-        assert!(page.eof, "{page:?}");
+
+        let mut chunks: Vec<OutputChunk> = Vec::new();
+        let mut cursor = 0;
+        loop {
+            let page = session.read(cursor, 1 << 20).await.unwrap();
+            // The default is one MiB, which nothing `echo` says can fill: a page that named a gap would
+            // be a cap the caller never declared standing where the host's own bound does not.
+            assert_eq!(
+                page.dropped_before, None,
+                "the host's default cap dropped output: {page:?}"
+            );
+            cursor = page.next_seq;
+            chunks.extend(page.chunks);
+            if page.eof {
+                break;
+            }
+        }
+        assert_eq!(
+            text(&chunks, SessionStream::Stdout),
+            b"hello\n".to_vec(),
+            "the default cap lost nothing the child wrote"
+        );
         manager.close().await.unwrap();
     }
 
