@@ -126,7 +126,7 @@ impl Log {
             self.first_seq = dropped.seq + 1;
         }
         let dropped = before.saturating_sub(self.bytes);
-        (dropped > 0).then(|| (dropped as u64, self.bytes as u64, self.cap as u64))
+        (dropped > 0).then_some((dropped as u64, self.bytes as u64, self.cap as u64))
     }
 
     /// Say that one stream has ended.
