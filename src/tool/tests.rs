@@ -1020,14 +1020,17 @@ async fn a_static_source_answers_on_refresh_and_not_before() {
 async fn a_tool_the_index_found_runs_under_the_name_it_answered_with() {
     // The join a caller makes and this crate does not: `definitions()` feeds the index, and a name it
     // answers with is a name `call` accepts. Both halves are asserted, because an index that ranked a
-    // catalogue the registry does not serve would still pass a test about ranking alone.
+    // catalogue the registry does not serve would still pass a test about ranking alone. The index is
+    // boxed because that is how an application holds one — behind the trait, so the store can be
+    // swapped without the caller changing — which is also what keeps the trait object-safe.
     let mut registry = Registry::new();
     registry.extend([
         says("deploy", "shipped") as Arc<dyn Tool>,
         says("rollback", "reverted"),
     ]);
 
-    let found = Lexical::new()
+    let index: Box<dyn ToolIndex> = Box::new(Lexical::new());
+    let found = index
         .search(Query::new("deploy"), &registry.definitions())
         .unwrap();
     assert_eq!(found, [tool_name("deploy")]);

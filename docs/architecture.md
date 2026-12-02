@@ -483,11 +483,12 @@ A catalogue that outgrows a prompt has to be searchable, and `ToolIndex` is the 
 decision — a lexical ranker, an embedding store, a hand-written allow-list — for the reason a skill
 catalogue's is: two stores answering one question under one trait must not each claim to be the answer.
 The crate ships one, `Lexical`: Okapi BM25 over the name and the description, rebuilt from the slice it
-is handed on every call. Stateless on purpose — an index that cached the catalogue would keep answering
-with tools that are no longer served and nothing would say so, which is the same failure the snapshot
-above exists to prevent; an application that wants the cache owns its invalidation and implements the
-trait. The registry gains no `search` of its own, because the index is derived from `definitions()` and
-the caller is the one who knows when the prompt's tool list changed.
+is handed on every call. It holds nothing, so it adds no staleness of its own — an answer is a pure
+function of the definitions it was given — and equally it cannot tell whether that slice is still the
+one being served; a cache would keep answering with tools that are no longer there, which is the
+failure the snapshot above exists to prevent, and an application that wants one owns its invalidation
+and implements the trait. The registry gains no `search` of its own, because the index is derived from
+`definitions()` and the caller is the one who knows when the prompt's tool list changed.
 
 An empty query answers with every tool in name order — the order `definitions()` is already in — so
 "show me what there is" and "find me something" cannot disagree, and a limit and an offset apply to

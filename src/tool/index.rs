@@ -17,10 +17,10 @@ use crate::search::{Bm25, Document, Query};
 
 /// Something that answers "which tools match this".
 ///
-/// The definitions are a parameter rather than a field: an index that held them would be a second copy
-/// of the catalogue, and the two would disagree the first time a caller refreshed without rebuilding
-/// it. A store with its own idea of where the catalogue lives ignores the parameter; one that ranks
-/// text it is handed uses it.
+/// The definitions are a parameter because a ranker can only answer about the slice it is given: the
+/// caller owns what is current and hands one catalogue over per call, so the question and the corpus
+/// arrive together. A store that keeps its own corpus — an embedding service, an allow-list — is
+/// allowed to ignore the parameter, and is then the one responsible for what it serves.
 pub trait ToolIndex: Send + Sync {
     /// The tools matching a query, in the order they should be presented, at most `query.limit` of them
     /// when one is given, after skipping `query.offset`.
@@ -39,12 +39,22 @@ pub trait ToolIndex: Send + Sync {
 
 /// The index this crate ships: a lexical rank, by [`Bm25`], over a tool's name and its description.
 ///
-/// Stateless. The ranker is built from the slice on every call, which costs a rebuild per query and is
-/// the reason a stale catalogue cannot outlive a [`Registry::refresh`](super::Registry::refresh) — a
-/// cached copy would keep answering with tools that are no longer served, and nothing here would say
-/// so. `benches/tool.rs` measures the build row so the cost is a number rather than a footnote. An
-/// application that wants the cache, an embedding store or an allow-list implements [`ToolIndex`]
-/// itself; there is nothing on this one to configure.
+/// Stateless: it holds nothing. The ranker is built from the slice handed to each call, so an answer is
+/// a pure function of the definitions the caller passed. That means this index adds no staleness of its
+/// own — and also that it cannot tell whether the slice it was given is still the one being served:
+/// keeping `definitions()` across a [`Registry::refresh`](super::Registry::refresh) is the caller's
+/// decision, and the answer then describes the catalogue that slice holds rather than the one being
+/// served. `benches/tool.rs` measures the rebuild, which is what a pure function per query costs. An
+/// application that wants a cache, an embedding store or an allow-list implements [`ToolIndex`] itself;
+/// there is nothing on this one to configure.
+///
+/// # What a caller can observe
+///
+/// A tie is broken by the slice: the ranked path keeps the order the definitions arrived in, while an
+/// empty query sorts by name, so a caller that assembles its own slice gets a different tie order from
+/// the two paths. And two definitions with one name come back twice — nothing here deduplicates,
+/// because the slice is the caller's to keep unique. `definitions()` cannot produce such a pair, since
+/// it is a map keyed by name.
 ///
 /// # What is indexed, and what is not
 ///
@@ -129,13 +139,10 @@ mod tests {
     #[test]
     fn a_tool_found_by_its_name_outranks_one_found_by_its_description() {
         // The rule the whole weighting exists for: someone who typed a name meant the name. Both
-        // descriptions are one term, so the two documents normalise identically and only the name's
-        // weight separates them — with the weight gone this fixture is an exact tie, declared order
-        // wins, and the answer starts with `archive`.
-        let tools = [
-            tool("archive", "review"),
-            tool("review", "Check a diff against the house rules"),
-        ];
+        // descriptions are one term and both names are one term, so the two documents normalise
+        // identically and only the name's weight separates them — with the weight gone this fixture is
+        // an exact tie, declared order wins, and the answer starts with `archive`.
+        let tools = [tool("archive", "review"), tool("review", "diffs")];
         assert_eq!(
             searched(Query::new("review"), &tools),
             ["review", "archive"]
@@ -200,10 +207,28 @@ mod tests {
             ["aaa"],
             "offset skips into the ranked page, not into the name order"
         );
+        assert!(
+            searched(Query::new("kubernetes").limit(0), &tools).is_empty(),
+            "zero is none of them on the ranked path too, not unlimited"
+        );
         assert_eq!(
             searched(Query::all().offset(1).limit(1), &tools),
             ["kubernetes"],
             "and an empty query pages its own order"
+        );
+    }
+
+    #[test]
+    fn a_tool_with_no_description_is_still_found_by_its_name() {
+        // The limit case of the description the type's doc contemplates: a definition with the least
+        // text there is. It is found by its name, and an empty description is not a wildcard — a term
+        // that only the other tool's description carries does not reach it.
+        let tools = [tool("deploy", ""), tool("report", "Write a report")];
+        assert_eq!(searched(Query::new("deploy"), &tools), ["deploy"]);
+        assert_eq!(
+            searched(Query::new("report"), &tools),
+            ["report"],
+            "the empty description matches nothing, not everything"
         );
     }
 

@@ -49,15 +49,19 @@ caller has to act on is named with the shape it changed.
   of them after skipping `query.offset` — and what matching means is the implementation's decision,
   for the reason `SkillIndex` gives: two stores answering one question under one trait must not each
   claim to be the answer. The crate ships one, `tool::Lexical`: Okapi BM25 over a tool's name and its
-  description, rebuilt from the slice it is handed on every call. Stateless on purpose, so a stale
-  catalogue cannot outlive a `Registry::refresh`; an application that wants a cached index or an
-  embedding store implements the trait. Argument names are deliberately **not** indexed: they are the
+  description, rebuilt from the slice it is handed on every call. It holds nothing, so an answer is a
+  pure function of the definitions the caller passed and the index adds no staleness of its own — and
+  equally, it cannot tell whether that slice is the one still being served: keeping `definitions()`
+  across a `Registry::refresh` is the caller's decision, and the answer then describes the catalogue
+  that slice holds. An application that wants a cached index or an embedding store implements the
+  trait. Argument names are deliberately **not** indexed: they are the
   most repeated tokens in a tool catalogue, so they widen every document without separating any two of
   them, and a tool's contract is its description. An empty query answers with every tool in name
   order, so "show me what there is" and "find me something" cannot disagree, and a query that matches
   nothing is an empty list rather than the whole catalogue. `Registry` gains no `search` of its own:
   the index is derived from `definitions()`, and the caller decides when to rebuild. `benches/tool.rs`
-  measures what the per-call build costs, which is the price of that statelessness.
+  measures both halves of the per-query cost: the rebuild, and the `definitions()` clone that the
+  documented path pays and the index itself never sees.
 
 ### Fixed
 

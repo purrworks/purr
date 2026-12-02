@@ -8,14 +8,21 @@
 //!
 //! The rows are not independent, and the subtractions are the content:
 //!
-//! - `build` is `search::Bm25::new` over every definition. `tool::Lexical` is **stateless**, so every
-//!   search row pays it: the index is rebuilt from the slice the call was handed. That is not an
-//!   implementation detail waiting to be optimised away — it is what stops a stale catalogue outliving
-//!   a `Registry::refresh` — so the row is here to be read and paid rather than skipped. `search −
-//!   build` is the rank plus the clone of the matches, which is the part a cached index would still pay.
+//! - `build` is `search::Bm25::new` over every definition. `tool::Lexical` holds nothing, so every
+//!   search row pays it: the index is rebuilt from the slice the call was handed. That is the shape of a
+//!   ranker that cannot serve a catalogue it was not given — it adds no staleness of its own, and it
+//!   also cannot tell whether the slice is current — so the row is here to be read and paid rather than
+//!   skipped. `search − build` is the rank plus the clone of the matches, which is the part a cached
+//!   index would still pay.
+//! - `clone` is the other half of the per-query cost, and the search row cannot show it: the documented
+//!   path is `Registry::definitions()` → index, and `definitions()` deep-clones every definition — a
+//!   `String` description and a `serde_json::Value` schema — on every call, while the search row is
+//!   handed `&tools`. A caller that clones once and searches many times pays this once; one that calls
+//!   `definitions()` per query pays it per query.
 //! - the query is two words, `project documents`. `documents` is in every description, so its document
-//!   frequency is `N` and its inverse document frequency is at its smallest; `project` is one of eight
-//!   categories, so the query matches an eighth of the catalogue rather than one tool or all of it.
+//!   frequency is `N` and its inverse document frequency is at its smallest; `project` is in none of
+//!   them, so it contributes nothing. The row ranks the whole catalogue — the most expensive query shape
+//!   rather than a selective one.
 //!
 //! Numbers belong in a pull request, not in this file: a benchmark measures the machine it runs on.
 
@@ -93,6 +100,10 @@ fn main() {
         report(
             &format!("build the index, {size} tools"),
             time(50, || Bm25::new(documents.iter().copied())),
+        );
+        report(
+            &format!("clone the definitions, {size} tools"),
+            time(50, || tools.clone()),
         );
         report(
             &format!("search two words, {size} tools"),
