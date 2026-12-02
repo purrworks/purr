@@ -121,7 +121,10 @@ impl crate::sandbox::Session for Session {
     }
 }
 
-#[cfg(test)]
+// The gate is on the module rather than on the test, because the only test here spawns a program Unix
+// has: a `#[cfg(test)]` module whose every item is gated leaves its imports and its `expect` unused
+// where they are compiled out, and this crate denies that warning.
+#[cfg(all(test, unix))]
 mod tests {
     #![expect(
         clippy::unwrap_used,
@@ -135,7 +138,6 @@ mod tests {
     use super::*;
     use crate::sandbox::Session as _;
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_close_waits_for_an_input_a_write_still_holds() {
         // The guard is taken here rather than left to a write parked in a full pipe, because that
