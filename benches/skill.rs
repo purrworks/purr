@@ -34,8 +34,9 @@ use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use purr_kit::search::Query;
+use purr_kit::skill::SkillIndex;
 use purr_kit::skill::index::{Directory, Live};
-use purr_kit::skill::{Query, SkillIndex};
 
 /// A directory that removes itself.
 struct Root(PathBuf);

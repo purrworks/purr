@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::error::Result;
+use crate::search::Query;
 
 fn skill(name: &str, directory: &str) -> Skill {
     Skill::new(
