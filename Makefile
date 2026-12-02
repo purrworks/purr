@@ -80,8 +80,9 @@ test:
 # Not part of `ci`: a benchmark measures the machine it runs on, and a gate that failed on a
 # busy runner would be a gate nobody trusted. Run it when a change touches the catalogue.
 bench:
-	cargo bench --features skill-directory
-	cargo bench --features sandbox-local
+	cargo bench --bench tool
+	cargo bench --features skill-directory --bench skill
+	cargo bench --features sandbox-local --bench log
 
 doc:
 	cargo doc --no-deps --no-default-features

@@ -105,6 +105,10 @@ unwrap_used = "deny"
 expect_used = "warn"
 
 [[bench]]
+name = "tool"
+harness = false
+
+[[bench]]
 name = "skill"
 harness = false
 required-features = ["skill-directory"]

@@ -9,7 +9,7 @@
 //! | [`message`] | Messages, their parts, and the tool definitions that ride beside them. |
 //! | [`inference`] | Model identity, capabilities, the call shapes, the driver traits, and what a call cost. |
 //! | [`inference::driver`] | Vendors, over a network, with one credential shape, one configuration shape, one model-reference rule, one URL-joining rule and one transport rule shared above them. Two ship: `openai` and `anthropic`, each behind its own feature. |
-//! | [`tool`] | Tool definitions in execution, the capabilities a tool declares, and a registry that can be refreshed from sources. |
+//! | [`tool`] | Tool definitions in execution, the capabilities a tool declares, a registry that can be refreshed from sources, and an index over what it serves. |
 //! | [`sandbox`] | Four independent boundary dimensions, and what a backend can enforce. |
 //! | `sandbox::host` | Platforms, behind `sandbox-local`. One ships: `local`, which starts a real process, gives it an allow-listed environment, and confines nothing — and declares that rather than pretending. A host says what it can enforce and how its confinement wraps the argv; one supervisor above it supplies the process, its pipes, its log by cursor, its exit and its lifecycle. |
 //! | [`search`] | A question, a document, and Okapi BM25 over a name and a description. |

@@ -82,6 +82,7 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
              Backend · Sandbox
              host/    Local              本机的一个进程，不限制任何东西
 tool         Tool · ToolMeta · Registry · Binding
+             ToolIndex · Lexical
              Capability · CapSet · CapView · Allow
              Source · Static · Refresh · SourceStatus
              Listing · SourceFailure
@@ -124,9 +125,14 @@ error ← message ← inference ← tool
 文本的程序不需要注册表。
 
 `search` 在所有模块之下，并且不依赖任何东西：它只给文本排序，不知道这段文本描述的是什么。
-`skill` 把自己的名字和描述借进一个 `Document`，用它给目录册排序；将来一个给工具的名字和参数
-排序的工具索引也照同样的方式借用——这就是排序器是一个独立模块、而不是 `skill/index/` 的私有细节
-的原因。它同时在两者之下，`tool` 才不必为了一个排序去依赖 `skill`。
+`skill` 把自己的名字和描述借进一个 `Document`，用它给目录册排序；`tool::Lexical` 用同样的方式
+借进工具的名字和描述——这就是排序器是一个独立模块、而不是 `skill/index/` 的私有细节的原因。
+它同时在两者之下，`tool` 才不必为了一个排序去依赖 `skill`。
+
+工具索引排序的是名字和描述，**不**是工具接受的参数。参数名是工具目录里重复最多的词——`id`、
+`limit`、`query`、`name`——索引它们会撑大每个文档，却分不开任意两个工具，而一个工具的契约就是它的
+描述。这是一项选择，而不是文本本身的属性；它放弃的召回率写在代码说它的地方：能被找到的描述，才是
+查询能落到的东西。
 
 ## 类型放哪
 
@@ -365,6 +371,20 @@ registry，因为 refresh 是拿正在刷新的那个 registry 自己的 source 
 source 永远赢过 `register` 登记的工具，两者谁先加进来都一样；调用方若想让某个名字由别人来答，就在那
 个 source 的 `list` 里把它过滤掉。一个换了手的名字会同时出现在 `removed` 和 `added` 里，因为变的是谁
 在回答这个名字。
+
+当目录大到放不进 prompt，它就必须可搜索，而 `ToolIndex` 就是那个 seam：`search` 收下一个 `Query`
+和这批定义，回答一串名字。什么算“匹配”是实现的决定——词法排序、向量库、手写的白名单——理由和技能
+目录册那条一样：两个 store 用同一个 trait 回答同一个问题，不能各自宣称自己才是唯一的答案。这个 crate
+带一个实现：`Lexical`，用 Okapi BM25 给名字和描述排序，每次调用都拿手上这切片重建。它什么都不留，所以
+它本身不增加任何过期——一次回答只是这批定义的一个纯函数——同样地，它也分不出手上这份切片是不是当前
+正在提供的那一份；一份缓存会继续回答已经不在的工具，这正是上面那份快照存在的理由，想要缓存的应用程序
+自己负责失效、自己去实现这个 trait。registry 不新增 `search`，因为索引是从 `definitions()` 派生出来的，
+而 prompt 里的工具列表什么时候变了，只有调用方知道。
+
+空查询按名字顺序回答全部工具——也就是 `definitions()` 本来就有的顺序——所以“看看都有什么”和“帮我找
+个东西”不会互相矛盾，limit 和 offset 作用在这个顺序上，而不是另一个顺序。什么都匹配不上的查询返回
+空列表，而不是整份目录；靠名字被找到的工具排在靠描述被找到的前面，因为名字是调用方打的字，描述是
+第二眼才读的。
 
 ## 稳定性
 

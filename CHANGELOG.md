@@ -44,6 +44,25 @@ caller has to act on is named with the shape it changed.
   else cannot be given. There is no retry, timer or listener here; the schedule of a refresh is the
   application's, and a reconnect belongs to the transport below a source.
 
+- `tool`: an index over what a registry serves. `ToolIndex` is the seam — `search` takes a `Query` and
+  the definitions and answers with names, in the order they should be presented, at most `query.limit`
+  of them after skipping `query.offset` — and what matching means is the implementation's decision,
+  for the reason `SkillIndex` gives: two stores answering one question under one trait must not each
+  claim to be the answer. The crate ships one, `tool::Lexical`: Okapi BM25 over a tool's name and its
+  description, rebuilt from the slice it is handed on every call. It holds nothing, so an answer is a
+  pure function of the definitions the caller passed and the index adds no staleness of its own — and
+  equally, it cannot tell whether that slice is the one still being served: keeping `definitions()`
+  across a `Registry::refresh` is the caller's decision, and the answer then describes the catalogue
+  that slice holds. An application that wants a cached index or an embedding store implements the
+  trait. Argument names are deliberately **not** indexed: they are the
+  most repeated tokens in a tool catalogue, so they widen every document without separating any two of
+  them, and a tool's contract is its description. An empty query answers with every tool in name
+  order, so "show me what there is" and "find me something" cannot disagree, and a query that matches
+  nothing is an empty list rather than the whole catalogue. `Registry` gains no `search` of its own:
+  the index is derived from `definitions()`, and the caller decides when to rebuild. `benches/tool.rs`
+  measures both halves of the per-query cost: the rebuild, and the `definitions()` clone that the
+  documented path pays and the index itself never sees.
+
 ### Fixed
 
 - `sandbox::host::local`: `Session::close` answers `Ok` for a session whose input a write holds. It
@@ -71,8 +90,8 @@ caller has to act on is named with the shape it changed.
   caller must change its `use` — `use purr_kit::search::Query;` — and no second spelling exists to
   keep working by accident. The engine takes a borrowed `search::Document` — a name and a description
   — rather than a `&[Skill]`, which is the one shape change: it no longer knows what a skill is, so a
-  tool index that ranks a name and the arguments a tool takes can use it without `tool` depending on
-  `skill`. `skill::index::Directory` builds the document from a skill, and ranks exactly what it
+  tool index that ranks a name and a description uses it without `tool` depending on `skill`.
+  `skill::index::Directory` builds the document from a skill, and ranks exactly what it
   ranked before: same weights, same prefix rule, same CJK tokenisation, same order on a tie. The
   module needs nothing but `std`, so it is not behind a feature and the engine's tests now run in every
   build rather than only under `skill-directory` — the core test count rises by fourteen and the
