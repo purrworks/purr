@@ -90,7 +90,7 @@ sandbox      Confine · Enforcement · ExecOptions · SessionExit
              host/    Local              a process on this machine, confined by nothing
 tool         Tool · ToolMeta · Registry · Binding
              ToolIndex · Lexical
-             Capability · CapSet · CapView · Allow
+             Capability · CapabilitySlot · CapSet · CapView · Allow · Unsatisfied
              Source · Static · Refresh · SourceStatus
              Listing · SourceFailure
              mcp/     Mcp               an MCP server, reached as a source of tools
@@ -503,17 +503,34 @@ told about a gap it does not have.
 
 ## Tools
 
-A capability is a name and a value. The name is what a tool declares; the value is
-the object behind it. purr-kit ships **none**: which capabilities exist is the
-application's decision, because a capability is a handle into the application's own
-world, and a crate that listed them would be inventing an inventory it cannot see.
-An application adds one by implementing `Capability` for the trait it defines, and
-that is the whole of it.
+A capability is a name **and** a type. The name is what a tool declares and what a
+set is keyed by; the type is the one the application implemented `Capability` for, and
+it is half of the declaration rather than something recovered when the value is read.
+Both travel in one `CapabilitySlot`, so a tool states the type it reads instead of a
+string that has to match one, and an assembly can tell "nothing is provided under that
+name" from "that name is provided by another type". The type is what makes the second
+answer possible at all: a name alone cannot say which type holds it, and the failure
+that costs is a tool refused at call time for a capability the set says it has.
+purr-kit ships **none** of these types: which
+capabilities exist is the application's decision, because a capability is a handle into
+the application's own world, and a crate that listed them would be inventing an
+inventory it cannot see. An application adds one by implementing `Capability` for the
+trait it defines, and that is the whole of it — the slot comes from that impl, so the
+name is written once and a declaration cannot spell it differently.
 
-A tool declares the names it needs and receives exactly those. The mechanism is the
+A slot is a `const`: `Capability::SLOT` is `CapabilitySlot::of::<Self>()`, and
+`needs()` answers with a borrowed slice of them, so declaring a capability allocates
+nothing and a tool with no needs writes nothing at all. Identity is `TypeId`, compared
+exactly, reached through a function that returns it because `TypeId::of` is not a
+`const fn` on the toolchain this crate promises.
+
+A tool declares the slots it needs and receives exactly those. The mechanism is the
 type rather than a check: the binding handed to a tool is narrowed to the names
 that tool declared, so an undeclared capability is absent from its view — an error
-that names the gap — instead of a value that happened to be assembled nearby.
+that names the gap — instead of a value that happened to be assembled nearby. A name
+that is carried by another type is refused at assembly, and the error names both types:
+that is a wrong provider rather than a missing one, and a message that called it absent
+would send a reader looking for something they had already written.
 
 The set owns and the binding borrows. `CapSet` holds one `Arc` per name, and the
 binding handed to a tool holds references into that map, so a capability cannot be
@@ -522,12 +539,23 @@ kept past the call that granted it; a tool that needs one across calls clones th
 becoming a handle nobody can close: the thing that closes it is the caller
 dropping the set, and there is nothing to leak in between.
 
-A tool that declared a capability the caller did not provide is refused by name
-before it runs, rather than being handed an empty binding and answering as though
-the capability were merely empty. A process capability is still missing, because
-the sandbox has no tool-facing handle yet, so a tool running a command is deferred
-rather than ruled out — and an application that decides otherwise writes that
-capability itself, which is now a thing it can do.
+A tool whose declared capability the caller cannot serve is refused before it runs,
+rather than being handed an empty binding and answering as though the capability were
+merely empty. `CapSet::unsatisfied` is the same fact at assembly — it is what
+`Registry::unsatisfied` counts — and it keeps the three cases apart in one list: nothing
+was provided under the name, another type carries it, or this call did not declare it.
+
+One value per name is what makes the name a key, so `CapSet::provide` with another type
+under a name stays an insert — the later value wins — and that is not the silence it
+used to be. The set never describes a value it does not hold: every tool that declared
+the replaced type is refused, with the type that holds the name in the message. A
+`provide` that could fail would put a `?` on every assembly line to report what the
+caller did on that line, and would leave the set holding a second value under one key,
+which is the state the name exists to rule out.
+
+A process capability is still missing, because the sandbox has no tool-facing handle
+yet, so a tool running a command is deferred rather than ruled out — and an application
+that decides otherwise writes that capability itself, which is now a thing it can do.
 
 Running tools is the application's job, and `Registry` is what it runs them with: `call` for one
 call, `call_batch` for the calls a model returned together. The batch is sequential and answers in

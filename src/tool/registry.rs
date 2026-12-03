@@ -36,7 +36,7 @@ use crate::message::{Content, ToolArguments, ToolCall, ToolDefinition, ToolName,
 use crate::tracing::{Marked, Span, event, span};
 
 use super::binding::Binding;
-use super::capability::{Allow, CapSet, CapView};
+use super::capability::{Allow, CapSet, CapView, CapabilitySlot};
 use super::refresh::{Listing, Refresh, SourceFailure, SourceStatus};
 use super::source::Source;
 
@@ -62,13 +62,17 @@ pub trait Tool: Send + Sync {
     /// What the model is told it accepts.
     fn definition(&self) -> ToolDefinition;
 
-    /// The capabilities it will read, by name. Declaring nothing is what makes a tool testable with
+    /// The capabilities it will read, by slot. Declaring nothing is what makes a tool testable with
     /// no scaffolding at all.
+    ///
+    /// A slot is a name **and** the type that declared it, so a tool states the type it reads and not a
+    /// string that has to match one: a set that carries the name under another type is refused at
+    /// assembly rather than at the downcast, and the error says which type is there.
     ///
     /// A tool that a [`Source`] lists must declare nothing, because a capability is a handle into this
     /// process and a tool that answers from somewhere else cannot be given one: the registry refuses
     /// such a listing rather than narrowing the handle — see [`Source::list`].
-    fn needs(&self) -> &'static [&'static str] {
+    fn needs(&self) -> &'static [CapabilitySlot] {
         &[]
     }
 
@@ -259,14 +263,16 @@ impl Registry {
     /// The tools whose declared needs the set cannot satisfy.
     ///
     /// The construction-time check: a caller compares this with what it assembled, so a deployment gap
-    /// is reported once rather than discovered by a model whose call failed for no visible reason. The
-    /// tools counted are the ones serving, which is what a call can reach.
+    /// is reported once rather than discovered by a model whose call failed for no visible reason. A
+    /// capability the set carries under another type is one of these — the tool cannot be served, and
+    /// [`CapSet::unsatisfied`] says which type holds the name. The tools counted are the ones serving,
+    /// which is what a call can reach.
     #[must_use]
     pub fn unsatisfied(&self, capabilities: &CapSet) -> Vec<ToolName> {
         let snapshot = self.snapshot();
         serving(&self.local, &snapshot)
             .into_iter()
-            .filter(|(_, (_, tool))| !capabilities.missing(tool.needs()).is_empty())
+            .filter(|(_, (_, tool))| !capabilities.unsatisfied(tool.needs()).is_empty())
             .map(|(name, _)| name)
             .collect()
     }
@@ -358,19 +364,20 @@ impl Registry {
         })?;
 
         // A tool that declared a capability the caller does not carry is a gap in the assembly. Handing
-        // it a binding anyway would let it answer as though the capability were merely empty.
-        let absent: Vec<&str> = tool
-            .needs()
-            .iter()
-            .copied()
-            .filter(|needed| !capabilities.has(needed))
-            .collect();
-        if !absent.is_empty() {
+        // it a binding anyway would let it answer as though the capability were merely empty. The list
+        // says which kind of gap each one is: a capability nothing was provided under, a capability this
+        // caller did not declare, and a name provided by another type are not the same fact.
+        let unmet = capabilities.unsatisfied(tool.needs());
+        if !unmet.is_empty() {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 format!(
-                    "{name} needs {}, which this caller does not provide",
-                    absent.join(", ")
+                    "{name} needs {}, which this caller cannot serve",
+                    unmet
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ),
             )
             .at("tool"));
@@ -546,7 +553,11 @@ fn declared_nothing(tools: &[Arc<dyn Tool>]) -> Result<()> {
                     "{} declares {}, and a tool a source lists cannot be given a capability: a \
                      capability is a handle into this process",
                     tool.definition().name,
-                    needs.join(", ")
+                    needs
+                        .iter()
+                        .map(CapabilitySlot::name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ),
             )
             .at("tool"));

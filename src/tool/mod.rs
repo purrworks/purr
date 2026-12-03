@@ -36,7 +36,7 @@ mod source;
 mod tests;
 
 pub use binding::Binding;
-pub use capability::{Allow, CapSet, CapView, Capability};
+pub use capability::{Allow, CapSet, CapView, Capability, CapabilitySlot, Unsatisfied};
 pub use describe::Described;
 pub use index::{Lexical, ToolIndex};
 #[cfg(feature = "mcp")]
