@@ -107,6 +107,15 @@ status codes. Adding a `kind` variant is a vocabulary change, so change the voca
   now instead of the one that would be convenient.
 - **Editing the gate itself**: `Makefile`, `deny.toml`, `Cargo.toml` `[lints]`, `.github/`.
 
+## The compiler decides what the toolchain has
+
+An API you are not certain about is settled with a repro before it is designed around, not after it is
+written: a five-line file compiled with `rustc +$(MSRV)` (the version `make msrv` uses) answers it, and a
+stability attribute read in the standard library's source does not. Two proposals in this repository's
+history rested on "that is a `const fn`" — one of them twice — and the pinned toolchain rejected both;
+the compiler found them, review found neither. The same applies to a feature flag, a macro form or a
+lint name: if the plan depends on it, one command decides it first.
+
 ## Never
 
 - **Never make the gate pass by weakening it.** No deleting or `#[ignore]`-ing a test, no relaxing a
