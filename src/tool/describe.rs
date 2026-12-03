@@ -15,6 +15,7 @@ use crate::error::Result;
 use crate::message::{Content, ToolArguments, ToolDefinition};
 
 use super::binding::Binding;
+use super::capability::CapabilitySlot;
 use super::registry::{Tool, ToolMeta};
 
 /// A tool with a description of the caller's choosing.
@@ -71,7 +72,7 @@ impl Tool for Described {
         }
     }
 
-    fn needs(&self) -> &'static [&'static str] {
+    fn needs(&self) -> &'static [CapabilitySlot] {
         self.inner.needs()
     }
 
@@ -99,7 +100,7 @@ mod tests {
 
     use super::*;
     use crate::message::ToolName;
-    use crate::tool::CapSet;
+    use crate::tool::{CapSet, Capability};
 
     /// An inner tool that answers with a fixed text and records how it was called.
     ///
@@ -107,10 +108,17 @@ mod tests {
     /// can compare against — so "only the description changed" is an assertion rather than a
     /// coincidence.
     struct Inner {
-        needs: &'static [&'static str],
+        needs: &'static [CapabilitySlot],
         meta: ToolMeta,
         calls: AtomicU32,
         bound: AtomicBool,
+    }
+
+    /// A capability for these tests: what a wrapper has to forward is a slot, not a name.
+    trait Index: Send + Sync {}
+
+    impl Capability for dyn Index {
+        const NAME: &'static str = "test/index";
     }
 
     impl Inner {
@@ -138,7 +146,7 @@ mod tests {
             }
         }
 
-        fn needs(&self) -> &'static [&'static str] {
+        fn needs(&self) -> &'static [CapabilitySlot] {
             self.needs
         }
 
@@ -188,13 +196,13 @@ mod tests {
     #[test]
     fn the_declared_needs_are_the_inner_tools() {
         let inner = Arc::new(Inner {
-            needs: &["test/ledger"],
+            needs: &[<dyn Index as Capability>::SLOT],
             ..Inner::new()
         });
 
         assert_eq!(
             wrapped(&inner).needs(),
-            ["test/ledger"],
+            [<dyn Index as Capability>::SLOT],
             "a wrapper declares what the tool it wraps declares, or the registry narrows the wrong set"
         );
     }

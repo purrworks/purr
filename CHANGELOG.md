@@ -133,6 +133,51 @@ caller has to act on is named with the shape it changed.
 
 ### Changed
 
+- `tool`: a capability is a name **and a type**, and both are declared. `CapabilitySlot` is the value
+  that carries the pair — `CapabilitySlot::of::<T>()`, a `const fn` that takes the name from
+  `Capability::NAME` and the identity from the type — and `Capability::SLOT` is that slot for the
+  implementing type, defaulted so an impl still writes only `NAME`. `Tool::needs` returns
+  `&'static [CapabilitySlot]`, so a tool declares the type it reads rather than a string that has to
+  match one:
+
+  ```rust
+  fn needs(&self) -> &'static [CapabilitySlot] {
+      &[<dyn Ledger as Capability>::SLOT]
+  }
+  ```
+
+  The failure this closes is a lie the old shape could not avoid. A tool that needs `dyn A` while the
+  application provided `dyn B` under the same name passed `CapSet::missing`, passed `CapView::has`,
+  passed the narrowing, and then failed in `Binding::get::<dyn A>()` with "this call does not carry the
+  A capability" — false, because the call did carry that name. Identity is `TypeId`, so it is refused
+  at assembly now, and the error names both types: it is a wrong provider rather than a missing one.
+  `TypeId` is reached through a function rather than written into the constant, because `TypeId::of` is
+  not a `const fn` on the promised MSRV 1.90; the slot stays a `const` and a slot list allocates
+  nothing.
+
+  Breaking, and what a caller changes:
+
+  - `Tool::needs` returns `&'static [CapabilitySlot]` instead of `&'static [&'static str]`.
+  - `CapSet::has` and `CapView::has` take a `CapabilitySlot` instead of a `&str`. A name is no longer
+    an answerable question: two types can declare one name, and asking by name is what used to lie.
+  - `CapSet::missing` is now `CapSet::unsatisfied` and returns `Vec<Unsatisfied>` — one entry per slot
+    the set cannot serve, saying whether nothing is provided under the name or another type carries it.
+    `Unsatisfied` is new, and its `Display` is the clause a report joins.
+  - `CapView::unsatisfied` is the same list for a view, so a call says which of the two it hit.
+  - `Allow::of` takes `&[CapabilitySlot]`; `Allow::permits` still takes a name. Narrowing is about
+    which names a call may see, and the type is settled by the slot lookup and `get`'s downcast — a
+    slot list here would be a second notion of equality to keep in step with that one.
+  - `Registry::unsatisfied` keeps its signature and now also reports a tool whose declared capability
+    the set carries under another type.
+  - `Capability` gains `SLOT`; an impl that declares only `NAME` compiles unchanged.
+
+  `CapSet::provide` stays infallible and stays keyed by name, so two providers of one name remain an
+  insert with the later value winning. What is gone is the silence: a tool that declared the replaced
+  type is refused at assembly with the type that holds the name in the message, and the set never
+  describes a value it does not hold. A `Result` there would put a `?` on every assembly line to report
+  what the caller did on that line, and would allow two values under one key, which is the state the
+  name exists to rule out.
+
 - The two vendor drivers and the MCP source are built on `reqwest` 0.13. 0.13 renamed its TLS
   features — `rustls-tls-native-roots` is now `rustls` — and `rustls` there expands to rustls with
   **aws-lc-rs**, a C and CMake build that every consumer's machine would then need a toolchain for.

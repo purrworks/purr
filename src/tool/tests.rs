@@ -22,6 +22,25 @@ impl Capability for dyn Ledger {
     const NAME: &'static str = "test/ledger";
 }
 
+/// A second capability declaring the name [`Ledger`] already declared, on purpose: the pair is what a
+/// slot exists to tell apart.
+trait Journal: Send + Sync {}
+
+impl Capability for dyn Journal {
+    const NAME: &'static str = "test/ledger";
+}
+
+struct Paper;
+
+impl Journal for Paper {}
+
+/// A capability nothing here provides, so a lookup has a name to miss.
+trait Notes: Send + Sync {}
+
+impl Capability for dyn Notes {
+    const NAME: &'static str = "test/notes";
+}
+
 struct Notebook(u32);
 
 impl Ledger for Notebook {
@@ -81,8 +100,8 @@ impl Tool for Needy {
         definition("needy")
     }
 
-    fn needs(&self) -> &'static [&'static str] {
-        &[<dyn Ledger as Capability>::NAME]
+    fn needs(&self) -> &'static [CapabilitySlot] {
+        &[<dyn Ledger as Capability>::SLOT]
     }
 
     async fn execute(
@@ -140,11 +159,113 @@ fn one_value_is_found_by_its_name_and_no_other() {
     let mut set = CapSet::new();
     set.provide::<dyn Ledger>(Arc::new(Notebook(3)));
 
-    assert!(set.has(<dyn Ledger as Capability>::NAME));
-    assert!(!set.has("something/else"));
+    assert!(set.has(<dyn Ledger as Capability>::SLOT));
+    assert!(
+        !set.has(<dyn Notes as Capability>::SLOT),
+        "a name nothing is provided under is not a slot this set carries"
+    );
     assert_eq!(
         set.get::<dyn Ledger>().map(|ledger| ledger.entries()),
         Some(3)
+    );
+}
+
+#[test]
+fn a_slot_is_the_name_and_the_type_that_declared_it() {
+    // The first assertion fails if equality ever becomes always-false; the second fails if the identity
+    // is dropped back to the name, or if it is taken from the function pointer a slot carries — two
+    // distinct types may be folded onto one address, and that would read as one capability.
+    assert_eq!(
+        CapabilitySlot::of::<dyn Ledger>(),
+        CapabilitySlot::of::<dyn Ledger>(),
+        "one type is one slot"
+    );
+    assert_ne!(
+        CapabilitySlot::of::<dyn Ledger>(),
+        CapabilitySlot::of::<dyn Journal>(),
+        "two types declaring one name are two capabilities"
+    );
+    assert_eq!(
+        <dyn Ledger as Capability>::SLOT,
+        CapabilitySlot::of::<dyn Ledger>(),
+        "the const a tool declares with is the slot its type is carried in"
+    );
+    assert_eq!(
+        <dyn Ledger as Capability>::SLOT.name(),
+        <dyn Ledger as Capability>::NAME,
+        "a tool writes the type, so there is no string left to spell wrong"
+    );
+}
+
+#[test]
+fn a_name_carried_by_another_type_is_a_mismatch_and_not_an_absence() {
+    // The failure this replaces: the name matched, `has` said yes, the narrowing passed, and the
+    // downcast failed with a message that claimed the call did not carry a capability it did carry.
+    let mut set = CapSet::new();
+    set.provide::<dyn Journal>(Arc::new(Paper));
+
+    let unmet = set.unsatisfied(&[<dyn Ledger as Capability>::SLOT]);
+    assert_eq!(unmet.len(), 1, "the tool's declaration cannot be served");
+    assert_eq!(
+        unmet[0].carried,
+        Some(<dyn Journal as Capability>::SLOT),
+        "the report says the name is held, and by which type"
+    );
+
+    let error = set.view().get::<dyn Ledger>().err().unwrap();
+    assert_eq!(error.kind, crate::ErrorKind::Unsupported);
+    assert_eq!(
+        error.field.as_deref(),
+        Some(<dyn Ledger as Capability>::NAME),
+        "the capability is the field to fix, as it is for an absence"
+    );
+    assert!(
+        error.message.contains(<dyn Ledger as Capability>::NAME),
+        "the message names the capability: {error:?}"
+    );
+    assert!(
+        error.message.contains("Journal"),
+        "and the type that carries the name: {error:?}"
+    );
+    assert!(
+        error.message.contains("Ledger"),
+        "and the type that was asked for, on the other side of it: {error:?}"
+    );
+    assert!(
+        !error.message.contains("does not carry"),
+        "it is not an absence, and saying so would send the reader looking for a provider they wrote: {error:?}"
+    );
+}
+
+#[test]
+fn a_second_provider_of_another_type_is_visible_where_the_first_one_went() {
+    // Two types declaring one name cannot both fill the slot, so the later value is the one held — an
+    // insert may not do otherwise — and what it may not be is silent. A tool that declared the replaced
+    // type is refused, with the type that holds the name in the message.
+    let mut set = CapSet::new();
+    set.provide::<dyn Ledger>(Arc::new(Notebook(7)));
+    set.provide::<dyn Journal>(Arc::new(Paper));
+
+    assert_eq!(set.view().len(), 1, "one value per name");
+    assert!(
+        set.get::<dyn Journal>().is_some(),
+        "the last provider is the value the set holds"
+    );
+    assert!(
+        set.get::<dyn Ledger>().is_none(),
+        "and the replaced one is not answered for"
+    );
+
+    let unmet = set.unsatisfied(&[<dyn Ledger as Capability>::SLOT]);
+    assert_eq!(
+        unmet.len(),
+        1,
+        "so a tool that declared it cannot be served"
+    );
+    assert_eq!(unmet[0].carried, Some(<dyn Journal as Capability>::SLOT));
+    assert!(
+        unmet[0].to_string().contains("Journal") && unmet[0].to_string().contains("Ledger"),
+        "the report names what is there and what was asked for: {unmet:?}"
     );
 }
 
@@ -200,6 +321,68 @@ async fn a_call_for_a_tool_that_needs_more_is_refused_and_never_runs() {
 }
 
 #[tokio::test]
+async fn a_tool_whose_name_is_carried_by_another_type_is_refused_at_assembly() {
+    // The refusal where a deployment notices it: `unsatisfied` before the turn, and the call's own
+    // message naming both types rather than reporting a capability nothing is missing.
+    let needy = Arc::new(Needy {
+        calls: AtomicU32::new(0),
+    });
+    let mut registry = Registry::new();
+    let counted: Arc<Needy> = Arc::clone(&needy);
+    registry.register(counted);
+
+    let mut set = CapSet::new();
+    set.provide::<dyn Journal>(Arc::new(Paper));
+
+    assert_eq!(
+        registry.unsatisfied(&set),
+        vec![tool_name("needy")],
+        "a wrong type is an assembly gap, not a call-time surprise"
+    );
+
+    let error = registry
+        .call(&tool_name("needy"), &set.view(), &empty_args())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, crate::ErrorKind::Unsupported);
+    assert!(
+        error.message.contains("Journal") && error.message.contains("Ledger"),
+        "the message names the type that is there and the one that was asked for: {error:?}"
+    );
+    assert_eq!(
+        needy.calls.load(Ordering::SeqCst),
+        0,
+        "a refused call never reaches the tool"
+    );
+}
+
+#[tokio::test]
+async fn a_tool_that_declares_no_capability_needs_no_annotation_and_runs() {
+    // The default `needs()` is empty, so a tool that reads nothing writes nothing — an empty set serves
+    // it, which is what makes a tool testable with no scaffolding at all.
+    let plain = Arc::new(Plain {
+        calls: AtomicU32::new(0),
+    });
+    assert!(
+        plain.needs().is_empty(),
+        "a tool that declares nothing is not made to declare an empty list"
+    );
+    let calls: Arc<Plain> = Arc::clone(&plain);
+    let mut registry = Registry::new();
+    registry.register(calls);
+
+    let set = CapSet::new();
+    assert!(registry.unsatisfied(&set).is_empty(), "nothing is missing");
+    let content = registry
+        .call(&tool_name("plain"), &set.view(), &empty_args())
+        .await
+        .unwrap();
+    assert_eq!(content.as_text(), "ok");
+    assert_eq!(plain.calls.load(Ordering::SeqCst), 1, "and it ran");
+}
+
+#[tokio::test]
 async fn a_call_by_typed_name_reaches_the_tool() {
     let mut registry = Registry::new();
     registry.register(Arc::new(Plain {
@@ -246,7 +429,7 @@ fn a_narrowed_view_hides_what_was_not_declared() {
 
     let allow = Allow::of(&[]);
     let narrowed = set.view().narrowed(&allow);
-    assert!(!narrowed.has(<dyn Ledger as Capability>::NAME));
+    assert!(!narrowed.has(<dyn Ledger as Capability>::SLOT));
     assert!(narrowed.get::<dyn Ledger>().is_err());
     assert!(narrowed.is_empty());
     assert_eq!(set.view().len(), 1, "the set itself still holds it");
@@ -259,7 +442,7 @@ fn an_application_adds_a_capability_purr_kit_does_not_ship() {
     let mut set = CapSet::new();
     set.provide::<dyn Ledger>(Arc::new(Notebook(7)));
 
-    let allow = Allow::of(&[<dyn Ledger as Capability>::NAME]);
+    let allow = Allow::of(&[<dyn Ledger as Capability>::SLOT]);
     let binding = Binding::new(set.view().narrowed(&allow));
 
     let ledger = binding.get::<dyn Ledger>().unwrap();
@@ -276,13 +459,27 @@ fn a_binding_that_was_never_assembled_hands_out_nothing() {
 }
 
 #[test]
-fn every_unsatisfied_name_is_reported_once_in_a_stable_order() {
+fn every_unsatisfied_capability_is_reported_once_in_a_stable_order() {
     let set = CapSet::new();
-    assert_eq!(set.missing(&[]), Vec::<&str>::new());
+    assert_eq!(set.unsatisfied(&[]), Vec::<Unsatisfied>::new());
+    let names = |gaps: &[Unsatisfied]| -> Vec<&'static str> {
+        gaps.iter().map(|gap| gap.slot.name()).collect()
+    };
     assert_eq!(
-        set.missing(&["b", "a", "b"]),
-        vec!["a", "b"],
+        names(&set.unsatisfied(&[
+            <dyn Notes as Capability>::SLOT,
+            <dyn Journal as Capability>::SLOT,
+            <dyn Ledger as Capability>::SLOT,
+            <dyn Notes as Capability>::SLOT,
+        ])),
+        vec!["test/ledger", "test/notes"],
         "sorted and deduplicated, so a report does not depend on declaration order"
+    );
+    assert!(
+        set.unsatisfied(&[<dyn Ledger as Capability>::SLOT])
+            .iter()
+            .all(|gap| gap.carried.is_none()),
+        "an empty set holds nothing, so every gap is an absence"
     );
 }
 
@@ -1053,8 +1250,8 @@ impl Tool for Reading {
         definition("reading")
     }
 
-    fn needs(&self) -> &'static [&'static str] {
-        &[<dyn Ledger as Capability>::NAME]
+    fn needs(&self) -> &'static [CapabilitySlot] {
+        &[<dyn Ledger as Capability>::SLOT]
     }
 
     async fn execute(
