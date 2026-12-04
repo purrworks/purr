@@ -400,7 +400,6 @@ fn the_runtime_paths_are_visible_before_a_boundary_is_built() {
     assert!(host.base_paths().iter().all(|path| path.is_absolute()));
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn a_boundary_without_a_runtime_is_refused_rather_than_panicking() {
     use std::pin::pin;
@@ -426,7 +425,6 @@ fn a_boundary_without_a_runtime_is_refused_rather_than_panicking() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_open_boundary_validates_its_mounts_before_it_probes() {
     use crate::sandbox::Backend;
@@ -442,17 +440,6 @@ async fn an_open_boundary_validates_its_mounts_before_it_probes() {
     assert_eq!(error.field.as_deref(), Some("files.read"), "{error:?}");
 }
 
-#[cfg(not(target_os = "linux"))]
-#[tokio::test]
-async fn a_bwrap_host_is_refused_off_linux() {
-    use crate::sandbox::Backend;
-
-    let error = Bwrap::new().open(&Confine::default()).await.unwrap_err();
-
-    assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
-}
-
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_probe_asks_for_the_namespaces_a_session_will_get() {
     use std::os::unix::fs::PermissionsExt;

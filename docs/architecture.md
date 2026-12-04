@@ -514,7 +514,9 @@ through a Unix socket and a `socat` loopback bridge, so the rules are applied be
 than claimed by a flag. `Default` leaves networking alone. `bwrap` is an external binary, and the
 two proxy modes additionally require `socat` and a shell inside the boundary; `open` probes both and
 refuses the mode with `Unsupported` when they are absent, because a boundary that cannot be built is
-not run at half strength.
+not run at half strength. The host is compiled only for a Linux target: the namespaces and mounts it
+asks for are the kernel's, and a platform without them would carry a host that refuses every session
+it was handed.
 
 | Host    | Files                                              | Network                                                                    | Environment | Resources                                | Sessions |
 | ------- | -------------------------------------------------- | -------------------------------------------------------------------------- | ----------- | ---------------------------------------- | -------- |

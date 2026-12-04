@@ -56,7 +56,8 @@ caller has to act on is named with the shape it changed.
   `bwrap` is an external binary, probed with the namespace flags a real session asks for, and
   `AllowList`/`Proxy` additionally probe `socat` and a shell inside the same mounts the session will
   have. A host without them refuses the mode with `Unsupported` at open; it never runs without the
-  boundary. The host is Linux-only: elsewhere `open` returns `Unsupported` at `bwrap`. It does not
+  boundary. The host is Linux-only: `sandbox-bwrap` compiles it only for a Linux target, so a build elsewhere
+  carries no bwrap host rather than one that refuses every session. It does not
   allocate a pty, impose a deadline, cap memory/CPU/disk or terminate TLS, and those are refused by
   `can_enforce` or the shared supervisor rather than silently dropped.
 

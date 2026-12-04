@@ -30,7 +30,8 @@ OpenAI responses 面回答一个文本回合、在图像端点上生成或修改
 把一个 MCP 服务器当作工具来源来用：子进程、一对流或一个 Streamable HTTP 端点。这几个都是 feature：
 实现绑的是这个 crate 之外的东西，对两个宿主和 MCP 来源来说那个东西里就有一个运行时，所以启用它们
 就意味着跑在 tokio 上。`sandbox-bwrap` 还需要外部的 `bwrap` 二进制；`AllowList` 或 `Proxy`
-还需要边界内有 `socat`。
+还需要边界内有 `socat`。它只为 Linux 目标编译：命名空间、挂载和 `bwrap` 本身都是内核的东西，
+别的平台不带上一个根本守不住这条边界的宿主。
 
 ## 模块
 

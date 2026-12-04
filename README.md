@@ -36,7 +36,9 @@ that is what `Files` says an empty list means; and `mcp`, an MCP server reached 
 of streams or a Streamable HTTP endpoint. Every one of them is a feature: an implementation binds
 something outside this crate, and for both hosts and the MCP source that something includes a
 runtime, so enabling either means being on tokio. `sandbox-bwrap` also needs the external `bwrap`
-binary, and `AllowList` or `Proxy` additionally need `socat` inside the boundary.
+binary, and `AllowList` or `Proxy` additionally need `socat` inside the boundary. It compiles only
+for a Linux target: namespaces, mounts and `bwrap` itself are the kernel's, so no other platform
+carries a host that could not keep the boundary.
 
 ## The modules
 

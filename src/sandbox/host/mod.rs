@@ -26,9 +26,17 @@
 //! cursor, the exit and the manager's lifecycle — sits in `supervisor` beside it, so a second host
 //! supplies its claims and its wrapped argv rather than another copy of the process plumbing.
 
-#[cfg(feature = "sandbox-bwrap")]
+// The host binds a Linux kernel: namespaces, mounts and `bwrap` itself. The feature compiles it only
+// there, so a build for another platform carries no host rather than one that refuses every session.
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
 pub mod bwrap;
 #[cfg(feature = "sandbox-local")]
 pub mod local;
-#[cfg(any(feature = "sandbox-bwrap", feature = "sandbox-local"))]
+// `local` uses the supervisor everywhere; `bwrap` only where it compiles, so the two gates are the
+// union of the hosts that do. A build with `bwrap` off Linux therefore carries no process host at
+// all, which is what keeps `-D warnings` from calling the unused one dead code.
+#[cfg(any(
+    feature = "sandbox-local",
+    all(feature = "sandbox-bwrap", target_os = "linux")
+))]
 mod supervisor;

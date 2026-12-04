@@ -47,7 +47,6 @@
 #[cfg(test)]
 mod tests;
 
-#[cfg(target_os = "linux")]
 mod proxy;
 
 use std::path::{Path, PathBuf};
@@ -55,7 +54,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-#[cfg(target_os = "linux")]
 use proxy::Proxy;
 
 use super::supervisor::{Spawn, Supervisor};
@@ -152,62 +150,48 @@ impl Backend for Bwrap {
     }
 
     async fn open(&self, confine: &Confine) -> Result<Arc<dyn SessionManager>> {
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = confine;
-            Err(
-                Error::unsupported("bwrap is a Linux host, and this build is not running on Linux")
-                    .at("bwrap"),
+        // The probe and the supervisor both spawn tasks, and `tokio::spawn` outside a runtime
+        // panics rather than failing. Checked first so this host answers what the local host
+        // answers, at the point a caller can still choose another backend.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(Error::unsupported(
+                "this host runs sessions on a tokio runtime, so it cannot be opened without one",
             )
+            .at("runtime"));
+        }
+        validate_net(&confine.net)?;
+        // The mount list is the boundary, so it is built here as well as in `argv`: a read list
+        // that does not cover a runtime path is refused where the boundary is created, not on
+        // the first command. The same call also refuses a write set outside its read set.
+        let files = confine.files.normalized()?;
+        self.profile.mounts(&files)?;
+        // The namespace probe is the same one a real session asks for, so a host that can start
+        // bwrap but cannot open the namespaces fails here rather than on the first command.
+        probe(&self.profile.binary, confine.net.mode).await?;
+
+        if matches!(confine.net.mode, NetMode::AllowList | NetMode::Proxy) {
+            // The bridge tools are probed inside the boundary the session will run in, not just
+            // on the host: a `socat` the read list hides is not a `socat` this session can use.
+            let tools = probe_tools(self.profile.as_ref(), confine).await?;
+            let proxy = Proxy::start(&confine.net)?;
+            let mut profile = (*self.profile).clone();
+            profile.proxy = Some(proxy.endpoint(tools.socat, tools.shell));
+            let spawn: Arc<dyn Spawn> = Arc::new(profile);
+            let inner = Supervisor::new(spawn).open(confine).await?;
+            return Ok(Arc::new(Managed { inner, proxy }));
         }
 
-        #[cfg(target_os = "linux")]
-        {
-            // The probe and the supervisor both spawn tasks, and `tokio::spawn` outside a runtime
-            // panics rather than failing. Checked first so this host answers what the local host
-            // answers, at the point a caller can still choose another backend.
-            if tokio::runtime::Handle::try_current().is_err() {
-                return Err(Error::unsupported(
-                    "this host runs sessions on a tokio runtime, so it cannot be opened without one",
-                )
-                .at("runtime"));
-            }
-            validate_net(&confine.net)?;
-            // The mount list is the boundary, so it is built here as well as in `argv`: a read list
-            // that does not cover a runtime path is refused where the boundary is created, not on
-            // the first command. The same call also refuses a write set outside its read set.
-            let files = confine.files.normalized()?;
-            self.profile.mounts(&files)?;
-            // The namespace probe is the same one a real session asks for, so a host that can start
-            // bwrap but cannot open the namespaces fails here rather than on the first command.
-            probe(&self.profile.binary, confine.net.mode).await?;
-
-            if matches!(confine.net.mode, NetMode::AllowList | NetMode::Proxy) {
-                // The bridge tools are probed inside the boundary the session will run in, not just
-                // on the host: a `socat` the read list hides is not a `socat` this session can use.
-                let tools = probe_tools(self.profile.as_ref(), confine).await?;
-                let proxy = Proxy::start(&confine.net)?;
-                let mut profile = (*self.profile).clone();
-                profile.proxy = Some(proxy.endpoint(tools.socat, tools.shell));
-                let spawn: Arc<dyn Spawn> = Arc::new(profile);
-                let inner = Supervisor::new(spawn).open(confine).await?;
-                return Ok(Arc::new(Managed { inner, proxy }));
-            }
-
-            let spawn: Arc<dyn Spawn> = Arc::clone(&self.profile) as Arc<dyn Spawn>;
-            Supervisor::new(spawn).open(confine).await
-        }
+        let spawn: Arc<dyn Spawn> = Arc::clone(&self.profile) as Arc<dyn Spawn>;
+        Supervisor::new(spawn).open(confine).await
     }
 }
 
 /// A manager with an egress proxy whose lifetime is the boundary's.
-#[cfg(target_os = "linux")]
 struct Managed {
     inner: Arc<dyn SessionManager>,
     proxy: Proxy,
 }
 
-#[cfg(target_os = "linux")]
 #[async_trait]
 impl SessionManager for Managed {
     async fn start(&self, spec: SessionSpec) -> Result<Box<dyn Session>> {
@@ -229,7 +213,6 @@ impl SessionManager for Managed {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for Managed {
     fn drop(&mut self) {
         self.proxy.stop();
@@ -242,6 +225,28 @@ struct Profile {
     binary: PathBuf,
     base: Vec<PathBuf>,
     proxy: Option<ProxyEndpoint>,
+}
+
+impl Profile {
+    /// What this host claims to enforce, before a process exists.
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            enforcement: Enforcement {
+                // The environment and the output cap are the supervisor's, not bwrap's. The file
+                // boundary is the mounts this host builds; the network postures are a new network
+                // namespace, with a host-side proxy for the two that need one.
+                env_allow_list: true,
+                net_modes: vec![NetMode::DenyAll, NetMode::AllowList, NetMode::Proxy],
+                max_output_bytes: true,
+                filesystem_bounds: true,
+                ..Enforcement::default()
+            },
+            features: SessionFeatures {
+                signal: true,
+                ..SessionFeatures::default()
+            },
+        }
+    }
 }
 
 impl Profile {
@@ -297,22 +302,7 @@ impl Profile {
 
 impl Spawn for Profile {
     fn capabilities(&self) -> BackendCapabilities {
-        BackendCapabilities {
-            enforcement: Enforcement {
-                // The environment and the output cap are the supervisor's, not bwrap's. The file
-                // boundary is the mounts this host builds; the network postures are a new network
-                // namespace, with a host-side proxy for the two that need one.
-                env_allow_list: true,
-                net_modes: vec![NetMode::DenyAll, NetMode::AllowList, NetMode::Proxy],
-                max_output_bytes: true,
-                filesystem_bounds: true,
-                ..Enforcement::default()
-            },
-            features: SessionFeatures {
-                signal: true,
-                ..SessionFeatures::default()
-            },
-        }
+        Profile::capabilities(self)
     }
 
     fn argv(&self, spec: &SessionSpec, confine: &Confine) -> Result<Vec<String>> {
@@ -523,7 +513,6 @@ fn shell_quote(path: &Path) -> String {
 }
 
 /// The bridge tools a proxy mode needs inside the sandbox.
-#[cfg(target_os = "linux")]
 struct ProxyTools {
     socat: PathBuf,
     shell: PathBuf,
@@ -534,7 +523,6 @@ struct ProxyTools {
 /// The check runs inside the same mounts the session will have, so a `socat` the read list hides is
 /// refused here. That is the difference between a boundary and a hope: a host with the binary on
 /// `PATH` but not inside the empty root cannot enforce `AllowList` or `Proxy`.
-#[cfg(target_os = "linux")]
 async fn probe_tools(profile: &Profile, confine: &Confine) -> Result<ProxyTools> {
     let files = confine.files.normalized()?;
     let socat = find_program("socat").ok_or_else(|| {
@@ -579,7 +567,6 @@ async fn probe_tools(profile: &Profile, confine: &Confine) -> Result<ProxyTools>
 /// A NixOS profile puts `socat` under `/run/current-system/sw/bin` and its target under `/nix/store`;
 /// the base runtime binds the store, not `/run`, so the resolved path is the one the sandbox can
 /// actually execute.
-#[cfg(target_os = "linux")]
 fn find_program(name: &str) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(path) = std::env::var_os("PATH") {
@@ -610,7 +597,6 @@ fn find_program(name: &str) -> Option<PathBuf> {
 ///
 /// It takes the mode and calls [`namespace_args`] rather than repeating the flags, so a flag added
 /// to a session is a flag `open` has already run.
-#[cfg(target_os = "linux")]
 async fn probe(binary: &Path, mode: NetMode) -> Result<()> {
     let mut command = tokio::process::Command::new(binary);
     command.args(namespace_args(mode));
