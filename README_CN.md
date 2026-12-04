@@ -18,15 +18,19 @@
 能力内部——`inference/driver/`、`sandbox/host/`、`skill/index/`——所以驱动绑的是供应商，沙箱宿主
 绑的是平台，两者互不渗漏。
 
-目前真正带着五个：`skill-directory`，从 `SKILL.md` 目录读出的一份目录册；`openai`，走
+目前真正带着六个：`skill-directory`，从 `SKILL.md` 目录读出的一份目录册；`openai`，走
 OpenAI responses 面回答一个文本回合、在图像端点上生成或修改一张图、在音频端点合成语音或
 转写一段录音、在 `POST /embeddings` 上把一批文档变成向量、在 `POST /decisions` 上把一批带类型的
 问题变成判定的驱动；`anthropic`，走 `POST /v1/messages` 回答一次对话（一次性或流式）、
-带工具调用、也带回放所需的思考的驱动；以及 `sandbox-local`，一个沙箱宿主：它启动一个真实进程，
+带工具调用、也带回放所需的思考的驱动；`sandbox-local`，一个沙箱宿主：它启动一个真实进程，
 给它一份白名单环境变量，按游标读它的输出，也能杀掉它——但它不限制任何东西，而这它是说出来的，
-不是装出来的；以及 `mcp`，把一个 MCP 服务器当作工具来源来用：子进程、一对流或一个 Streamable HTTP
-端点。这几个都是 feature：实现绑的是这个 crate 之外的东西，对宿主和 MCP 来源来说那个东西里就有一个
-运行时，所以启用它们就意味着跑在 tokio 上。
+不是装出来的；`sandbox-bwrap`，第二个宿主：它把读、写挂载、一个空根文件系统和一个网络命名空间
+交给 bubblewrap，并通过一个 Unix socket 上的宿主侧代理实现 `AllowList` 与 `Proxy`——读或写列表
+留空就是整个宿主，只读或可写，因为 `Files` 说空列表就是这个意思；以及 `mcp`，
+把一个 MCP 服务器当作工具来源来用：子进程、一对流或一个 Streamable HTTP 端点。这几个都是 feature：
+实现绑的是这个 crate 之外的东西，对两个宿主和 MCP 来源来说那个东西里就有一个运行时，所以启用它们
+就意味着跑在 tokio 上。`sandbox-bwrap` 还需要外部的 `bwrap` 二进制；`AllowList` 或 `Proxy`
+还需要边界内有 `socat`。
 
 ## 模块
 
@@ -58,8 +62,9 @@ error ← message ← inference ← tool
 没有循环、没有存储、没有会话服务，也没有工具：工具是你自己的代码，这个 crate 提供跑工具的机制而
 不提供任何工具。驱动有两个——`openai`，覆盖一个供应商的几个端点；以及 `anthropic`，覆盖那个
 供应商唯一算得上「一次对话」的端点——都藏在 feature 后面，代码属于 `inference/driver/`，
-挨着它们实现的那些 trait。沙箱宿主有一个——`sandbox-local`，启动一个进程、不限制任何东西——和
-其余实现一样藏在 feature 后面，因为跑一个会话需要 tokio 运行时。工具来源也有一个——`mcp`：它通过
+挨着它们实现的那些 trait。沙箱宿主有两个——`sandbox-local`，启动一个进程、不限制任何东西；以及 `sandbox-bwrap`，把读、写根
+目录和一个网络命名空间交给 bubblewrap——各自藏在自己的 feature 后面，因为跑一个会话需要 tokio
+运行时。工具来源也有一个——`mcp`：它通过
 子进程、一对流或一个 Streamable HTTP 端点连到一个服务器，并用应用自己的来源所用的同一个 `Source`
 接缝把它的工具列出来。
 

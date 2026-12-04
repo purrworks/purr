@@ -4,9 +4,9 @@
 //! owns the manager that holds the sessions it started. None of that changes when the confinement
 //! does, so it is written once: what a host supplies is [`Spawn`] — what it can enforce, and how its
 //! confinement goes in front of the argv — and the supervisor supplies everything else. `local` is the
-//! host whose answer to both halves is "nothing": it wraps no command and draws no boundary. A host
-//! that runs `sandbox-exec -f profile sh -c …` on macOS or `bwrap --ro-bind … sh -c …` on Linux
-//! supplies that prefix here and keeps every other line.
+//! host whose answer to both halves is "nothing": it wraps no command and draws no boundary. `bwrap`
+//! is the host whose answer is a command: on Linux it supplies `bwrap --ro-bind … -- sh -c …` here and
+//! keeps every other line.
 //!
 //! Every method here needs a tokio runtime. A session is four tasks — two that read one pipe each into
 //! the log, one that owns the child for the session's life, and the caller's own — and a task lives on
@@ -29,7 +29,10 @@ use crate::sandbox::{Backend, BackendCapabilities, Confine, SessionManager, Sess
 use manager::Manager;
 
 /// The chunk-cut rule, for the tests that assert it beside the host rather than here.
-#[cfg(test)]
+///
+/// `local` is the only host that asserts it, so a build with just `sandbox-bwrap` does not re-export
+/// an item nothing imports.
+#[cfg(all(test, feature = "sandbox-local"))]
 pub(super) use process::boundary;
 
 /// What one host brings to a supervisor: its claims, and its command line.
@@ -38,7 +41,11 @@ pub(crate) trait Spawn: Send + Sync {
     fn capabilities(&self) -> BackendCapabilities;
 
     /// The whole command line: this host's confinement goes in front of the spec's argv.
-    fn argv(&self, spec: &SessionSpec) -> Result<Vec<String>>;
+    ///
+    /// `confine` is passed because a host that draws the boundary itself has to translate it: a
+    /// bwrap host turns read roots into `--ro-bind`, write roots into `--bind`, and a denied
+    /// network into `--unshare-net`. A host that draws nothing ignores it.
+    fn argv(&self, spec: &SessionSpec, confine: &Confine) -> Result<Vec<String>>;
 }
 
 /// One process, its pipes, its log and its exits, for any host that confines by wrapping a command.

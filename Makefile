@@ -57,32 +57,34 @@ fmt-docs: $(PRETTIER)
 	@$(PRETTIER) --write $(PRETTIER_FLAGS) $(PRETTIER_GLOBS) --log-level warn
 
 # No features first: a lint that only fires without the implementations, or only with them, is a lint
-# about the feature set rather than about the code. The third and fourth runs are the ones no other
-# covers: `--no-default-features` and `--all-features` both leave `sandbox-local` and `mcp` either off
-# or in company, and a feature that no run compiles alone is a feature nobody knows is broken. The
-# fifth is telemetry: a macro layer that forwards to `tracing` when it is on and to nothing when it is
-# not has two shapes, and the first four runs visit only one of them at a time.
+# about the feature set rather than about the code. The runs with one feature are the ones no other
+# covers: `--no-default-features` and `--all-features` both leave each host and `mcp` either off or in
+# company, and a feature that no run compiles alone is a feature nobody knows is broken. The last run
+# is telemetry: a macro layer that forwards to `tracing` when it is on and to nothing when it is not
+# has two shapes, and the other runs visit only one of them.
 lint:
 	cargo clippy --all-targets --no-default-features -- -D warnings
 	cargo clippy --all-targets --all-features -- -D warnings
 	cargo clippy --all-targets --no-default-features --features sandbox-local -- -D warnings
+	cargo clippy --all-targets --no-default-features --features sandbox-bwrap -- -D warnings
 	cargo clippy --all-targets --no-default-features --features mcp -- -D warnings
 	cargo clippy --all-targets --no-default-features --features tracing -- -D warnings
 
 # Twice, on purpose: the first run is what proves the core stands alone, and it is the run that a
 # gate over the full feature set would not make. A core module that reached for a feature-gated
-# dependency compiles with every feature on and fails here. The third run is the host alone and the
-# fourth the MCP source alone, for the reason `lint` gives.
+# dependency compiles with every feature on and fails here. The runs after those are each host
+# alone, then the MCP source alone, for the reason `lint` gives.
 test:
 	cargo test --no-default-features
 	cargo test --all-features
 	cargo test --no-default-features --features sandbox-local
+	cargo test --no-default-features --features sandbox-bwrap
 	cargo test --no-default-features --features mcp
 	cargo test --no-default-features --features tracing
 
 # Twice, for the same reason as the tests: a broken intra-doc link or a missing document is a property
 # of one feature set, and the core's set is the one that has to stand alone. A link to a gated module
-# resolves only in the set that has it, which is what the third and fourth runs are for.
+# resolves only in the set that has it, which is what the runs with one feature are for.
 # Not part of `ci`: a benchmark measures the machine it runs on, and a gate that failed on a
 # busy runner would be a gate nobody trusted. Run it when a change touches the catalogue.
 bench:
@@ -95,6 +97,7 @@ doc:
 	cargo doc --no-deps --no-default-features
 	cargo doc --no-deps --all-features
 	cargo doc --no-deps --no-default-features --features sandbox-local
+	cargo doc --no-deps --no-default-features --features sandbox-bwrap
 	cargo doc --no-deps --no-default-features --features mcp
 	cargo doc --no-deps --no-default-features --features tracing
 

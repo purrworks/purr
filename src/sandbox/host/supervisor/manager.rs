@@ -128,7 +128,7 @@ impl SessionManager for Manager {
             ))
             .at(field));
         }
-        let argv = self.spawn.argv(&spec)?;
+        let argv = self.spawn.argv(&spec, &self.confine)?;
         let Some((program, arguments)) = argv.split_first() else {
             return Err(Error::invalid("a session needs a command").at("argv"));
         };

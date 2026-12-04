@@ -31,6 +31,35 @@ caller has to act on is named with the shape it changed.
   or `anthropic` alone now compile tokio's process machinery too, because one crate serves all three
   features.
 
+- `sandbox::host::bwrap`, behind the feature `sandbox-bwrap`: a second host that delegates the
+  boundary to bubblewrap. Each `Confine::files.read` root becomes a `--ro-bind` and each write root a
+  `--bind`; a narrowed boundary starts from an empty root and requires the read list to cover the
+  base runtime paths `bwrap` needs, so a caller cannot gain `/usr` behind its back. An empty read
+  list is the whole host, read-only, and an empty write list makes that whole host writable — the
+  meaning `Files` already documents — so a caller who wants a boundary names both lists, and
+  `read_only` is the way to keep the root read-only without narrowing what can be read. The mount
+  list is built at `open`, so a read list that misses a base path is refused where the boundary is
+  created rather than at the first command. `DenyAll` is a
+  new network namespace. `AllowList` and `Proxy` use that namespace too, with a host-side proxy over
+  a Unix socket reached from inside the sandbox through a `socat` TCP-loopback bridge; the proxy
+  applies `NetPolicy::rules` (first match wins) and `NetPolicy::allow_hosts` (suffix, exact host or
+  IP, optional port) before dialing, and `Proxy` relays `CONNECT` and absolute-form HTTP through the
+  `http://` upstream in `NetPolicy::proxy`. `https://` and `socks5://` upstreams, TLS interception
+  and upstream authentication are refused as `Unsupported` rather than approximated. The proxy
+  answers one request per connection: it forwards the body a `Content-Length` declares and no more,
+  and refuses a chunked body with `400`, because the bytes behind a request it did not read would
+  otherwise reach the server as a request of their own — which `Proxy` mode's upstream, being an
+  HTTP proxy, would dial past every rule here. The proxy's
+  lifecycle is the manager's: `close` and `Drop` stop it, and stopping closes the tunnel of every
+  session still using it before the socket directory goes away.
+
+  `bwrap` is an external binary, probed with the namespace flags a real session asks for, and
+  `AllowList`/`Proxy` additionally probe `socat` and a shell inside the same mounts the session will
+  have. A host without them refuses the mode with `Unsupported` at open; it never runs without the
+  boundary. The host is Linux-only: elsewhere `open` returns `Unsupported` at `bwrap`. It does not
+  allocate a pty, impose a deadline, cap memory/CPU/disk or terminate TLS, and those are refused by
+  `can_enforce` or the shared supervisor rather than silently dropped.
+
 - `tool`: a registry can now be told where tools come from. `Source` is the seam — `name()` and an
   async `list()` — and `Registry::add_source` adds one without connecting to it, `Registry::refresh`
   asks every source in the order they were added and reports an `added`/`changed`/`removed`/`failed`
