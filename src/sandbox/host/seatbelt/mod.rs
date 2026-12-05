@@ -50,11 +50,13 @@
 //!
 //! # The probe
 //!
-//! [`Backend::open`] runs `sandbox-exec` with a profile that allows one exec and nothing else, and
-//! with a command that reads a file the host itself can read. A boundary is handed out only when
-//! that read is refused: a missing binary, a policy the tool rejects, and a read that succeeded are
-//! each `Unsupported` at field `seatbelt`. A profile that fails to parse must not read as a
-//! boundary that runs.
+//! [`Backend::open`] runs `sandbox-exec` twice: once with `(allow default)`, which must let a read
+//! of `/private/etc/hosts` succeed and so prove the binary starts and the policy language parses,
+//! and once with `(deny default)(allow process-exec)`, which must refuse the same read and so prove
+//! the profile is enforced. A boundary is handed out only when both answers are the expected ones:
+//! a missing binary, a first run the tool rejects (its stderr is in the message), and a second run
+//! that succeeds are each `Unsupported` at field `seatbelt`. No error text is matched, so a host
+//! whose locale spells the refusal differently is not mistaken for one that did not refuse.
 
 #[cfg(test)]
 mod tests;

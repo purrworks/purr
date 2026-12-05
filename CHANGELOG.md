@@ -81,10 +81,12 @@ default)` has to say explicitly that it leaves the network alone — the one pos
   rather than a rule about a host.
 
   `sandbox-exec` is deprecated in its 2017 manual page and has no replacement for an ordinary process,
-  so `open` probes it: a profile that allows one exec and nothing else, run against a command that
-  reads a file. Only a refused read hands out a boundary — a policy that fails to parse must not read
-  as a boundary that runs — and a missing binary, a rejected policy and a read that succeeded are all
-  `Unsupported` at `seatbelt`. The host is macOS-only: `sandbox-seatbelt` compiles it only for a macOS
+  so `open` probes it with two runs: `(allow default)` must let a read of `/private/etc/hosts`
+  succeed, proving the binary starts and the policy language parses, and `(deny default)(allow
+process-exec)` must refuse the same read, proving the profile is enforced. A missing binary, a
+  first run the tool rejects (its stderr is in the message) and a second run that succeeds are all
+  `Unsupported` at `seatbelt`; no error text is matched, so a locale that spells the refusal
+  differently is not mistaken for one that did not refuse. The host is macOS-only: `sandbox-seatbelt` compiles it only for a macOS
   target, so a build elsewhere carries no host rather than one that refuses every session. It does not
   allocate a pty, impose a deadline, cap memory/CPU/disk or terminate TLS.
 

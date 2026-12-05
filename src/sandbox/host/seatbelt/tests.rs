@@ -272,10 +272,15 @@ async fn a_policy_the_tool_rejects_is_unsupported() {
         "a rejected policy must read as a host that cannot apply one: {}",
         error.message
     );
+    assert!(
+        error.message.contains("profile syntax error"),
+        "the first run's stderr must be in the message: {}",
+        error.message
+    );
 }
 
 #[tokio::test]
-async fn a_probe_whose_read_succeeds_is_unsupported() {
+async fn a_stub_that_ignores_the_profile_is_caught_by_the_second_run() {
     let tool = Fake::new("#!/bin/sh\nexit 0\n");
     let error = probe(&tool.0).await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
@@ -288,9 +293,9 @@ async fn a_probe_whose_read_succeeds_is_unsupported() {
 }
 
 #[tokio::test]
-async fn a_probe_whose_read_is_refused_lets_the_boundary_through() {
+async fn a_probe_that_permits_then_refuses_lets_the_boundary_through() {
     let tool = Fake::new(
-        "#!/bin/sh\necho 'cat: /private/etc/hosts: Operation not permitted' >&2\nexit 1\n",
+        "#!/bin/sh\ncase \"$2\" in \"(version 1)(allow default)\") exit 0;; esac\nexit 1\n",
     );
     assert!(probe(&tool.0).await.is_ok());
 }

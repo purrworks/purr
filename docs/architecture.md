@@ -542,9 +542,13 @@ boundary, rather than in SBPL: a second implementation of `NetPolicy` in the pro
 answer differently from the one `bwrap` runs, and macOS resolves names through `mDNSResponder`, so a
 filter on the sandbox's own resolver would be a rule about a socket rather than a rule about a host.
 `sandbox-exec` is deprecated in its 2017 manual page but has no replacement for an ordinary process,
-so `open` runs a probe — a profile that allows one exec and nothing else, against a command that reads
-a file — and treats a read that succeeds, a policy the tool rejects and a missing binary alike as
-`Unsupported`: a policy that fails to parse must not read as a boundary that runs. The host is compiled
+so `open` runs two probes: `(allow default)` must let a read of `/private/etc/hosts` succeed, which
+proves the binary starts and the policy language parses, and `(deny default)(allow process-exec)`
+must refuse the same read, which proves the profile is enforced. A missing binary, a first run the
+tool rejects (its stderr is in the message) and a second run that succeeds are alike `Unsupported`:
+a policy that fails to parse must not read as a boundary that runs. No error text is matched, so a
+host whose locale spells the refusal differently is not mistaken for one that did not refuse. The
+host is compiled
 only for macOS, because `sandbox-exec` is the platform's.
 
 | Host       | Files                                                | Network                                                                                           | Environment | Resources                                | Sessions |

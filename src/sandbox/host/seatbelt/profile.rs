@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use super::super::supervisor::Spawn;
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, Result};
 use crate::sandbox::{
     BackendCapabilities, Confine, Enforcement, Files, NetMode, NetPolicy, SessionFeatures,
     SessionSpec,
@@ -288,19 +288,47 @@ pub(super) fn default_binary() -> PathBuf {
     find_program("sandbox-exec").unwrap_or_else(|| PathBuf::from("/usr/bin/sandbox-exec"))
 }
 
-/// Prove that a profile is applied here, by running one that must refuse a read.
+/// Prove that a profile is applied here, by running one that must permit and one that must refuse.
 ///
 /// A `sandbox-exec` on `PATH` is not a boundary: on a host where the profile is not applied — a
 /// binary that is a stub, a policy language that no longer parses — the command reads the file and
-/// the boundary is a claim. The probe starts from a deny that allows one exec and nothing else, and
-/// hands out a boundary only when the read fails, so a policy that fails to parse reads as a
-/// failure of the host rather than as a boundary that runs.
+/// the boundary is a claim. Two runs tell the cases apart without reading an error message, which a
+/// host with another locale would spell differently. The first profile is `(allow default)` and the
+/// read must succeed, which proves the binary starts and the policy language parses; the second is
+/// `(deny default)(allow process-exec)` and the same read must fail, which proves the policy is
+/// enforced.
 ///
 /// The reader is `/bin/cat` and the file is `/private/etc/hosts`: both are always there, and the
-/// file is one the host itself can read, so a read that succeeds says the profile was not applied.
+/// file is one the host itself can read, so a read that succeeds under the deny means the profile
+/// was ignored.
 pub(super) async fn probe(binary: &Path) -> Result<()> {
-    let policy = "(version 1)\n(deny default)\n(allow process-exec)\n";
-    let output = tokio::process::Command::new(binary)
+    let permitted = run(binary, "(version 1)(allow default)")
+        .await
+        .map_err(|error| start_failure(&error))?;
+    if !permitted.status.success() {
+        return Err(Error::unsupported(format!(
+            "sandbox-exec could not apply a profile on this host: {}",
+            String::from_utf8_lossy(&permitted.stderr).trim()
+        ))
+        .at("seatbelt"));
+    }
+
+    let refused = run(binary, "(version 1)(deny default)(allow process-exec)")
+        .await
+        .map_err(|error| start_failure(&error))?;
+    if refused.status.success() {
+        return Err(Error::unsupported(
+            "sandbox-exec ran a read the probe policy denies, so it is not applying the profile",
+        )
+        .at("seatbelt"));
+    }
+
+    Ok(())
+}
+
+/// Run one probe profile against a file the host itself can read.
+async fn run(binary: &Path, policy: &str) -> std::io::Result<std::process::Output> {
+    tokio::process::Command::new(binary)
         .arg("-p")
         .arg(policy)
         .arg("--")
@@ -308,29 +336,9 @@ pub(super) async fn probe(binary: &Path) -> Result<()> {
         .arg("/private/etc/hosts")
         .output()
         .await
-        .map_err(|error| {
-            Error::unsupported(format!("sandbox-exec could not be started: {error}")).at("seatbelt")
-        })?;
+}
 
-    if output.status.success() {
-        return Err(Error::unsupported(
-            "sandbox-exec ran a read the probe policy denies, so it is not applying the profile",
-        )
-        .at("seatbelt"));
-    }
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    // A refused read and a rejected policy both exit non-zero, so they are told apart by what the
-    // kernel or the tool said rather than by the status.
-    if stderr.contains("Operation not permitted") || stderr.contains("Permission denied") {
-        return Ok(());
-    }
-    Err(Error::new(
-        ErrorKind::Unsupported,
-        format!(
-            "sandbox-exec could not apply a profile on this host: {}",
-            stderr.trim()
-        ),
-    )
-    .at("seatbelt"))
+/// A binary that cannot be started is the same failure whatever the profile says.
+fn start_failure(error: &std::io::Error) -> Error {
+    Error::unsupported(format!("sandbox-exec could not be started: {error}")).at("seatbelt")
 }
