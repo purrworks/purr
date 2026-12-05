@@ -19,6 +19,13 @@ mod log;
 mod manager;
 mod process;
 mod session;
+// The manager whose lifetime is also its egress transport's is used by the two hosts that have one;
+// `local` has none, so it is gated on the hosts that do rather than carried dead in every build.
+#[cfg(any(
+    all(feature = "sandbox-bwrap", target_os = "linux"),
+    all(feature = "sandbox-seatbelt", target_os = "macos")
+))]
+pub(super) mod managed;
 
 use std::sync::Arc;
 

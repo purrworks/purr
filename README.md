@@ -21,7 +21,7 @@ graph. An implementation lives inside the capability it serves —
 `inference/driver/`, `sandbox/host/`, `skill/index/` — so a driver binds a vendor and a
 sandbox host binds a platform, and neither leaks into the other.
 
-Six ship today: `skill-directory`, a catalogue read from a directory of `SKILL.md`
+Seven ship today: `skill-directory`, a catalogue read from a directory of `SKILL.md`
 files; `openai`, a driver that answers a text turn over the OpenAI responses surface,
 an image over its image endpoints, speech or a transcript over its audio ones, a batch of
 documents into vectors over its embeddings endpoint, and typed questions into verdicts over its
@@ -32,13 +32,18 @@ reads its output by cursor and kills it — and confines nothing, which it decla
 pretends; `sandbox-bwrap`, a second host that delegates read and write mounts, an empty root and a
 network namespace to bubblewrap, and reaches `AllowList` and `Proxy` through a host-side proxy over
 a Unix socket — a read or write list left empty is the whole host, read-only or writable, because
-that is what `Files` says an empty list means; and `mcp`, an MCP server reached as a source of tools over a child process, a pair
+that is what `Files` says an empty list means; `sandbox-seatbelt`, a macOS host that hands the profile
+`(deny default)` plus read and write subpaths to `sandbox-exec`, and reaches the same proxy over a
+loopback port the profile allows and a token the boundary draws, because macOS has no `socat` bridge
+to a Unix socket; and `mcp`, an MCP server reached as a source of tools over a child process, a pair
 of streams or a Streamable HTTP endpoint. Every one of them is a feature: an implementation binds
 something outside this crate, and for both hosts and the MCP source that something includes a
-runtime, so enabling either means being on tokio. `sandbox-bwrap` also needs the external `bwrap`
-binary, and `AllowList` or `Proxy` additionally need `socat` inside the boundary. It compiles only
-for a Linux target: namespaces, mounts and `bwrap` itself are the kernel's, so no other platform
-carries a host that could not keep the boundary.
+runtime, so enabling one means being on tokio. `sandbox-bwrap` also needs the external `bwrap`
+binary, and `AllowList` or `Proxy` additionally need `socat` inside the boundary; it compiles only
+for a Linux target, because namespaces, mounts and `bwrap` itself are the kernel's.
+`sandbox-seatbelt` needs the platform's `sandbox-exec`, probes it when a boundary is opened, and
+compiles only for macOS: a build elsewhere carries no host rather than one that refuses every
+session.
 
 ## The modules
 
@@ -71,8 +76,9 @@ description, and does not know what they describe.
 No loop, no store, no session service, and no tool: a tool is your code, and this crate
 runs one rather than shipping any. Two drivers ship — `openai`, serving several endpoints of one
 vendor, and `anthropic`, serving the one endpoint that vendor is a conversation at — each behind a
-feature, and their code lives in `inference/driver/` beside the traits they implement. Two sandbox hosts ship — `sandbox-local`, which starts a process and confines nothing, and
-`sandbox-bwrap`, which hands read and write roots and a network namespace to bubblewrap — each
+feature, and their code lives in `inference/driver/` beside the traits they implement. Three sandbox hosts ship — `sandbox-local`, which starts a process and confines nothing;
+`sandbox-bwrap`, which hands read and write roots and a network namespace to bubblewrap; and
+`sandbox-seatbelt`, which hands read and write subpaths to a macOS Seatbelt profile — each
 behind its own feature like the rest, because a session needs a tokio runtime to run on. One tool source ships too — `mcp`,
 which reaches a server over a child process, a pair of streams or a Streamable HTTP endpoint and lists
 its tools through the same `Source` seam an application's own sources use.

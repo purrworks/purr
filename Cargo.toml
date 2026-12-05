@@ -46,6 +46,10 @@ sandbox-local = ["dep:tokio"]
 # runtime as `sandbox-local`, because a session is still tasks over two pipes; what it adds is a
 # command prefix that makes the OS enforce the confinement, and an external `bwrap` binary.
 sandbox-bwrap = ["dep:tokio"]
+# The macOS host draws the same kind of boundary with `sandbox-exec` instead. It is separate from
+# `sandbox-bwrap` because the two bind different operating systems, and a build asks for the host its
+# target has rather than carrying a host that refuses every session.
+sandbox-seatbelt = ["dep:tokio"]
 skill-directory = ["dep:yaml_serde"]
 openai = [
     "dep:base64",
@@ -203,6 +207,10 @@ required-features = ["tracing"]
 [[test]]
 name = "bwrap_host"
 required-features = ["sandbox-bwrap"]
+
+[[test]]
+name = "seatbelt_host"
+required-features = ["sandbox-seatbelt"]
 
 [dev-dependencies]
 # The trait this crate's async seams are written with. Already a core dependency, repeated here

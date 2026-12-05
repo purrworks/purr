@@ -29,6 +29,7 @@ paid with features rather than with dependencies:
 default = []
 sandbox-local = ["dep:tokio"]
 sandbox-bwrap = ["dep:tokio"]
+sandbox-seatbelt = ["dep:tokio"]
 skill-directory = ["dep:yaml_serde"]
 openai = ["dep:reqwest", "dep:rustls", "dep:eventsource-stream", "dep:futures-util", "dep:base64", "dep:tokio"]
 # A second driver names the same crates: they are what any driver over HTTP needs, not one vendor's.
@@ -48,12 +49,12 @@ Implementations live **inside the capability they serve**, in one subdirectory e
 because that is where a reader looks for them and because a driver and a sandbox host
 have nothing to say to each other:
 
-| Directory           | What it binds to                         | Example                                                                                                              |
-| ------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `inference/driver/` | a vendor, over a network                 | an HTTP client for one model provider                                                                                |
-| `sandbox/host/`     | a platform, through the operating system | `local`: a process on this machine, confined by nothing; `bwrap`: mounts and a network namespace drawn by bubblewrap |
-| `skill/index/`      | a place instructions are stored          | a directory of `SKILL.md` files                                                                                      |
-| `tool/mcp/`         | a protocol, over a pipe or a network     | `Mcp`: a server's tools, as a `Source`                                                                               |
+| Directory           | What it binds to                         | Example                                                                                                                                                             |
+| ------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `inference/driver/` | a vendor, over a network                 | an HTTP client for one model provider                                                                                                                               |
+| `sandbox/host/`     | a platform, through the operating system | `local`: a process on this machine, confined by nothing; `bwrap`: mounts and a network namespace drawn by bubblewrap; `seatbelt`: a profile drawn by macOS Seatbelt |
+| `skill/index/`      | a place instructions are stored          | a directory of `SKILL.md` files                                                                                                                                     |
+| `tool/mcp/`         | a protocol, over a pipe or a network     | `Mcp`: a server's tools, as a `Source`                                                                                                                              |
 
 `tool/` has one such directory and no tools of its own. A tool is the application's own code — that is
 what a tool _is_ — so this crate ships the mechanism that runs one; what `tool/mcp/` binds is a
@@ -123,11 +124,15 @@ inference/driver/    Auth              a credential shape: a bearer token, or a 
                      openai            text (whole or streamed), images, speech, transcription, embeddings, decisions
                      anthropic         one conversation, whole or streamed: prose, tool calls, thinking
 sandbox/host/        supervisor        one process per session: its pipes, its log by cursor, its exit, its lifecycle
+                      managed           the manager whose lifetime is also its egress transport's
+                     proxy             the host-side egress proxy behind AllowList and Proxy: policy, request parsing, relay
                      local             the host that applies no confinement, so the argv is the spec's own
                      bwrap             the host that turns a confine into bwrap mounts, a namespace and an argv wrapper
-                     managed           the manager that keeps the egress proxy alive with the boundary
-                     profile           the mounts, namespaces and argv a bwrap session runs with
-                     proxy             the host-side egress proxy behind AllowList and Proxy
+                      proxy            the proxy's Unix transport: the socket a socat bridge forwards to
+                      profile          the mounts, namespaces and argv a bwrap session runs with
+                     seatbelt          the host that turns a confine into a Seatbelt profile and a sandbox-exec argv
+                      loopback         the proxy's loopback transport, reachable only with the token the boundary drew
+                      profile          the policy a seatbelt session runs under, and the argv that applies it
 tool/mcp/            transport         where a server is, and the one connection this source keeps to it
                      content           a call result, mapped block by block or refused
                      error             a protocol failure, in this crate's vocabulary
@@ -142,8 +147,8 @@ runtime: two drain the pipes into the log, one owns the child for the session's 
 read is woken by a chunk rather than by a clock. That runtime is why each host is behind its own
 feature and not in every build.
 
-Six implementations ship today: the directory index, two vendor drivers, two sandbox hosts, and one
-tool source. `openai` and `anthropic` are one vendor each, and each directory grows one route at a time; the routes
+Seven implementations ship today: the directory index, two vendor drivers, three sandbox hosts, and
+one tool source. `openai` and `anthropic` are one vendor each, and each directory grows one route at a time; the routes
 a driver does not carry are absent from its option types, not stubbed behind them. `local` starts a
 real process, passes it an allow-listed environment, reads its two streams by cursor, writes to its
 input and kills it; it refuses a pty, a file boundary, a network posture and a resource ceiling,
@@ -151,16 +156,18 @@ because it can keep none of them. `bwrap` starts the same process inside an empt
 read root into a read-only mount and each write root into a writable one, unshares a network
 namespace, and enforces `AllowList` and `Proxy` through a host-side proxy reached over a Unix socket;
 it needs the external `bwrap` binary, and those two modes additionally need `socat` and a shell inside
-the boundary.
+the boundary. `seatbelt` hands the same process to `sandbox-exec` under a profile generated from the
+confine, and reaches the same host-side proxy over a loopback port the profile allows and a token the
+boundary draws, because macOS has no `socat` bridge to a Unix socket. It is compiled only for macOS.
 
-All six are features, and each sandbox host is one for the same reason the drivers are: it binds
-something outside the crate. What it binds is a runtime, so `sandbox-local` and `sandbox-bwrap` are
-what buy the tasks. A build that enables nothing compiles no implementation and runs no command; a
+All seven are features, and each sandbox host is one for the same reason the drivers are: it binds
+something outside the crate. What it binds is a runtime, so `sandbox-local`, `sandbox-bwrap` and
+`sandbox-seatbelt` are what buy the tasks. A build that enables nothing compiles no implementation and runs no command; a
 caller who wants one writes its name down.
 
-A directory names what it has rather than what it might: a tree that listed `seatbelt` would send a
-reader to enable a feature that does not exist, which is the failure a document about a tree nobody
-has always causes.
+A directory names what it has rather than what it might: a tree that listed a host nobody had written
+would send a reader to enable a feature that does not exist, which is the failure a document about a
+tree nobody has always causes.
 
 Dependencies point one way:
 
@@ -380,16 +387,16 @@ Always present, and three is the whole list:
 An implementation that needs a crate adds its own row here, behind a feature, and `dep:` keeps an
 implementation that is not enabled out of the dependency graph entirely.
 
-| Feature                                                        | Crate                | Why                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| -------------------------------------------------------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `skill-directory`                                              | `yaml_serde`         | `SKILL.md` frontmatter is YAML, and a directory index is the only thing that has to parse it. The core never reads a file, so a caller who does not enable it never carries a YAML parser.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `openai`, `anthropic`, `mcp`                                   | `reqwest`            | A vendor's HTTP surface, and the client under the MCP Streamable HTTP transport. Default features are off: the default set selects native-tls, and which TLS stack a binary links is the binary's decision. It is asked for `rustls-no-provider`, so the provider is whoever links one — the next row. `rmcp` names the same crate rather than a second HTTP client, so a build has one of these in it and not two.                                                                                                                                                                                                                                                                |
-| `openai`, `anthropic`, `mcp`                                   | `rustls`             | The provider, linked here rather than chosen by `reqwest`. `reqwest` 0.13 has no ring feature: its `rustls` feature expands to aws-lc-rs, a C and CMake build that a library would then require of every machine that compiles it, which is what this crate had on 0.12 and keeps. So the manifest asks for `rustls-no-provider`, enables exactly one provider — ring — and installs it where it builds a client, because `reqwest` reads the installed default rather than deriving one from crate features. The trust store is the platform's, through `rustls-platform-verifier`, so the bundled-root-list rule is untouched.                                                   |
-| `mcp`                                                          | `rmcp`               | The MCP protocol, as a client. A source that speaks a wire needs a decoder for that wire, and a hand-written one is a bug per edge case. Default features are off because `server` is in them: a library that reaches servers compiles no server.                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `openai`, `anthropic`                                          | `eventsource-stream` | Server-sent events are a wire format with edge cases (CRLF, multi-line `data:`, a boundary that spans reads), and parsing them by hand is a bug per edge case.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `openai`, `anthropic`                                          | `futures-util`       | `.next()` over the event stream `eventsource-stream` produces.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `openai`, `anthropic`, `mcp`                                   | `base64`             | Inline media travels as a data URL, and an answer's bytes arrive base64-encoded — including an MCP block's payload, which has no other encoding on that wire.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `openai`, `anthropic`, `sandbox-local`, `sandbox-bwrap`, `mcp` | `tokio`              | For a driver, the `time` module: a stream that says nothing is a timeout, and hand-rolling that clock is a wheel the ecosystem already has. For the host: `process` and `io-util` for the pipes, `rt` for the tasks that drain them, `sync` for the wakeup a parked read waits on, `macros` for racing the child's exit against a kill, and `net` for the Unix-socket egress proxy that makes `AllowList` and `Proxy` real. For the MCP source, `process` starts a server and `sync` is the lock its connection state sits behind. Cargo unifies features, so a build that enables only `openai` compiles the process machinery too — the cost of one crate serving five features. |
+| Feature                                                                            | Crate                | Why                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ---------------------------------------------------------------------------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skill-directory`                                                                  | `yaml_serde`         | `SKILL.md` frontmatter is YAML, and a directory index is the only thing that has to parse it. The core never reads a file, so a caller who does not enable it never carries a YAML parser.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `openai`, `anthropic`, `mcp`                                                       | `reqwest`            | A vendor's HTTP surface, and the client under the MCP Streamable HTTP transport. Default features are off: the default set selects native-tls, and which TLS stack a binary links is the binary's decision. It is asked for `rustls-no-provider`, so the provider is whoever links one — the next row. `rmcp` names the same crate rather than a second HTTP client, so a build has one of these in it and not two.                                                                                                                                                                                                                                                                                                                       |
+| `openai`, `anthropic`, `mcp`                                                       | `rustls`             | The provider, linked here rather than chosen by `reqwest`. `reqwest` 0.13 has no ring feature: its `rustls` feature expands to aws-lc-rs, a C and CMake build that a library would then require of every machine that compiles it, which is what this crate had on 0.12 and keeps. So the manifest asks for `rustls-no-provider`, enables exactly one provider — ring — and installs it where it builds a client, because `reqwest` reads the installed default rather than deriving one from crate features. The trust store is the platform's, through `rustls-platform-verifier`, so the bundled-root-list rule is untouched.                                                                                                          |
+| `mcp`                                                                              | `rmcp`               | The MCP protocol, as a client. A source that speaks a wire needs a decoder for that wire, and a hand-written one is a bug per edge case. Default features are off because `server` is in them: a library that reaches servers compiles no server.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `openai`, `anthropic`                                                              | `eventsource-stream` | Server-sent events are a wire format with edge cases (CRLF, multi-line `data:`, a boundary that spans reads), and parsing them by hand is a bug per edge case.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `openai`, `anthropic`                                                              | `futures-util`       | `.next()` over the event stream `eventsource-stream` produces.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `openai`, `anthropic`, `mcp`                                                       | `base64`             | Inline media travels as a data URL, and an answer's bytes arrive base64-encoded — including an MCP block's payload, which has no other encoding on that wire.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `openai`, `anthropic`, `sandbox-local`, `sandbox-bwrap`, `sandbox-seatbelt`, `mcp` | `tokio`              | For a driver, the `time` module: a stream that says nothing is a timeout, and hand-rolling that clock is a wheel the ecosystem already has. For the host: `process` and `io-util` for the pipes, `rt` for the tasks that drain them, `sync` for the wakeup a parked read waits on, `macros` for racing the child's exit against a kill, and `net` for the egress proxy that makes `AllowList` and `Proxy` real, over a Unix socket for `bwrap` and a loopback port for `seatbelt`. For the MCP source, `process` starts a server and `sync` is the lock its connection state sits behind. Cargo unifies features, so a build that enables only `openai` compiles the process machinery too — the cost of one crate serving five features. |
 
 | `tracing` | `tracing` | The events this crate emits about its own work. Default features are off and `std` is on: the attribute macro and the `log` bridge are things a library does not need, and a subscriber is the application's. `dep:` keeps it out of a build that did not ask, so the core stays three crates. |
 
@@ -495,7 +502,7 @@ like one that is enforced. The check lives in the sandbox rather than in each
 backend, because a mechanism that forgot to ask would be indistinguishable from one
 that asked and passed.
 
-Two hosts ship, and what each declares is the point of it. `sandbox::host::local` starts a real
+Three hosts ship, and what each declares is the point of it. `sandbox::host::local` starts a real
 process, sets its working directory and an allow-listed environment, reads the two output streams by
 cursor, writes its input and kills it. It reports `env_allow_list`, `signal` and `max_output_bytes` as
 `true`, every confinement dimension as `false`, and `tty` as `false`: a pty is a kernel allocation,
@@ -520,10 +527,36 @@ not run at half strength. The host is compiled only for a Linux target: the name
 asks for are the kernel's, and a platform without them would carry a host that refuses every session
 it was handed.
 
-| Host    | Files                                              | Network                                                                    | Environment | Resources                                | Sessions |
-| ------- | -------------------------------------------------- | -------------------------------------------------------------------------- | ----------- | ---------------------------------------- | -------- |
-| `local` | none                                               | none                                                                       | allow-list  | output cap                               | signal   |
-| `bwrap` | read-only and writable mounts; no pty, no deadline | `DenyAll`, `AllowList`, `Proxy`; no `socks5` upstream, no TLS interception | allow-list  | output cap; memory, CPU and disk refused | signal   |
+`sandbox::host::seatbelt` is the macOS host, and it draws its boundary the way the platform does:
+`open` generates a profile — `(deny default)`, then one `(allow file-read* (subpath …))` per read root
+and one `(allow file-write* (subpath …))` per write root — and hands it to `sandbox-exec -p` in front
+of the session's own argv. An empty read list is the whole host read-only and an empty write list makes
+it writable, the same reading `bwrap` gives them; a narrowed read list has to cover the base runtime
+paths (`/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/private/etc`) or `open` refuses it, which is
+what a profile that cannot start a process would otherwise discover at the first command. `DenyAll`
+emits no network rule at all. `Default` emits `(allow network*)`, because a deny-default profile has
+to say explicitly that it leaves the network alone — this is the one posture the host grants
+wholesale rather than narrows, and a `Default` that also names an allow list or a proxy is refused
+at `net`. `AllowList` and `Proxy` emit exactly one — `(remote ip "localhost:PORT")`
+— and apply the policy in this crate's proxy, reached over a loopback port with a token drawn per
+boundary, rather than in SBPL: a second implementation of `NetPolicy` in the profile language would
+answer differently from the one `bwrap` runs, and macOS resolves names through `mDNSResponder`, so a
+filter on the sandbox's own resolver would be a rule about a socket rather than a rule about a host.
+`sandbox-exec` is deprecated in its 2017 manual page but has no replacement for an ordinary process,
+so `open` runs two probes: `(allow default)` must let a read of `/private/etc/hosts` succeed, which
+proves the binary starts and the policy language parses, and `(deny default)(allow process-exec)`
+must refuse the same read, which proves the profile is enforced. A missing binary, a first run the
+tool rejects (its stderr is in the message) and a second run that succeeds are alike `Unsupported`:
+a policy that fails to parse must not read as a boundary that runs. No error text is matched, so a
+host whose locale spells the refusal differently is not mistaken for one that did not refuse. The
+host is compiled
+only for macOS, because `sandbox-exec` is the platform's.
+
+| Host       | Files                                                | Network                                                                                           | Environment | Resources                                | Sessions |
+| ---------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ----------- | ---------------------------------------- | -------- |
+| `local`    | none                                                 | none                                                                                              | allow-list  | output cap                               | signal   |
+| `bwrap`    | read-only and writable mounts; no pty, no deadline   | `DenyAll`, `AllowList`, `Proxy`; no `socks5` upstream, no TLS interception                        | allow-list  | output cap; memory, CPU and disk refused | signal   |
+| `seatbelt` | read-only and writable subpaths; no pty, no deadline | `Default` (wholesale), `DenyAll`, `AllowList`, `Proxy`; no `socks5` upstream, no TLS interception | allow-list  | output cap; memory, CPU and disk refused | signal   |
 
 The output cap is the one ceiling `local` keeps, because a log is a thing the host owns rather than
 a thing the OS must enforce. The room is fixed when the session starts — the narrower of the

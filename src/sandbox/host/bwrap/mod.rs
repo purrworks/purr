@@ -49,7 +49,6 @@
 #[cfg(test)]
 mod tests;
 
-mod managed;
 mod profile;
 mod proxy;
 
@@ -58,13 +57,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use managed::Managed;
 use profile::{Profile, default_base, probe, probe_tools, validate_net};
-use proxy::Proxy;
 
+use super::supervisor::managed::Managed;
 use super::supervisor::{Spawn, Supervisor};
 use crate::error::{Error, Result};
 use crate::sandbox::{Backend, BackendCapabilities, Confine, NetMode, SessionManager};
+use proxy::Proxy;
 
 /// A host that draws the boundary with bubblewrap.
 ///
