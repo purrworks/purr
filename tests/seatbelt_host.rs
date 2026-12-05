@@ -258,6 +258,34 @@ async fn an_allow_list_reaches_the_host_it_names_and_no_other() {
 }
 
 #[tokio::test]
+async fn a_session_hears_only_what_its_command_wrote() {
+    // `sandbox-exec` execs the command, so anything it prints lands in the session's own streams.
+    // This asserts the streams are the command's: a wrapper that starts talking — a deprecation
+    // notice, a warning — is a fact about the boundary the caller can see, not a footnote.
+    let Some(_) = skip("sandbox-exec") else {
+        return;
+    };
+    let manager = open(&read_only()).await;
+    let (exit, stdout, stderr) = run(
+        &manager,
+        "quiet",
+        &["/bin/sh", "-c", "printf out; printf err >&2"],
+    )
+    .await;
+    manager.close().await.unwrap();
+
+    assert_eq!(exit.code, Some(0), "{}: {stderr}", ended(&exit));
+    assert_eq!(
+        stdout, "out",
+        "the boundary wrote to a session's stdout: {stdout:?}"
+    );
+    assert_eq!(
+        stderr, "err",
+        "the boundary wrote to a session's stderr: {stderr:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_write_outside_the_write_list_is_denied() {
     let Some(_) = skip("sandbox-exec") else {
         return;

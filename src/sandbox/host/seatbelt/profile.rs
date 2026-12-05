@@ -32,15 +32,15 @@ pub(super) const DEFAULT_BASE: [&str; 6] = [
 /// A process cannot start without executing, forking and reading `sysctl`; these are the boundary
 /// admitting that, not the caller's policy. They are deliberately short, and each is a statement
 /// about macOS rather than about this crate — the file reads that a running process needs are
-/// supposed to come from the read roots, including the base runtime set. `(allow mach-lookup)` is
-/// the widest grant here: it names no service, because the minimal set is not known without a macOS
-/// runner, so a reader must not read this list as tight.
-const RUNTIME: [&str; 6] = [
+/// supposed to come from the read roots, including the base runtime set. No service is granted by
+/// name: `mach-lookup` is absent because the commands this host runs start and finish without one,
+/// and a session that does need one fails loudly rather than reaching it through a grant nobody
+/// chose.
+const RUNTIME: [&str; 5] = [
     "(allow process-exec)",
     "(allow process-fork)",
     "(allow signal (target self))",
     "(allow sysctl-read)",
-    "(allow mach-lookup)",
     "(allow file-write-data (literal \"/dev/null\"))",
 ];
 
