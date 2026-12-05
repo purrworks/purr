@@ -47,9 +47,10 @@
 //! It does not allocate a pty, does not impose a deadline, does not cap memory or disk, does not
 //! confine Unix sockets, and does not terminate TLS for `CONNECT` traffic; those are refused by the
 //! shared supervisor or by [`Enforcement::can_enforce`](crate::sandbox::Enforcement::can_enforce),
-//! not silently dropped. It also does not narrow `(allow mach-lookup)`, the widest grant in the
-//! profile: a service set small enough to name is an open item for a macOS runner, not a claim made
-//! here. The environment allow-list and the output cap are the supervisor's, and
+//! not silently dropped. It also grants no Mach service: `mach-lookup` is absent, so a command that
+//! needs one is refused by the boundary rather than reaching it through a grant nobody chose, and a
+//! set named service by service stays an open item for a macOS runner rather than a claim made here.
+//! The environment allow-list and the output cap are the supervisor's, and
 //! are declared as such. A client that ignores `HTTP_PROXY` reaches nothing, and a tunnelled
 //! `CONNECT` is judged by host and port rather than by content.
 //!
