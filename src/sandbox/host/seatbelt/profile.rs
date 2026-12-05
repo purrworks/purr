@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::super::supervisor::Spawn;
 use crate::error::{Error, Result};
+use crate::sandbox::files::covers;
 use crate::sandbox::{
     BackendCapabilities, Confine, Enforcement, Files, NetMode, NetPolicy, SessionFeatures,
     SessionSpec,
@@ -207,11 +208,7 @@ pub(super) fn default_base() -> Vec<PathBuf> {
 /// Whether one of the roots covers `path` as a subtree.
 fn covered(roots: &[String], path: &Path) -> bool {
     let path = path.to_string_lossy();
-    roots.iter().any(|root| {
-        root == "/"
-            || path == root.as_str()
-            || (path.starts_with(root) && path.as_bytes().get(root.len()) == Some(&b'/'))
-    })
+    roots.iter().any(|root| covers(root, &path))
 }
 
 /// A path as an SBPL string literal.

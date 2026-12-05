@@ -129,7 +129,7 @@ fn clean(path: &str) -> String {
 }
 
 /// Whether `parent` covers `child` as a subtree.
-fn covers(parent: &str, child: &str) -> bool {
+pub(in crate::sandbox) fn covers(parent: &str, child: &str) -> bool {
     child == parent
         || (child.starts_with(parent)
             && (parent.ends_with('/') || child.as_bytes().get(parent.len()) == Some(&b'/')))
