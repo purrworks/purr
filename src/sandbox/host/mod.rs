@@ -32,6 +32,10 @@
 pub mod bwrap;
 #[cfg(feature = "sandbox-local")]
 pub mod local;
+// A host bound to one operating system is compiled only there: a build elsewhere carries no host
+// rather than one that would refuse every session.
+#[cfg(all(feature = "sandbox-seatbelt", target_os = "macos"))]
+pub mod seatbelt;
 // `local` uses the supervisor everywhere; `bwrap` and `seatbelt` only where each compiles, so the
 // gate is the union of the hosts that do. A build with one of them off its platform therefore
 // carries no process host at all, which is what keeps `-D warnings` from calling the unused one

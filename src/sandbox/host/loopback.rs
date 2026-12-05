@@ -209,7 +209,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_loopback_request_without_the_token_is_refused() {
-        let proxy = Loopback::start(&policy(&["example.com"])).await.unwrap();
+        let proxy = Loopback::start(&policy(&["allowed.example"]))
+            .await
+            .unwrap();
         let response = request(&proxy, None).await;
         assert!(
             response.starts_with("HTTP/1.1 401 "),
@@ -219,8 +221,12 @@ mod tests {
 
     #[tokio::test]
     async fn another_boundarys_token_does_not_open_this_one() {
-        let first = Loopback::start(&policy(&["example.com"])).await.unwrap();
-        let second = Loopback::start(&policy(&["example.com"])).await.unwrap();
+        let first = Loopback::start(&policy(&["allowed.example"]))
+            .await
+            .unwrap();
+        let second = Loopback::start(&policy(&["allowed.example"]))
+            .await
+            .unwrap();
         let credential = format!("Basic {}", basic_credential(&url_token(&first)));
         let response = request(&second, Some(&credential)).await;
         assert!(
@@ -231,18 +237,22 @@ mod tests {
 
     #[tokio::test]
     async fn the_token_lets_the_policy_answer_for_the_destination() {
-        let proxy = Loopback::start(&policy(&["example.com"])).await.unwrap();
+        let proxy = Loopback::start(&policy(&["allowed.example"]))
+            .await
+            .unwrap();
         let credential = format!("Basic {}", basic_credential(&url_token(&proxy)));
         let response = request(&proxy, Some(&credential)).await;
         assert!(
             response.starts_with("HTTP/1.1 403 "),
-            "a request that carries the token must reach the policy, which denies this host: {response}"
+            "a request that carries the token must reach the policy, which denies `example.com`: {response}"
         );
     }
 
     #[tokio::test]
     async fn the_url_carries_the_token_as_userinfo_and_the_bound_port() {
-        let proxy = Loopback::start(&policy(&["example.com"])).await.unwrap();
+        let proxy = Loopback::start(&policy(&["allowed.example"]))
+            .await
+            .unwrap();
         let token = url_token(&proxy);
         assert_eq!(
             proxy.url(),
