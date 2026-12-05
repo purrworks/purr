@@ -125,6 +125,8 @@ inference/driver/    Auth              a credential shape: a bearer token, or a 
 sandbox/host/        supervisor        one process per session: its pipes, its log by cursor, its exit, its lifecycle
                      local             the host that applies no confinement, so the argv is the spec's own
                      bwrap             the host that turns a confine into bwrap mounts, a namespace and an argv wrapper
+                     managed           the manager that keeps the egress proxy alive with the boundary
+                     profile           the mounts, namespaces and argv a bwrap session runs with
                      proxy             the host-side egress proxy behind AllowList and Proxy
 tool/mcp/            transport         where a server is, and the one connection this source keeps to it
                      content           a call result, mapped block by block or refused

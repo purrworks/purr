@@ -7,8 +7,10 @@
 
 use std::path::PathBuf;
 
+use super::profile::{PROXY_DIR, Profile, ProxyEndpoint, namespace_args, resolved, shell_quote};
 use super::*;
-use crate::sandbox::{Files, NetPolicy};
+use crate::error::ErrorKind;
+use crate::sandbox::{Files, NetMode, NetPolicy, SessionSpec};
 
 fn profile() -> Profile {
     Profile {

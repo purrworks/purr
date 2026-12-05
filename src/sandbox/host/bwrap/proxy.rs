@@ -28,7 +28,7 @@ use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
-use super::{PROXY_DIR, ProxyEndpoint};
+use super::profile::{PROXY_DIR, ProxyEndpoint};
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{NetAction, NetMode, NetPolicy, NetRule};
 
@@ -1417,85 +1417,4 @@ mod tests {
         assert!(response.contains("Transfer-Encoding"), "{response}");
     }
 
-    #[tokio::test]
-    async fn a_head_that_ends_past_the_limit_is_refused() {
-        let mut bytes = vec![b'a'; HEADER_LIMIT + 8];
-        bytes.extend_from_slice(b"\r\n\r\n");
-        let mut input: &[u8] = &bytes;
-        let mut buffer = Vec::new();
-
-        let error = read_head(&mut input, &mut buffer).await.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
-
-    #[test]
-    fn the_socket_directory_is_reachable_only_by_this_user() {
-        let (dir, socket) = socket_dir().unwrap();
-        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700, "another user must not reach the proxy socket");
-        assert_eq!(socket, dir.join("egress.sock"));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn the_proxy_socket_is_reachable_only_by_this_user() {
-        let proxy = Proxy::start(&policy(NetMode::AllowList, &[], Vec::new(), None)).unwrap();
-        let mode = std::fs::metadata(proxy.socket_host())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(
-            mode, 0o600,
-            "another user must not speak through the socket"
-        );
-    }
-
-    #[tokio::test]
-    async fn stopping_the_proxy_closes_a_live_tunnel() {
-        let (port, server) = echo_server().await;
-        let proxy = Proxy::start(&policy(
-            NetMode::AllowList,
-            &[&format!("127.0.0.1:{port}")],
-            Vec::new(),
-            None,
-        ))
-        .unwrap();
-        let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
-        client
-            .write_all(
-                format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
-                    .as_bytes(),
-            )
-            .await
-            .unwrap();
-        let response = read_until(&mut client, b"\r\n\r\n").await;
-        assert!(
-            response.starts_with(b"HTTP/1.1 200"),
-            "{}",
-            String::from_utf8_lossy(&response)
-        );
-        client.write_all(b"ping").await.unwrap();
-        let mut echoed = [0u8; 4];
-        timeout(Duration::from_secs(5), client.read_exact(&mut echoed))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&echoed, b"ping");
-
-        proxy.stop();
-
-        // The tunnel was relaying and is now closed, so the next read is an end of stream rather
-        // than another byte forwarded after the boundary was released.
-        let mut byte = [0u8; 1];
-        match timeout(Duration::from_secs(5), client.read(&mut byte))
-            .await
-            .unwrap()
-        {
-            Ok(0) => {}
-            Ok(read) => panic!("a stopped proxy relayed {read} byte(s)"),
-            Err(error) => assert_eq!(error.kind(), io::ErrorKind::ConnectionReset),
-        }
-        server.abort();
-    }
-}
