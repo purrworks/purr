@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use purr_kit::sandbox::host::seatbelt::Seatbelt;
 use purr_kit::sandbox::{
-    Confine, EnvPolicy, Files, NetMode, NetPolicy, Sandbox, SessionManager, SessionOutput,
-    SessionSpec, SessionStream,
+    Confine, EnvPolicy, Files, NetMode, NetPolicy, Sandbox, SessionExit, SessionManager,
+    SessionOutput, SessionSpec, SessionStream,
 };
 
 /// The binaries this host is a front end for, on this machine.
@@ -66,7 +66,7 @@ async fn run(
     manager: &Arc<dyn SessionManager>,
     id: &str,
     argv: &[&str],
-) -> (Option<i32>, String, String) {
+) -> (SessionExit, String, String) {
     let spec = SessionSpec {
         id: id.to_owned(),
         argv: argv.iter().map(|argument| (*argument).to_owned()).collect(),
@@ -81,10 +81,21 @@ async fn run(
         .expect("a seatbelt session ends within thirty seconds")
         .expect("the session's output is readable");
     (
-        exit.code,
+        exit,
         text(&output, SessionStream::Stdout),
         text(&output, SessionStream::Stderr),
     )
+}
+
+/// How a session ended, in the words a failing assertion needs: the code, or the signal.
+fn ended(exit: &SessionExit) -> String {
+    match exit.code {
+        Some(code) => format!("the session exited {code}"),
+        None => format!(
+            "the session ended by signal {:?} ({:?})",
+            exit.signal, exit.reason
+        ),
+    }
 }
 
 /// A single-quoted word a shell reads back verbatim.
@@ -158,7 +169,7 @@ async fn a_denied_network_reaches_nothing() {
     let manager = open(&confine).await;
 
     let url = format!("http://127.0.0.1:{port}/");
-    let (code, _stdout, stderr) = run(
+    let (exit, _stdout, stderr) = run(
         &manager,
         "deny",
         &[&curl.display().to_string(), "-sS", "--noproxy", "", &url],
@@ -166,7 +177,12 @@ async fn a_denied_network_reaches_nothing() {
     .await;
     manager.close().await.unwrap();
 
-    assert_ne!(code, Some(0), "a denied network left the sandbox");
+    assert_ne!(
+        exit.code,
+        Some(0),
+        "a denied network left the sandbox: {}",
+        ended(&exit)
+    );
     assert!(!stderr.is_empty(), "a denied dial says why it failed");
     assert!(
         received.recv_timeout(Duration::from_millis(200)).is_err(),
@@ -192,7 +208,7 @@ async fn an_allow_list_reaches_the_host_it_names_and_no_other() {
     let manager = open(&confine).await;
     let curl = curl.display().to_string();
 
-    let (code, stdout, stderr) = run(
+    let (exit, stdout, stderr) = run(
         &manager,
         "allowed",
         &[
@@ -204,12 +220,17 @@ async fn an_allow_list_reaches_the_host_it_names_and_no_other() {
         ],
     )
     .await;
-    assert_eq!(code, Some(0), "the allowed host was refused: {stderr}");
+    assert_eq!(
+        exit.code,
+        Some(0),
+        "the allowed host was refused: {}: {stderr}",
+        ended(&exit)
+    );
     assert!(stdout.contains("relayed"), "the answer came back: {stdout}");
     assert!(allowed_traffic.recv_timeout(Duration::from_secs(5)).is_ok());
 
     // `-f` turns the proxy's refusal into a non-zero exit instead of a body to print.
-    let (code, stdout, stderr) = run(
+    let (exit, stdout, stderr) = run(
         &manager,
         "refused",
         &[
@@ -223,7 +244,7 @@ async fn an_allow_list_reaches_the_host_it_names_and_no_other() {
     .await;
     manager.close().await.unwrap();
 
-    assert_ne!(code, Some(0), "an unlisted host was reached: {stdout}");
+    assert_ne!(exit.code, Some(0), "an unlisted host was reached: {stdout}");
     assert!(
         stderr.contains("403"),
         "the refusal names its status: {stderr}"
@@ -263,17 +284,22 @@ async fn a_write_outside_the_write_list_is_denied() {
     let manager = open(&confine).await;
 
     let inside = dir.join("allowed");
-    let (code, _stdout, stderr) = run(
+    let (exit, _stdout, stderr) = run(
         &manager,
         "write-inside",
         &["/bin/sh", "-c", &format!("printf ok > {}", quote(&inside))],
     )
     .await;
-    assert_eq!(code, Some(0), "a declared write was refused: {stderr}");
+    assert_eq!(
+        exit.code,
+        Some(0),
+        "a declared write was refused: {}: {stderr}",
+        ended(&exit)
+    );
     assert!(inside.is_file());
 
     let outside = Path::new("/private/tmp/purr-kit-e2e-denied");
-    let (code, _stdout, stderr) = run(
+    let (exit, _stdout, stderr) = run(
         &manager,
         "write-outside",
         &["/bin/sh", "-c", &format!("printf no > {}", quote(outside))],
@@ -281,7 +307,12 @@ async fn a_write_outside_the_write_list_is_denied() {
     .await;
     manager.close().await.unwrap();
 
-    assert_ne!(code, Some(0), "a write outside the list succeeded");
+    assert_ne!(
+        exit.code,
+        Some(0),
+        "a write outside the list succeeded: {}",
+        ended(&exit)
+    );
     assert!(
         stderr.contains("Operation not permitted") || stderr.contains("Permission denied"),
         "the refusal names the denial: {stderr}"
@@ -305,7 +336,7 @@ async fn the_environment_is_only_what_the_allow_list_names() {
     };
     let manager = open(&confine).await;
 
-    let (code, stdout, stderr) = run(
+    let (exit, stdout, stderr) = run(
         &manager,
         "env",
         &["/bin/sh", "-c", "printf '%s|%s' \"${HOME-}\" \"${USER-}\""],
@@ -313,7 +344,12 @@ async fn the_environment_is_only_what_the_allow_list_names() {
     .await;
     manager.close().await.unwrap();
 
-    assert_eq!(code, Some(0), "the probe command failed: {stderr}");
+    assert_eq!(
+        exit.code,
+        Some(0),
+        "the probe command failed: {}: {stderr}",
+        ended(&exit)
+    );
     if let Some(home) = parent_home {
         assert!(stdout.starts_with(&format!("{home}|")), "{stdout}");
     }
