@@ -307,6 +307,9 @@ feature，因为那组默认里有 `server`。不想要 MCP 客户端的构建�
 | `openai`、`anthropic`                                                              | `eventsource-stream` | server-sent events 是一个有边角情形的线格式（CRLF、多行 `data:`、跨读边界的分片），手写解析就是每个边角一个 bug。                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `openai`、`anthropic`                                                              | `futures-util`       | 在 `eventsource-stream` 产出的流上取 `.next()`。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `openai`、`anthropic`、`mcp`                                                       | `base64`             | 内联媒体按 data URL 走，答案里的字节也是 base64 回来的——包括 MCP 一块里的载荷，那套协议上没有别的编码。                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `sandbox-bwrap`、`sandbox-seatbelt`                                                | `hyper`              | 出站代理的 HTTP/1.1 那一半。手写一个解析器就是每个边角情形一个 bug，而守住边界的那几个判断——令牌先于规则、规则先于白名单、白名单先于拨号——本来就是这份代码自己的，与解析器无关。只开 `http1` 加上它需要的 `client` 与 `server`：沙箱的流量不说 HTTP/2，默认那组还带着这个 crate 的宿主不会跑的机器。藏在 `dep:` 后面，所以不启用代理的构建不背一套 HTTP 栈。                                                                                                                                                                     |
+| `sandbox-bwrap`、`sandbox-seatbelt`                                                | `hyper-util`         | `TokioIo`，hyper 的 IO trait 与 tokio 之间的适配器，正是它让同一份代理代码既能对 `bwrap` 桥接转发来的 `UnixStream` 说话，也能对 `seatbelt` 的环回端口或上游代理的 `TcpStream` 说话。只要了 `tokio` 这一块；hyper-util 另外带的客户端与服务端辅助是这个 crate 不用的。                                                                                                                                                                                                                                                            |
+| `sandbox-bwrap`、`sandbox-seatbelt`                                                | `http-body-util`     | body 的适配器：`Limited` 在拨号之前就把请求体限制住，`Full` 是这个代理自己写的那页回答。                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `openai`、`anthropic`、`sandbox-local`、`sandbox-bwrap`、`sandbox-seatbelt`、`mcp` | `tokio`              | 对驱动来说是 `time` 模块：一个不出声的流就是超时，而自己造这座钟是生态里已经有的轮子。对宿主来说：`process` 与 `io-util` 给管道，`rt` 给读管道的任务，`sync` 给停住的读等的那次唤醒，`macros` 给「子进程退出」与「一次 kill」之间的竞速，`net` 给让 `AllowList` 与 `Proxy` 真正成立的出站代理：`bwrap` 走 Unix socket，`seatbelt` 走环回端口。对 MCP 来源来说：`process` 启动服务器，`sync` 是它连接状态后面那把锁。cargo 会合并 feature，所以只开 `openai` 的构建也会编译进进程相关的机器——一个 crate 服务五个 feature 的代价。 |
 
 | `tracing` | `tracing` | 这个 crate 对自身工作发出的事件。默认特性关闭、只开 `std`：属性宏和 `log` 桥接是库不需要的东西，订阅者是应用的。`dep:` 让它不进入没有要求它的构建，核心因此仍是三个 crate。 |
@@ -323,6 +326,14 @@ feature 以 `dep:` 指名，这样就没有哪个能躺在 manifest 里无人可
 它不做什么。第二个宿主 `bwrap` 声称得更多，因为它把工作交给 bubblewrap：挂载按边界只读或可写，
 网络命名空间是真的，两个代理模式则走这个 crate 自己持有的宿主侧代理。第三个宿主 `seatbelt` 只在
 macOS 上编译，它把边界交给 `sandbox-exec` 和一份由边界生成的策略。
+
+代理的 HTTP/1.1 那一半交给 `hyper`，而不是这个 crate 自己的解析器：要守住的是一条策略——先令牌，
+再规则，再白名单，三者都过了才拨号——而手写解析器只带来每个边角情形一个 bug，对这条策略本身什么也
+没说。请求由 `hyper` 读入、头部由它限量、body 由它分帧、响应由它中继；`hyper-util` 的 `TokioIo` 让
+同一份代码既能对 `bwrap` 转发来的 `UnixStream` 说话，也能对 `seatbelt` 抵达的环回端口说话；
+`http-body-util` 在拨号之前就把请求体限制住。一条连接一个请求是故意保住的：keep-alive 关掉，所以
+第一个请求之后流水线过来的字节仍然不会被转发，`CONNECT` 也仍然是把 socket 交出去，而不是去猜它的
+字节到哪里为止。
 
 **`utils` 模块。** 不存在这个模块。没有判断什么该放进去的标准，也就什么都挡不住。小工具
 跟着它服务的类型走。

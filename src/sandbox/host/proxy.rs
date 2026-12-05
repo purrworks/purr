@@ -15,18 +15,38 @@
 //! upstream authentication. A policy that asks for one is refused where the boundary is built, never
 //! run with the part this module does not implement silently missing.
 //!
-//! One connection carries one request. A body is forwarded to the `Content-Length` it declares and no
-//! further, a chunked body is refused, and whatever a client pipelines behind a request is dropped
-//! rather than relayed: in `Proxy` mode the server is an HTTP proxy, which would dial whatever those
-//! bytes named, past every rule this module applied.
+//! The HTTP/1.1 side is hyper's: this module owns the policy that runs before anything is dialled,
+//! and hands hyper the framing it has already decided. One connection carries one request, because
+//! hyper's parser is told not to keep it alive, so a request a client pipelines behind the first is
+//! dropped rather than relayed: in `Proxy` mode the far side is an HTTP proxy, which would dial
+//! whatever those bytes named, past every rule this module applied. A body is read here first --
+//! chunked or not, up to `BODY_LIMIT` -- and forwarded as the length it turned out to be, so what
+//! the origin reads is the request this proxy checked and nothing follows it.
 
+use std::convert::Infallible;
+use std::future::Future;
 use std::io;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::body::{Body, Bytes, Frame, Incoming};
+use hyper::client::conn::http1::SendRequest;
+use hyper::header::{
+    CONNECTION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, PROXY_AUTHENTICATE,
+    PROXY_AUTHORIZATION,
+};
+use hyper::http::request::Parts;
+use hyper::service::service_fn;
+use hyper::upgrade::OnUpgrade;
+use hyper::{Method, Request, Response, StatusCode, Uri};
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 
 use crate::error::{Error, Result};
 use crate::sandbox::{NetAction, NetMode, NetPolicy, NetRule};
@@ -36,6 +56,23 @@ const HEADER_LIMIT: usize = 64 * 1024;
 
 /// How long a dial may take before it is a failure rather than a parked task.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The most of a request body this proxy holds.
+///
+/// A body is read here before it is forwarded, because the length this proxy declares has to be the
+/// length it read; a body it did not bound would also be memory it did not bound, so past this the
+/// request is refused rather than buffered.
+pub(super) const BODY_LIMIT: usize = 1024 * 1024;
+
+/// What a relayed body fails with.
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The connection an upstream response arrives on.
+///
+/// A hyper client hands back two halves: the response, whose body is pulled by whoever writes it,
+/// and the connection that keeps that body filled. This is the second half, driven beside the body
+/// so a response is streamed rather than read into memory first.
+type Drive = Pin<Box<dyn Future<Output = std::result::Result<(), hyper::Error>> + Send>>;
 
 /// What one connection may reach, and where an upstream proxy is.
 pub(in crate::sandbox::host) struct ProxyConfig {
@@ -252,36 +289,64 @@ fn parse_authority(authority: &str, default_port: u16) -> io::Result<(String, u1
 }
 
 pub(in crate::sandbox::host) async fn serve(
-    mut client: impl AsyncRead + AsyncWrite + Unpin,
+    client: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     config: Arc<ProxyConfig>,
     token: Option<Arc<str>>,
 ) -> io::Result<()> {
-    let mut buffer = Vec::with_capacity(1024);
-    let Some(end) = read_head(&mut client, &mut buffer).await? else {
-        return Ok(());
+    let (tunnels, pending) = mpsc::channel::<Tunnel>(1);
+    let service = service_fn(move |request: Request<Incoming>| {
+        let config = Arc::clone(&config);
+        let token = token.clone();
+        let tunnels = tunnels.clone();
+        async move { Ok::<_, Infallible>(answer(request, config, token, tunnels).await) }
+    });
+    let connection = hyper::server::conn::http1::Builder::new()
+        // One connection carries one request. With keep-alive, hyper would parse and answer the
+        // request a client pipelined behind the first, and in `Proxy` mode that request would name
+        // a destination no rule here ever saw.
+        .keep_alive(false)
+        .max_header_size(HEADER_LIMIT)
+        .serve_connection(TokioIo::new(client), service)
+        // A `CONNECT` ends by handing the socket over rather than by answering twice, and this is
+        // what leaves it upgraded for the tunnel to take.
+        .with_upgrades();
+    let (answered, ()) = tokio::join!(connection, hold_tunnel(pending));
+    answered.map_err(io::Error::other)
+}
+
+/// Waits for the one tunnel a connection may hand over, and carries it until it ends.
+///
+/// The service holds the only sender, so a connection that ends without a `CONNECT` closes the
+/// channel and this ends with it; a `serve` future that is dropped drops the tunnel too.
+async fn hold_tunnel(mut pending: mpsc::Receiver<Tunnel>) {
+    let Some(tunnel) = pending.recv().await else {
+        return;
     };
-    let body = buffer.split_off(end);
-    let request = match Request::parse(&buffer) {
-        Ok(request) => request,
-        Err(error) => return reply(&mut client, 400, &error.to_string()).await,
-    };
+    let _ = relay(tunnel).await;
+}
+
+/// Answers one request: the token first, then the tunnel or the forward.
+async fn answer(
+    request: Request<Incoming>,
+    config: Arc<ProxyConfig>,
+    token: Option<Arc<str>>,
+    tunnels: mpsc::Sender<Tunnel>,
+) -> Response<Reply> {
     // A transport that carries a token answers only a request that proves it knows it, and the
     // check comes before the policy: an unauthorized request must learn nothing about what the
     // boundary would have permitted.
     if let Some(token) = &token
-        && !carries_token(&request, token)
+        && !carries_token(request.headers(), token)
     {
-        return reply(
-            &mut client,
-            401,
+        return page(
+            StatusCode::UNAUTHORIZED,
             "the request did not carry this boundary's token",
-        )
-        .await;
+        );
     }
-    if request.method.eq_ignore_ascii_case("CONNECT") {
-        tunnel(client, &request, body, &config).await
+    if request.method() == Method::CONNECT {
+        connect(request, &config, tunnels).await
     } else {
-        forward(client, &request, body, &config).await
+        forward(request, &config).await
     }
 }
 
@@ -289,8 +354,11 @@ pub(in crate::sandbox::host) async fn serve(
 ///
 /// A client handed `http://<token>@127.0.0.1:<port>` sends `Basic` credentials of `<token>:` with the
 /// empty password, so that is the one spelling checked.
-fn carries_token(request: &Request, token: &str) -> bool {
-    let Some(value) = request.header("proxy-authorization") else {
+fn carries_token(headers: &HeaderMap, token: &str) -> bool {
+    let Some(value) = headers.get(PROXY_AUTHORIZATION) else {
+        return false;
+    };
+    let Ok(value) = value.to_str() else {
         return false;
     };
     let Some((scheme, credentials)) = value.split_once(' ') else {
@@ -326,236 +394,502 @@ fn base64(bytes: &[u8]) -> String {
     text
 }
 
-async fn tunnel(
-    mut client: impl AsyncRead + AsyncWrite + Unpin,
-    request: &Request,
-    body: Vec<u8>,
-    config: &ProxyConfig,
-) -> io::Result<()> {
-    let (host, port) = match parse_authority(&request.target, 443) {
-        Ok(destination) => destination,
-        Err(error) => return reply(&mut client, 400, &error.to_string()).await,
-    };
-    if !config.permits(&host, port) {
-        return reply(
-            &mut client,
-            403,
-            "the destination is not permitted by this boundary",
-        )
-        .await;
+/// A plain-text answer this proxy wrote itself.
+fn page(status: StatusCode, message: &str) -> Response<Reply> {
+    let mut response = Response::new(text(message));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    if status == StatusCode::UNAUTHORIZED {
+        // `407` is the stock status for a proxy's own demand, but this token gates the socket before
+        // any destination is chosen, so it is challenged the way the origin's credentials would be
+        // and the scheme is named for a client that answers it.
+        response.headers_mut().insert(
+            PROXY_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"purr-kit\""),
+        );
     }
-
-    match &config.upstream {
-        Some(upstream) => {
-            let mut server = match dial(&upstream.host, upstream.port).await {
-                Ok(server) => server,
-                Err(_) => {
-                    return reply(&mut client, 502, "the upstream proxy could not be reached")
-                        .await;
-                }
-            };
-            let head = format!(
-                "CONNECT {} HTTP/1.1\r\nHost: {}\r\n\r\n",
-                request.target, request.target
-            );
-            server.write_all(head.as_bytes()).await?;
-
-            let mut response = Vec::new();
-            let Some(end) = read_head(&mut server, &mut response).await? else {
-                return reply(
-                    &mut client,
-                    502,
-                    "the upstream proxy closed without a response",
-                )
-                .await;
-            };
-            let rest = response.split_off(end);
-            if !status_ok(&response) {
-                client.write_all(&response).await?;
-                if !rest.is_empty() {
-                    client.write_all(&rest).await?;
-                }
-                return Ok(());
-            }
-            client
-                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                .await?;
-            if !body.is_empty() {
-                server.write_all(&body).await?;
-            }
-            if !rest.is_empty() {
-                client.write_all(&rest).await?;
-            }
-            relay(&mut client, server).await
-        }
-        None => {
-            let mut server = match dial(&host, port).await {
-                Ok(server) => server,
-                Err(_) => {
-                    return reply(&mut client, 502, "the destination could not be reached").await;
-                }
-            };
-            client
-                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                .await?;
-            if !body.is_empty() {
-                server.write_all(&body).await?;
-            }
-            relay(&mut client, server).await
-        }
-    }
+    response
 }
 
-async fn forward(
-    mut client: impl AsyncRead + AsyncWrite + Unpin,
-    request: &Request,
-    body: Vec<u8>,
+/// A body of exactly these bytes.
+fn text(message: &str) -> Reply {
+    Reply::Page(Full::new(Bytes::copy_from_slice(message.as_bytes())))
+}
+
+/// Answers a `CONNECT`: the policy, and then the socket it is a tunnel to.
+async fn connect(
+    mut request: Request<Incoming>,
     config: &ProxyConfig,
-) -> io::Result<()> {
-    let (host, port, path, absolute) = match destination(request) {
+    tunnels: mpsc::Sender<Tunnel>,
+) -> Response<Reply> {
+    let target = request.uri().to_string();
+    let (host, port) = match parse_authority(&target, 443) {
         Ok(destination) => destination,
-        Err(error) => return reply(&mut client, 400, &error.to_string()).await,
+        Err(error) => return page(StatusCode::BAD_REQUEST, &error.to_string()),
     };
     if !config.permits(&host, port) {
-        return reply(
-            &mut client,
-            403,
+        return page(
+            StatusCode::FORBIDDEN,
             "the destination is not permitted by this boundary",
-        )
-        .await;
+        );
     }
-
-    // A body this proxy cannot bound is refused before a connection is made: the bytes after it
-    // would be relayed as though they belonged to the request that was permitted.
-    let declared = match declared_length(request) {
-        Ok(declared) => declared,
-        Err(error) => return reply(&mut client, 400, &error.to_string()).await,
+    // Taken before anything is answered: the socket is handed over once the response is written, and
+    // the future that receives it has to exist by then.
+    let client = hyper::upgrade::on(&mut request);
+    let beyond = match &config.upstream {
+        Some(upstream) => match through(upstream, &target).await {
+            Ok(beyond) => beyond,
+            Err(response) => return *response,
+        },
+        None => match dial(&host, port).await {
+            Ok(server) => Beyond::Dialled(server),
+            Err(_) => {
+                return page(
+                    StatusCode::BAD_GATEWAY,
+                    "the destination could not be reached",
+                );
+            }
+        },
     };
+    // The tunnel is joined with the connection, so a `serve` future dropped before it ends takes the
+    // tunnel with it; an empty body leaves the answer unframed, which is what a `CONNECT` handover
+    // is.
+    let _ = tunnels.send(Tunnel { client, beyond }).await;
+    Response::new(text(""))
+}
 
+/// Opens the tunnel through the upstream proxy named by the policy.
+///
+/// The upstream's refusal is an answer, so it is boxed out rather than carrying the page-sized
+/// response through every `?`.
+async fn through(
+    upstream: &Upstream,
+    target: &str,
+) -> std::result::Result<Beyond, Box<Response<Reply>>> {
+    let unreachable = || {
+        Box::new(page(
+            StatusCode::BAD_GATEWAY,
+            "the upstream proxy could not be reached",
+        ))
+    };
+    let server = dial(&upstream.host, upstream.port)
+        .await
+        .map_err(|_| unreachable())?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(server))
+        .await
+        .map_err(|_| unreachable())?;
+    // The target is already the `host:port` a `CONNECT` is written in, and `Host` names the same
+    // authority: an upstream that routes by the header would otherwise read a second opinion.
+    let head = Request::builder()
+        .method(Method::CONNECT)
+        .uri(target)
+        .header(HOST, target)
+        .body(Full::new(Bytes::new()))
+        .map_err(|_| Box::new(page(StatusCode::BAD_REQUEST, "the authority names no host")))?;
+    let pending = sender.send_request(head);
+    let (mut response, connection) =
+        match answered(carried(connection.with_upgrades(), sender), pending).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                return Err(Box::new(page(
+                    StatusCode::BAD_GATEWAY,
+                    "the upstream proxy closed without a response",
+                )));
+            }
+        };
+    if response.status().is_success() {
+        let upgrade = hyper::upgrade::on(&mut response);
+        return Ok(Beyond::Proxied {
+            connection,
+            upgrade,
+        });
+    }
+    Err(Box::new(relayed(response, connection)))
+}
+
+/// A `CONNECT` the client was promised, and the socket behind it.
+struct Tunnel {
+    client: OnUpgrade,
+    beyond: Beyond,
+}
+
+/// What a tunnel reaches.
+enum Beyond {
+    /// A socket this proxy dialled itself.
+    Dialled(TcpStream),
+    /// A socket the upstream proxy dialled, handed over once it answered.
+    Proxied {
+        /// The connection the upstream's handover arrives on.
+        connection: Carried,
+        /// The upstream's half of the tunnel, once the connection hands it over.
+        upgrade: OnUpgrade,
+    },
+}
+
+/// Copies bytes both ways between the client and whatever the tunnel reaches.
+async fn relay(tunnel: Tunnel) -> io::Result<()> {
+    let mut client = TokioIo::new(tunnel.client.await.map_err(io::Error::other)?);
+    match tunnel.beyond {
+        Beyond::Dialled(mut server) => {
+            let _ = copy_bidirectional(&mut client, &mut server).await;
+        }
+        Beyond::Proxied {
+            connection,
+            upgrade,
+        } => {
+            let ((), handed) = tokio::try_join!(connection, upgrade).map_err(io::Error::other)?;
+            let mut server = TokioIo::new(handed);
+            let _ = copy_bidirectional(&mut client, &mut server).await;
+        }
+    }
+    Ok(())
+}
+
+/// Answers a forwarded request: the policy, the body, and then the origin's answer.
+async fn forward(request: Request<Incoming>, config: &ProxyConfig) -> Response<Reply> {
+    let (host, port, path) = match destination(request.uri(), request.headers()) {
+        Ok(destination) => destination,
+        Err(error) => return page(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    if !config.permits(&host, port) {
+        return page(
+            StatusCode::FORBIDDEN,
+            "the destination is not permitted by this boundary",
+        );
+    }
+    let (parts, body) = request.into_parts();
+    // The body is read here before any connection is made, so the request the origin reads is the
+    // one this proxy checked: a chunked body arrives as the length it turned out to be, and bytes
+    // pipelined behind it are not part of the request at all.
+    let body = match Limited::new(body, BODY_LIMIT).collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(error) if error.downcast_ref::<LengthLimitError>().is_some() => {
+            return page(
+                StatusCode::BAD_REQUEST,
+                "the request body is larger than this proxy forwards",
+            );
+        }
+        Err(_) => return page(StatusCode::BAD_REQUEST, "the request body did not arrive"),
+    };
     let server = match &config.upstream {
         Some(upstream) => match dial(&upstream.host, upstream.port).await {
             Ok(server) => server,
             Err(_) => {
-                return reply(&mut client, 502, "the upstream proxy could not be reached").await;
+                return page(
+                    StatusCode::BAD_GATEWAY,
+                    "the upstream proxy could not be reached",
+                );
             }
         },
         None => match dial(&host, port).await {
             Ok(server) => server,
-            Err(_) => return reply(&mut client, 502, "the destination could not be reached").await,
+            Err(_) => {
+                return page(
+                    StatusCode::BAD_GATEWAY,
+                    "the destination could not be reached",
+                );
+            }
         },
     };
-
-    let target = match (&config.upstream, absolute) {
-        // An upstream proxy reads the absolute form this client already wrote.
-        (Some(_), true) => request.target.clone(),
-        // A client that wrote origin-form needs the authority put back for an upstream proxy.
-        (Some(_), false) => absolute_target(&host, port, &path),
-        // The origin server reads origin-form.
-        (None, _) => path.clone(),
+    // An upstream proxy reads the absolute form, an origin reads origin-form.
+    let target = if config.upstream.is_some() {
+        absolute_target(&host, port, &path)
+    } else {
+        path
     };
-    let (mut client_read, mut client_write) = tokio::io::split(client);
-    let (mut server_read, mut server_write) = tokio::io::split(server);
-    write_request(
-        &mut server_write,
-        request,
-        &target,
-        &authority(&host, port),
-        declared,
-    )
-    .await?;
-    // The body and the response move at the same time: a server may answer `100 Continue` before it
-    // has read the body, and a client that asked for that answer sends nothing until it arrives.
-    let _ = tokio::join!(
-        write_body(&mut client_read, &mut server_write, body, declared),
-        tokio::io::copy(&mut server_read, &mut client_write),
-    );
-    let _ = server_write.shutdown().await;
-    Ok(())
-}
-
-/// The body length the request declares, when it declares one this proxy can bound.
-///
-/// A chunked body is refused rather than relayed: finding its end needs a parser, and a body whose
-/// length this proxy cannot trust would leave it unable to tell the request from the bytes that
-/// follow it.
-fn declared_length(request: &Request) -> io::Result<Option<u64>> {
-    if request.header("transfer-encoding").is_some() {
-        return Err(bad(
-            "a request with a Transfer-Encoding body is not forwarded: this proxy bounds a body by Content-Length",
-        ));
-    }
-    match request.header("content-length") {
-        Some(value) => value
-            .trim()
-            .parse::<u64>()
-            .map(Some)
-            .map_err(|_| bad("Content-Length is not a number")),
-        None => Ok(None),
-    }
-}
-
-/// Write the body the request declared, and stop there.
-///
-/// The request is the only thing this proxy checked. Bytes a client pipelines behind it, or sends
-/// next on the same connection, would otherwise reach the server verbatim -- and in `Proxy` mode
-/// that server is an HTTP proxy, which would dial whatever those bytes name, past every rule here.
-async fn write_body(
-    client: &mut (impl AsyncRead + Unpin),
-    server: &mut (impl AsyncWrite + Unpin),
-    body: Vec<u8>,
-    declared: Option<u64>,
-) -> io::Result<()> {
-    let declared = declared.unwrap_or(0);
-    let buffered = body
-        .len()
-        .min(usize::try_from(declared).unwrap_or(usize::MAX));
-    if buffered > 0 {
-        server.write_all(&body[..buffered]).await?;
-    }
-    let mut remaining = declared - buffered as u64;
-    if remaining == 0 {
-        return Ok(());
-    }
-    let mut limited = client.take(remaining);
-    remaining -= tokio::io::copy(&mut limited, server).await?;
-    if remaining > 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "the client stopped before the body it declared arrived",
-        ));
-    }
-    Ok(())
-}
-
-/// The destination of a forwarded request, and whether its target was absolute.
-fn destination(request: &Request) -> io::Result<(String, u16, String, bool)> {
-    let lower = request.target.to_ascii_lowercase();
-    if lower.starts_with("http://") {
-        let rest = &request.target[7..];
-        let (authority, path) = match rest.find('/') {
-            Some(index) => (&rest[..index], &rest[index..]),
-            None => (rest, "/"),
+    let (mut sender, connection) =
+        match hyper::client::conn::http1::handshake(TokioIo::new(server)).await {
+            Ok(pair) => pair,
+            Err(_) => {
+                return page(
+                    StatusCode::BAD_GATEWAY,
+                    "the destination could not be reached",
+                );
+            }
         };
-        let (host, port) = parse_authority(authority, 80)?;
-        return Ok((host, port, path.to_owned(), true));
-    }
-    if lower.starts_with("https://") {
-        return Err(bad("https uses CONNECT rather than a forwarded request"));
-    }
-    if request.target.starts_with('/') {
-        let host = request
-            .header("host")
-            .ok_or_else(|| bad("an origin-form request needs a Host header"))?;
-        let (host, port) = parse_authority(host, 80)?;
-        return Ok((host, port, request.target.clone(), false));
-    }
-    Err(bad(
-        "the proxy understands CONNECT, absolute http:// targets, and origin-form requests with a Host header",
-    ))
+    let head = match forwarded(parts, &target, &authority(&host, port), body) {
+        Ok(head) => head,
+        Err(error) => return page(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let pending = sender.send_request(head);
+    let (response, connection) =
+        match answered(carried(connection.with_upgrades(), sender), pending).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                return page(
+                    StatusCode::BAD_GATEWAY,
+                    "the destination could not be reached",
+                );
+            }
+        };
+    relayed(response, connection)
 }
 
-fn absolute_target(host: &str, port: u16, path: &str) -> String {
-    format!("http://{}{path}", authority(host, port))
+/// Where a forwarded request is going, and the path its origin is asked for.
+fn destination(uri: &Uri, headers: &HeaderMap) -> io::Result<(String, u16, String)> {
+    if let Some(scheme) = uri.scheme_str() {
+        if scheme.eq_ignore_ascii_case("http") {
+            let Some(authority) = uri.authority() else {
+                return Err(bad("the authority names no host"));
+            };
+            let (host, port) = parse_authority(authority.as_str(), 80)?;
+            return Ok((host, port, path_of(uri)));
+        }
+        if scheme.eq_ignore_ascii_case("https") {
+            return Err(bad("https uses CONNECT rather than a forwarded request"));
+        }
+        return Err(bad(UNSUPPORTED_TARGET));
+    }
+    if uri.path().starts_with('/') && uri.authority().is_none() {
+        let Some(host) = headers.get(HOST).and_then(|value| value.to_str().ok()) else {
+            return Err(bad("an origin-form request needs a Host header"));
+        };
+        let (host, port) = parse_authority(host, 80)?;
+        return Ok((host, port, path_of(uri)));
+    }
+    Err(bad(UNSUPPORTED_TARGET))
+}
+
+/// What this proxy forwards besides `CONNECT`.
+const UNSUPPORTED_TARGET: &str = "the proxy understands CONNECT, absolute http:// targets, and origin-form requests with a Host header";
+
+/// The path and query an origin reads, which an absolute target only spells in part.
+fn path_of(uri: &Uri) -> String {
+    let path = uri.path();
+    let path = if path.is_empty() { "/" } else { path };
+    match uri.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path.to_owned(),
+    }
+}
+
+/// The request the next hop reads: this proxy's framing, and the client's method and headers
+/// otherwise.
+fn forwarded(
+    parts: Parts,
+    target: &str,
+    authority: &str,
+    body: Bytes,
+) -> io::Result<Request<Full<Bytes>>> {
+    let mut headers = HeaderMap::new();
+    for (name, value) in &parts.headers {
+        if !hop(name) {
+            headers.append(name, value.clone());
+        }
+    }
+    // The Host header is the authority this proxy dialled and permitted, not the one the client
+    // wrote: an origin behind a shared address routes by this header, so forwarding the client's
+    // would let it name one host in the target and another in the request it delivers.
+    headers.insert(
+        HOST,
+        HeaderValue::from_str(authority).map_err(|_| bad("the authority is not a header value"))?,
+    );
+    // One request is what this proxy answered for, so the connection ends with it.
+    headers.insert(CONNECTION, HeaderValue::from_static("close"));
+    let mut head = Request::builder()
+        .method(parts.method)
+        .version(parts.version)
+        .uri(target)
+        .body(Full::new(body))
+        .map_err(|_| bad("the request could not be forwarded"))?;
+    *head.headers_mut() = headers;
+    Ok(head)
+}
+
+/// Headers that describe one connection rather than the message carried over it.
+///
+/// The next hop gets the framing hyper writes for it, the `Host` this proxy dialled, and no
+/// credential spent on the hop before it; an upgrade is dropped because this proxy carries a tunnel
+/// only where a `CONNECT` asked for one.
+fn hop(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "transfer-encoding"
+            | "content-length"
+            | "upgrade"
+            | "te"
+            | "trailer"
+            | "host"
+    )
+}
+
+/// Passes an answer through: its status, its headers, and a body that streams as it arrives.
+fn relayed(response: Response<Incoming>, connection: Carried) -> Response<Reply> {
+    let (parts, body) = response.into_parts();
+    let mut answer = Response::new(Reply::Relayed(Relayed { body, connection }));
+    *answer.status_mut() = parts.status;
+    for (name, value) in &parts.headers {
+        // Framing is hyper's now: it writes the length of what it relays rather than repeating the
+        // one the previous hop chose.
+        if !hop(name) {
+            answer.headers_mut().append(name.clone(), value.clone());
+        }
+    }
+    answer
+}
+
+/// The body this proxy answers with: a page it wrote, or a body it is still relaying.
+///
+/// One type rather than a boxed trait object because a box would be either `!Send` -- no task could
+/// carry the connection -- or require `Sync`, which a streamed body is not.
+enum Reply {
+    /// An answer this proxy wrote itself.
+    Page(Full<Bytes>),
+    /// An answer the origin is still producing.
+    Relayed(Relayed),
+}
+
+impl Body for Reply {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            // A `Full` body cannot fail, so the impossible error is unwrapped by matching it away.
+            Self::Page(body) => match Pin::new(body).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+                Poll::Ready(Some(Err(never))) => match never {},
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+            Self::Relayed(body) => Pin::new(body).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Page(body) => body.is_end_stream(),
+            Self::Relayed(body) => body.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        match self {
+            Self::Page(body) => body.size_hint(),
+            Self::Relayed(body) => body.size_hint(),
+        }
+    }
+}
+
+/// A body that streams as the origin produces it.
+///
+/// The connection is owned here rather than spawned, so a body dropped before it ends -- an aborted
+/// `serve`, a client that went away -- drops the connection to the origin with it.
+struct Relayed {
+    body: Incoming,
+    connection: Carried,
+}
+
+impl Body for Relayed {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if let Poll::Ready(Err(error)) = Pin::new(&mut this.connection).poll(cx) {
+            return Poll::Ready(Some(Err(Box::new(error))));
+        }
+        match Pin::new(&mut this.body).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(Box::new(error)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// Holds the client connection for as long as a response body is being pulled from it.
+///
+/// Dropping the sender is how hyper is told to stop: it closes the connection and abandons a body it
+/// has not delivered yet, so the handle is owned by the future that drives the connection rather
+/// than by whoever sends the request.
+fn carried(
+    connection: impl Future<Output = std::result::Result<(), hyper::Error>> + Send + 'static,
+    sender: SendRequest<Full<Bytes>>,
+) -> Carried {
+    Carried(Some(Box::pin(async move {
+        let _held = sender;
+        connection.await
+    })))
+}
+
+/// A connection driven for as long as something it carries is alive, and never polled again once it
+/// has finished.
+///
+/// hyper's upgradeable connection panics when polled after handing its IO over, so the future is
+/// taken out of the slot the moment it returns rather than trusted to answer twice.
+struct Carried(Option<Drive>);
+
+impl Future for Carried {
+    type Output = std::result::Result<(), hyper::Error>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        match this.0.as_mut() {
+            Some(connection) => match connection.as_mut().poll(cx) {
+                Poll::Ready(result) => {
+                    this.0 = None;
+                    Poll::Ready(result)
+                }
+                Poll::Pending => Poll::Pending,
+            },
+            None => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+/// Waits for the answer the upstream is writing while the connection writing it is polled.
+///
+/// hyper only moves a queued request and reads a response while its connection future runs, so
+/// awaiting the answer alone would wait for a request that was never sent.
+async fn answered<F>(
+    mut connection: Carried,
+    pending: F,
+) -> std::result::Result<(Response<Incoming>, Carried), io::Error>
+where
+    F: Future<Output = std::result::Result<Response<Incoming>, hyper::Error>>,
+{
+    let mut pending = Box::pin(pending);
+    let response = std::future::poll_fn(|cx| {
+        if connection.0.is_some() {
+            match Pin::new(&mut connection).poll(cx) {
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(io::Error::other(error))),
+                Poll::Ready(Ok(())) | Poll::Pending => {}
+            }
+        }
+        match pending.as_mut().poll(cx) {
+            Poll::Ready(result) => Poll::Ready(result.map_err(io::Error::other)),
+            Poll::Pending if connection.0.is_none() => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "the upstream closed without a response",
+            ))),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await?;
+    Ok((response, connection))
 }
 
 /// The `host[:port]` an absolute target and a rewritten `Host` header both spell.
@@ -572,52 +906,8 @@ fn authority(host: &str, port: u16) -> String {
     }
 }
 
-async fn write_request(
-    stream: &mut (impl AsyncWrite + Unpin),
-    request: &Request,
-    target: &str,
-    authority: &str,
-    declared: Option<u64>,
-) -> io::Result<()> {
-    let mut text = format!("{} {} {}\r\n", request.method, target, request.version);
-    // The Host header is the authority this proxy dialled and permitted, not the one the client
-    // wrote: an origin behind a shared address routes by this header, so forwarding the client's
-    // would let it name one host in the target and another in the request it delivers.
-    text.push_str("Host: ");
-    text.push_str(authority);
-    text.push_str("\r\n");
-    // The client's framing headers are replaced rather than forwarded: the body written is the
-    // length this proxy read, and a client that named two lengths would leave the server reading
-    // one of them and the bytes that follow as a request of their own.
-    if let Some(declared) = declared {
-        text.push_str(&format!("Content-Length: {declared}\r\n"));
-    }
-    for (name, value) in &request.headers {
-        if name.eq_ignore_ascii_case("host")
-            || name.eq_ignore_ascii_case("proxy-connection")
-            || name.eq_ignore_ascii_case("proxy-authorization")
-            || name.eq_ignore_ascii_case("content-length")
-            || name.eq_ignore_ascii_case("connection")
-            || name.eq_ignore_ascii_case("keep-alive")
-        {
-            continue;
-        }
-        text.push_str(name);
-        text.push_str(": ");
-        text.push_str(value);
-        text.push_str("\r\n");
-    }
-    // One request is what this proxy answered for, so the connection ends with it.
-    text.push_str("Connection: close\r\n\r\n");
-    stream.write_all(text.as_bytes()).await
-}
-
-async fn relay(
-    client: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    mut server: TcpStream,
-) -> io::Result<()> {
-    let _ = tokio::io::copy_bidirectional(client, &mut server).await;
-    Ok(())
+fn absolute_target(host: &str, port: u16, path: &str) -> String {
+    format!("http://{}{path}", authority(host, port))
 }
 
 async fn dial(host: &str, port: u16) -> io::Result<TcpStream> {
@@ -631,58 +921,15 @@ async fn dial(host: &str, port: u16) -> io::Result<TcpStream> {
     }
 }
 
-async fn reply(
-    client: &mut (impl AsyncWrite + Unpin),
-    status: u16,
-    message: &str,
-) -> io::Result<()> {
-    let reason = match status {
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        502 => "Bad Gateway",
-        _ => "Error",
-    };
-    let challenge = match status {
-        // RFC 9110 has a proxy challenge use `407` and `Proxy-Authenticate`; the token is asked for
-        // with `401` so a client that only knows about origin credentials still answers it.
-        401 => "Proxy-Authenticate: Basic realm=\"purr-kit\"\r\n",
-        _ => "",
-    };
-    let body = message.as_bytes();
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\n{challenge}Content-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    client.write_all(head.as_bytes()).await?;
-    client.write_all(body).await
+fn bad(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-async fn read_head(
-    stream: &mut (impl AsyncRead + Unpin),
-    buffer: &mut Vec<u8>,
-) -> io::Result<Option<usize>> {
-    loop {
-        if let Some(end) = head_end(buffer) {
-            // The terminator can land past the limit in a read that also completed the head, so the
-            // limit is checked against the head itself rather than only against the bytes buffered.
-            if end > HEADER_LIMIT {
-                return Err(bad("the request or response head is too large"));
-            }
-            return Ok(Some(end));
-        }
-        if buffer.len() > HEADER_LIMIT {
-            return Err(bad("the request or response head is too large"));
-        }
-        let mut chunk = [0u8; 4096];
-        let read = stream.read(&mut chunk).await?;
-        if read == 0 {
-            return Ok(None);
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-    }
-}
-
+/// Where a head ends, which the fixtures that read a relayed head use to split it from its body.
+///
+/// Gated with the suite that calls it rather than with `test` alone, so a seatbelt-only test build
+/// carries nothing for it.
+#[cfg(all(test, feature = "sandbox-bwrap", target_os = "linux"))]
 pub(super) fn head_end(buffer: &[u8]) -> Option<usize> {
     buffer
         .windows(4)
@@ -694,95 +941,6 @@ pub(super) fn head_end(buffer: &[u8]) -> Option<usize> {
                 .position(|window| window == b"\n\n")
                 .map(|index| index + 2)
         })
-}
-
-fn status_ok(head: &[u8]) -> bool {
-    std::str::from_utf8(head)
-        .ok()
-        .and_then(|text| text.lines().next())
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .is_some_and(|code| (200..300).contains(&code))
-}
-
-fn bad(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.into())
-}
-
-/// Refuse a control byte other than a tab in a header field.
-///
-/// The field is written to the origin verbatim, and `str::lines()` leaves a lone `\r` in place, so
-/// a value carrying one would end the header line early and start another.
-fn valid_header_field(text: &str) -> io::Result<()> {
-    if text
-        .bytes()
-        .any(|byte| (byte < b' ' && byte != b'\t') || byte == 0x7f)
-    {
-        return Err(bad("a request header carries a control character"));
-    }
-    Ok(())
-}
-
-/// One request head.
-struct Request {
-    method: String,
-    target: String,
-    version: String,
-    headers: Vec<(String, String)>,
-}
-
-impl Request {
-    fn parse(bytes: &[u8]) -> io::Result<Self> {
-        let text = std::str::from_utf8(bytes).map_err(|_| bad("the request head is not UTF-8"))?;
-        let mut lines = text.lines();
-        let first = lines
-            .next()
-            .ok_or_else(|| bad("the request has no request line"))?;
-        let mut parts = first.split_whitespace();
-        let method = parts
-            .next()
-            .ok_or_else(|| bad("the request line has no method"))?
-            .to_owned();
-        let target = parts
-            .next()
-            .ok_or_else(|| bad("the request line has no target"))?
-            .to_owned();
-        let version = parts
-            .next()
-            .ok_or_else(|| bad("the request line has no version"))?
-            .to_owned();
-        if parts.next().is_some() {
-            return Err(bad("the request line has too many parts"));
-        }
-        let mut headers = Vec::new();
-        for line in lines {
-            if line.is_empty() {
-                break;
-            }
-            let (name, value) = line
-                .split_once(':')
-                .ok_or_else(|| bad("a request header has no colon"))?;
-            let (name, value) = (name.trim(), value.trim());
-            // The pair is written to the origin verbatim, so a control byte in either half would
-            // let the client shape the request the origin reads.
-            valid_header_field(name)?;
-            valid_header_field(value)?;
-            headers.push((name.to_owned(), value.to_owned()));
-        }
-        Ok(Self {
-            method,
-            target,
-            version,
-            headers,
-        })
-    }
-
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
-    }
 }
 
 // Transport-neutral, but gated as it arrived: the shared half's tests run in the bwrap suite, and a
@@ -797,8 +955,8 @@ mod tests {
 
     use std::time::Duration;
 
-    use tokio::io::AsyncReadExt;
-    use tokio::net::UnixStream;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, UnixStream};
     use tokio::time::timeout;
 
     use super::*;
@@ -919,13 +1077,41 @@ mod tests {
         assert_eq!(upstream.port, 3128);
     }
 
-    #[test]
-    fn a_duplicate_header_is_ignored_after_the_first() {
-        let request = Request::parse(
-            b"GET http://example.com/ HTTP/1.1\r\nHost: first\r\nHost: second\r\n\r\n",
-        )
-        .unwrap();
-        assert_eq!(request.header("host"), Some("first"));
+    #[tokio::test]
+    async fn a_duplicate_header_is_ignored_after_the_first() {
+        // The destination dialled is the first `Host`, and the header the origin reads is rewritten
+        // from it, so a second value the client wrote cannot name a host no rule checked.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let origin = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_until(&mut socket, b"\r\n\r\n").await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+        let config = Arc::new(
+            ProxyConfig::new(&policy(
+                NetMode::AllowList,
+                &["127.0.0.1"],
+                Vec::new(),
+                None,
+            ))
+            .unwrap(),
+        );
+        let (mut client, task) = serve_with(config).await;
+        let head =
+            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: blocked.test\r\n\r\n");
+        client.write_all(head.as_bytes()).await.unwrap();
+        let response = read_until(&mut client, b"\r\n\r\n").await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 200 "),
+            "the first Host is reached and the second is not read: {}",
+            String::from_utf8_lossy(&response)
+        );
+        origin.await.unwrap();
+        task.await.unwrap().unwrap();
     }
 
     #[test]
@@ -935,24 +1121,30 @@ mod tests {
         assert_eq!(basic_credential("ab"), "YWI6");
     }
 
+    fn allowed(host: &str) -> Arc<ProxyConfig> {
+        Arc::new(ProxyConfig::new(&policy(NetMode::AllowList, &[host], Vec::new(), None)).unwrap())
+    }
+
+    async fn serve_with(
+        config: Arc<ProxyConfig>,
+    ) -> (
+        tokio::net::UnixStream,
+        tokio::task::JoinHandle<io::Result<()>>,
+    ) {
+        let (server, client) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(serve(server, config, None));
+        (client, task)
+    }
+
     async fn serve_with_token(
         token: &str,
     ) -> (
         tokio::net::UnixStream,
         tokio::task::JoinHandle<io::Result<()>>,
     ) {
-        let config = Arc::new(
-            ProxyConfig::new(&policy(
-                NetMode::AllowList,
-                &["example.com"],
-                Vec::new(),
-                None,
-            ))
-            .unwrap(),
-        );
         let (server, client) = UnixStream::pair().unwrap();
         let token: Arc<str> = Arc::from(token);
-        let task = tokio::spawn(serve(server, config, Some(token)));
+        let task = tokio::spawn(serve(server, allowed("example.com"), Some(token)));
         (client, task)
     }
 
@@ -1019,12 +1211,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_head_that_ends_past_the_limit_is_refused() {
-        let mut bytes = vec![b'a'; HEADER_LIMIT + 8];
-        bytes.extend_from_slice(b"\r\n\r\n");
-        let mut input: &[u8] = &bytes;
-        let mut buffer = Vec::new();
-
-        let error = read_head(&mut input, &mut buffer).await.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let (mut client, task) = serve_with(allowed("example.com")).await;
+        // Written without its terminator and larger than the limit, so the parser reaches the limit
+        // with the head incomplete rather than accepting one that arrived in the same read.
+        let mut head = b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Big: ".to_vec();
+        head.extend(std::iter::repeat_n(b'a', HEADER_LIMIT + 8));
+        let _ = client.write_all(&head).await;
+        let response = read_until(&mut client, b"\r\n\r\n").await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 431 "),
+            "a head past the limit is refused before any policy runs: {}",
+            String::from_utf8_lossy(&response)
+        );
+        // The refusal is also a failure of the connection, so a host that logs `serve`'s result
+        // sees a head it could not parse rather than a request it answered.
+        assert!(task.await.unwrap().is_err());
     }
 }

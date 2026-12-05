@@ -45,11 +45,11 @@ sandbox-local = ["dep:tokio"]
 # A second host draws the boundary with bubblewrap instead of drawing none. It needs the same
 # runtime as `sandbox-local`, because a session is still tasks over two pipes; what it adds is a
 # command prefix that makes the OS enforce the confinement, and an external `bwrap` binary.
-sandbox-bwrap = ["dep:tokio"]
+sandbox-bwrap = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]
 # The macOS host draws the same kind of boundary with `sandbox-exec` instead. It is separate from
 # `sandbox-bwrap` because the two bind different operating systems, and a build asks for the host its
 # target has rather than carrying a host that refuses every session.
-sandbox-seatbelt = ["dep:tokio"]
+sandbox-seatbelt = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]
 skill-directory = ["dep:yaml_serde"]
 openai = [
     "dep:base64",
@@ -152,6 +152,23 @@ tokio = { version = "1", features = [
     "sync",
     "time",
 ], optional = true }
+# The egress proxy's HTTP/1.1 side. Reading a request, framing a body and relaying a `CONNECT` are a
+# bug per edge case written by hand, and what this crate has to keep is the policy that runs before
+# anything is dialled rather than the parser around it. `http1` alone, with the client and the server
+# it needs: HTTP/2 and the daemon parts of the default set are code no host here would run.
+hyper = { version = "1.13", default-features = false, features = [
+    "http1",
+    "client",
+    "server",
+], optional = true }
+# The adapter between hyper's IO traits and tokio's, which is what lets one proxy speak to a
+# `UnixStream` and a `TcpStream` through the same connection code.
+hyper-util = { version = "0.1.21", default-features = false, features = [
+    "tokio",
+], optional = true }
+# What a body is made of: a bounded read of the request, a fixed answer, and one boxed type for both
+# so a service can answer with either.
+http-body-util = { version = "0.1.5", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

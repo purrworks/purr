@@ -256,7 +256,7 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
-    use super::super::super::proxy::head_end;
+    use super::super::super::proxy::{BODY_LIMIT, head_end};
     use super::*;
     use crate::sandbox::{NetMode, NetPolicy, NetRule};
 
@@ -640,7 +640,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_chunked_request_is_refused_rather_than_relayed() {
+    async fn a_chunked_body_reaches_the_origin() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (report, mut reported) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let origin = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let end = loop {
+                if let Some(end) = head_end(&received) {
+                    break end;
+                }
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0, "the proxy closed before it wrote the request");
+                received.extend_from_slice(&chunk[..read]);
+            };
+            let head = String::from_utf8_lossy(&received[..end]).to_ascii_lowercase();
+            // The origin reads a length and no chunk framing, because the proxy is what read the
+            // chunks: a body it forwards is the body it has already bounded.
+            assert!(!head.contains("transfer-encoding"), "{head}");
+            assert_eq!(head.matches("content-length: 4").count(), 1, "{head}");
+            while received.len() < end + 4 {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0, "the proxy closed before it wrote the body");
+                received.extend_from_slice(&chunk[..read]);
+            }
+            let _ = report.send(received[end..end + 4].to_vec()).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+
+        let proxy = Proxy::start(&policy(
+            NetMode::AllowList,
+            &["127.0.0.1"],
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+        let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "POST http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                     Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        let response = read_until(&mut client, b"ok").await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(reported.recv().await.unwrap(), b"abcd");
+        origin.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_body_past_the_cap_is_refused_before_anything_is_dialled() {
         let proxy = Proxy::start(&policy(
             NetMode::AllowList,
             &["127.0.0.1"],
@@ -652,16 +715,24 @@ mod tests {
         client
             .write_all(
                 b"POST http://127.0.0.1:9/ HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\
-                  Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                  Content-Length: 1048577\r\n\r\n",
             )
             .await
             .unwrap();
+        // Fed from a task that stays open once it has written: the answer is written back on the
+        // same connection, and a half-closed client would have ended it before that.
+        let (mut reader, mut writer) = client.into_split();
+        let body = tokio::spawn(async move {
+            let _ = writer.write_all(&vec![b'a'; BODY_LIMIT + 1]).await;
+            std::future::pending::<()>().await;
+        });
 
-        // 400 rather than 502: the request was refused for its framing, before anything was dialled.
-        let response = read_until(&mut client, b"\r\n\r\n").await;
+        // 400 rather than 502: the body was refused for its size, before anything was dialled.
+        let response = read_until(&mut reader, b"\r\n\r\n").await;
         let response = String::from_utf8_lossy(&response);
         assert!(response.starts_with("HTTP/1.1 400"), "{response}");
-        assert!(response.contains("Transfer-Encoding"), "{response}");
+        assert!(!response.contains("502"), "{response}");
+        body.abort();
     }
 
     #[tokio::test]
@@ -682,12 +753,11 @@ mod tests {
             .await
             .unwrap();
 
-        // A lone `\r` survives `str::lines()`, and written back verbatim it would start a header
-        // line of the client's choosing inside the origin's request.
+        // A lone `\r` would end the header line the client meant and start one of its choosing
+        // inside the origin's request, so the value is refused rather than passed on.
         let response = read_until(&mut client, b"\r\n\r\n").await;
         let response = String::from_utf8_lossy(&response);
         assert!(response.starts_with("HTTP/1.1 400"), "{response}");
-        assert!(response.contains("control character"), "{response}");
     }
 
     #[test]
