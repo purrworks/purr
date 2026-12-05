@@ -124,13 +124,14 @@ inference/driver/    Auth              a credential shape: a bearer token, or a 
                      openai            text (whole or streamed), images, speech, transcription, embeddings, decisions
                      anthropic         one conversation, whole or streamed: prose, tool calls, thinking
 sandbox/host/        supervisor        one process per session: its pipes, its log by cursor, its exit, its lifecycle
-                     managed           the manager whose lifetime is also the egress proxy's
-                     proxy             the host-side egress proxy behind AllowList and Proxy: one policy, two transports
-                     loopback          the proxy's loopback transport, reachable only with the token the boundary drew
+                      managed           the manager whose lifetime is also its egress transport's
+                     proxy             the host-side egress proxy behind AllowList and Proxy: policy, request parsing, relay
                      local             the host that applies no confinement, so the argv is the spec's own
                      bwrap             the host that turns a confine into bwrap mounts, a namespace and an argv wrapper
+                      proxy            the proxy's Unix transport: the socket a socat bridge forwards to
                       profile          the mounts, namespaces and argv a bwrap session runs with
                      seatbelt          the host that turns a confine into a Seatbelt profile and a sandbox-exec argv
+                      loopback         the proxy's loopback transport, reachable only with the token the boundary drew
                       profile          the policy a seatbelt session runs under, and the argv that applies it
 tool/mcp/            transport         where a server is, and the one connection this source keeps to it
                      content           a call result, mapped block by block or refused
