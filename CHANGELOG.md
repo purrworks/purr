@@ -192,6 +192,21 @@ process-exec)` must refuse the same read, proving the profile is enforced. A mis
 
 ### Changed
 
+- `sandbox`: the egress proxy's HTTP/1.1 side is `hyper`'s rather than this crate's parser. Reading a
+  request head, framing a body and relaying a `CONNECT` are a bug per edge case written by hand, and
+  the decisions that keep the boundary — the token before a rule, a rule before an allow list, an
+  allow list before a dial — are this crate's either way, so they stay here and the framing leaves.
+  Three things a client can see changed with it: a chunked request body is forwarded up to `BODY_LIMIT`
+  (1 MiB) instead of being refused with `400`; a request head past 64 KiB answers `431` where it used
+  to answer `400`; and a header carrying a control byte is still `400`, but the body is the parser's
+  empty one rather than a sentence from this crate. One connection still carries one request, and the
+  request a client pipelines behind the first is still never forwarded: with keep-alive on, hyper would
+  answer that second request, and in `Proxy` mode it would name a destination no rule here had seen.
+  What the framing keeps is the header a reply is: an answer carries the `Content-Length` the origin
+  declared, because hyper writes no length for a body it does not send — a `HEAD` reply would otherwise
+  arrive with nothing at all. A request still loses that header, because hyper writes the length of the
+  body it forwards, and a field the client named in `Connection` is dropped with the rest of them.
+
 - `tool`: a capability is a name **and a type**, and both are declared. `CapabilitySlot` is the value
   that carries the pair — `CapabilitySlot::of::<T>()`, a `const fn` that takes the name from
   `Capability::NAME` and the identity from the type — and `Capability::SLOT` is that slot for the
