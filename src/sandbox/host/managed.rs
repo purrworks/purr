@@ -12,8 +12,9 @@ use crate::sandbox::{Session, SessionInfo, SessionManager, SessionSpec};
 /// A resource the manager owns for exactly as long as the boundary exists.
 ///
 /// bwrap's proxy is a Unix listener and seatbelt's is a loopback one, so the two hosts hold
-/// different transports with the same lifetime: it must outlive every session that reaches it and
-/// must not outlive the boundary. The manager names that lifetime rather than either transport.
+/// different transports with the same lifetime: it must outlive the manager's sessions and must not
+/// outlive the boundary. A session still held after its manager closed has lost its egress path,
+/// which is the same fact as "the boundary is gone".
 pub(in crate::sandbox::host) trait Guard: Send + Sync {
     /// Release it now. Calling this more than once is harmless.
     fn stop(&self);

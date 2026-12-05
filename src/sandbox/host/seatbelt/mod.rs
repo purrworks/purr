@@ -22,6 +22,11 @@
 //! runtime path is refused at `open` rather than at the first command. [`Files::read_only`]
 //! accepts the runtime reads without accepting a single write.
 //!
+//! A root is written into the profile as the caller spelled it, and the kernel matches resolved
+//! paths, so a root named through a symlink (macOS spells `/tmp` as `/private/tmp`) grants the
+//! spelling rather than the target: the boundary under-grants, which fails closed, and a caller who
+//! needs the real path can name it.
+//!
 //! The network posture has three enforceable modes, plus `Default`, which is the absence of one.
 //! `DenyAll` emits no network rule, and a deny-default profile then permits no socket. `Default` is
 //! the one posture this host grants wholesale — the profile emits `(allow network*)` — because a
