@@ -824,6 +824,20 @@ fn bad(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+/// Refuse a control byte other than a tab in a header field.
+///
+/// The field is written to the origin verbatim, and `str::lines()` leaves a lone `\r` in place, so
+/// a value carrying one would end the header line early and start another.
+fn valid_header_field(text: &str) -> io::Result<()> {
+    if text
+        .bytes()
+        .any(|byte| (byte < b' ' && byte != b'\t') || byte == 0x7f)
+    {
+        return Err(bad("a request header carries a control character"));
+    }
+    Ok(())
+}
+
 /// One request head.
 struct Request {
     method: String,
@@ -863,7 +877,12 @@ impl Request {
             let (name, value) = line
                 .split_once(':')
                 .ok_or_else(|| bad("a request header has no colon"))?;
-            headers.push((name.trim().to_owned(), value.trim().to_owned()));
+            let (name, value) = (name.trim(), value.trim());
+            // The pair is written to the origin verbatim, so a control byte in either half would
+            // let the client shape the request the origin reads.
+            valid_header_field(name)?;
+            valid_header_field(value)?;
+            headers.push((name.to_owned(), value.to_owned()));
         }
         Ok(Self {
             method,
@@ -1417,4 +1436,111 @@ mod tests {
         assert!(response.contains("Transfer-Encoding"), "{response}");
     }
 
+    #[tokio::test]
+    async fn a_header_with_a_bare_carriage_return_is_refused() {
+        let proxy = Proxy::start(&policy(
+            NetMode::AllowList,
+            &["127.0.0.1"],
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+        let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
+        client
+            .write_all(
+                b"GET http://127.0.0.1:9/ HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\
+                  X-Split: left\rright\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        // A lone `\r` survives `str::lines()`, and written back verbatim it would start a header
+        // line of the client's choosing inside the origin's request.
+        let response = read_until(&mut client, b"\r\n\r\n").await;
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(response.contains("control character"), "{response}");
     }
+
+    #[tokio::test]
+    async fn a_head_that_ends_past_the_limit_is_refused() {
+        let mut bytes = vec![b'a'; HEADER_LIMIT + 8];
+        bytes.extend_from_slice(b"\r\n\r\n");
+        let mut input: &[u8] = &bytes;
+        let mut buffer = Vec::new();
+
+        let error = read_head(&mut input, &mut buffer).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn the_socket_directory_is_reachable_only_by_this_user() {
+        let (dir, socket) = socket_dir().unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "another user must not reach the proxy socket");
+        assert_eq!(socket, dir.join("egress.sock"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_proxy_socket_is_reachable_only_by_this_user() {
+        let proxy = Proxy::start(&policy(NetMode::AllowList, &[], Vec::new(), None)).unwrap();
+        let mode = std::fs::metadata(proxy.socket_host())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "another user must not speak through the socket"
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_the_proxy_closes_a_live_tunnel() {
+        let (port, server) = echo_server().await;
+        let proxy = Proxy::start(&policy(
+            NetMode::AllowList,
+            &[&format!("127.0.0.1:{port}")],
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+        let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
+        client
+            .write_all(
+                format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let response = read_until(&mut client, b"\r\n\r\n").await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        client.write_all(b"ping").await.unwrap();
+        let mut echoed = [0u8; 4];
+        timeout(Duration::from_secs(5), client.read_exact(&mut echoed))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&echoed, b"ping");
+
+        proxy.stop();
+
+        // The tunnel was relaying and is now closed, so the next read is an end of stream rather
+        // than another byte forwarded after the boundary was released.
+        let mut byte = [0u8; 1];
+        match timeout(Duration::from_secs(5), client.read(&mut byte))
+            .await
+            .unwrap()
+        {
+            Ok(0) => {}
+            Ok(read) => panic!("a stopped proxy relayed {read} byte(s)"),
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::ConnectionReset),
+        }
+        server.abort();
+    }
+}
