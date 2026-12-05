@@ -36,8 +36,8 @@ use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Body, Bytes, Frame, Incoming};
 use hyper::client::conn::http1::SendRequest;
 use hyper::header::{
-    CONNECTION, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, PROXY_AUTHENTICATE,
-    PROXY_AUTHORIZATION,
+    CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue,
+    PROXY_AUTHENTICATE, PROXY_AUTHORIZATION,
 };
 use hyper::http::request::Parts;
 use hyper::service::service_fn;
@@ -507,6 +507,15 @@ async fn through(
             upgrade,
         });
     }
+    if response.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        // The challenge names the credential the upstream wants, and this boundary has none to
+        // offer: relaying the refusal with the challenge stripped would leave the client a 407 it
+        // cannot act on, so the refusal is reported as one.
+        return Err(Box::new(page(
+            StatusCode::BAD_GATEWAY,
+            "the upstream proxy refused this boundary",
+        )));
+    }
     Err(Box::new(relayed(response, connection)))
 }
 
@@ -674,9 +683,19 @@ fn forwarded(
     authority: &str,
     body: Bytes,
 ) -> io::Result<Request<Full<Bytes>>> {
+    // A header the client named in `Connection` is hop-by-hop whatever its name says, so it is
+    // collected here rather than trusted to be one of the names below.
+    let named: Vec<HeaderName> = parts
+        .headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|list| list.split(','))
+        .filter_map(|token| token.trim().parse().ok())
+        .collect();
     let mut headers = HeaderMap::new();
     for (name, value) in &parts.headers {
-        if !hop(name) {
+        if !hop(name) && !framed(name) && !named.contains(name) {
             headers.append(name, value.clone());
         }
     }
@@ -701,9 +720,8 @@ fn forwarded(
 
 /// Headers that describe one connection rather than the message carried over it.
 ///
-/// The next hop gets the framing hyper writes for it, the `Host` this proxy dialled, and no
-/// credential spent on the hop before it; an upgrade is dropped because this proxy carries a tunnel
-/// only where a `CONNECT` asked for one.
+/// The next hop gets the `Host` this proxy dialled and no credential spent on the hop before it; an
+/// upgrade is dropped because this proxy carries a tunnel only where a `CONNECT` asked for one.
 fn hop(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
@@ -713,12 +731,20 @@ fn hop(name: &HeaderName) -> bool {
             | "proxy-authenticate"
             | "proxy-authorization"
             | "transfer-encoding"
-            | "content-length"
             | "upgrade"
             | "te"
             | "trailer"
             | "host"
     )
+}
+
+/// Framing a request must not carry: hyper writes the length of the body it forwards.
+///
+/// An answer keeps the length the origin declared, because that header is part of what an answer
+/// means — a `HEAD` reply declares a length and sends no body, and hyper writes no length of its own
+/// there.
+fn framed(name: &HeaderName) -> bool {
+    name == CONTENT_LENGTH
 }
 
 /// Passes an answer through: its status, its headers, and a body that streams as it arrives.
@@ -727,8 +753,8 @@ fn relayed(response: Response<Incoming>, connection: Carried) -> Response<Reply>
     let mut answer = Response::new(Reply::Relayed(Relayed { body, connection }));
     *answer.status_mut() = parts.status;
     for (name, value) in &parts.headers {
-        // Framing is hyper's now: it writes the length of what it relays rather than repeating the
-        // one the previous hop chose.
+        // Everything the connection describes goes, except the length: hyper relays the body the
+        // origin declared, and a `HEAD` answer is nothing but that header.
         if !hop(name) {
             answer.headers_mut().append(name.clone(), value.clone());
         }

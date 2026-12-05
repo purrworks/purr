@@ -202,6 +202,10 @@ process-exec)` must refuse the same read, proving the profile is enforced. A mis
   empty one rather than a sentence from this crate. One connection still carries one request, and the
   request a client pipelines behind the first is still never forwarded: with keep-alive on, hyper would
   answer that second request, and in `Proxy` mode it would name a destination no rule here had seen.
+  What the framing keeps is the header a reply is: an answer carries the `Content-Length` the origin
+  declared, because hyper writes no length for a body it does not send — a `HEAD` reply would otherwise
+  arrive with nothing at all. A request still loses that header, because hyper writes the length of the
+  body it forwards, and a field the client named in `Connection` is dropped with the rest of them.
 
 - `tool`: a capability is a name **and a type**, and both are declared. `CapabilitySlot` is the value
   that carries the pair — `CapabilitySlot::of::<T>()`, a `const fn` that takes the name from

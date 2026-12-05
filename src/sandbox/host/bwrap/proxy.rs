@@ -373,6 +373,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_upstream_that_asks_for_credentials_is_refused_rather_than_relayed() {
+        // The challenge names a credential this boundary has none of, and the header that carries it
+        // is stripped on the way through, so the refusal is reported instead of passed on.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let upstream = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_until(&mut stream, b"\r\n\r\n").await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                      Proxy-Authenticate: Basic realm=\"upstream\"\r\n\
+                      Content-Length: 0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+
+        let proxy = Proxy::start(&policy(
+            NetMode::Proxy,
+            &[],
+            Vec::new(),
+            Some(&format!("http://127.0.0.1:{upstream_port}")),
+        ))
+        .unwrap();
+        let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
+        client
+            .write_all(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n")
+            .await
+            .unwrap();
+
+        let response = read_until(&mut client, b"\r\n\r\n").await;
+        let head = String::from_utf8_lossy(&response).to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 502"), "{head}");
+        assert!(!head.contains("proxy-authenticate"), "{head}");
+        upstream.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_proxy_relays_a_connect_through_its_upstream() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_port = listener.local_addr().unwrap().port();
@@ -463,6 +502,99 @@ mod tests {
             response.starts_with(b"HTTP/1.1 200"),
             "{}",
             String::from_utf8_lossy(&response)
+        );
+        origin.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_header_the_connection_names_is_not_forwarded() {
+        // RFC 9110: a field named by `Connection` is hop-by-hop, so the next hop must not read it.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let origin = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let head = read_until(&mut stream, b"\r\n\r\n").await;
+            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            assert!(
+                !head.contains("x-boundary"),
+                "a header the connection named was forwarded: {head}"
+            );
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let proxy = Proxy::start(&policy(
+            NetMode::AllowList,
+            &[&format!("127.0.0.1:{port}")],
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+        let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                     Connection: X-Boundary\r\nX-Boundary: secret\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        let response = read_until(&mut client, b"\r\n\r\n").await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        origin.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_head_answer_keeps_the_length_the_origin_declared() {
+        // A HEAD answer is the header: hyper writes no length of its own when there is no body, so
+        // the one the origin declared is the whole of what the client learns.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let origin = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let head = read_until(&mut stream, b"\r\n\r\n").await;
+            assert!(
+                head.starts_with(b"HEAD "),
+                "{}",
+                String::from_utf8_lossy(&head)
+            );
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let proxy = Proxy::start(&policy(
+            NetMode::AllowList,
+            &[&format!("127.0.0.1:{port}")],
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+        let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
+        client
+            .write_all(
+                format!("HEAD http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        let response = read_until(&mut client, b"\r\n\r\n").await;
+        let head = String::from_utf8_lossy(&response).to_ascii_lowercase();
+        assert!(response.starts_with(b"HTTP/1.1 200"), "{head}");
+        assert!(
+            head.contains("content-length: 6"),
+            "the declared length was lost: {head}"
         );
         origin.await.unwrap();
     }
@@ -636,6 +768,16 @@ mod tests {
             String::from_utf8_lossy(&response)
         );
         assert_eq!(reported.recv().await.unwrap(), b"abc");
+        // One request is what this proxy answered for: the connection closes with it, and the
+        // request pipelined behind the body never reaches this side either.
+        let head = String::from_utf8_lossy(&response).to_ascii_lowercase();
+        assert!(head.contains("connection: close"), "{head}");
+        let mut after = [0u8; 64];
+        let read = timeout(Duration::from_millis(300), client.read(&mut after))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read, 0, "the proxy relayed a request behind the first");
         origin.await.unwrap();
     }
 
