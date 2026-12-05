@@ -9,14 +9,14 @@ use crate::error::Result;
 use crate::sandbox::{Session, SessionInfo, SessionManager, SessionSpec};
 
 /// A manager with an egress proxy whose lifetime is the boundary's.
-pub(super) struct Managed {
+pub(in crate::sandbox::host) struct Managed {
     inner: Arc<dyn SessionManager>,
     proxy: Proxy,
 }
 
 impl Managed {
     /// Wrap the supervisor's manager so the proxy stops with it, on `close` and on `Drop`.
-    pub(super) fn new(inner: Arc<dyn SessionManager>, proxy: Proxy) -> Self {
+    pub(in crate::sandbox::host) fn new(inner: Arc<dyn SessionManager>, proxy: Proxy) -> Self {
         Self { inner, proxy }
     }
 }

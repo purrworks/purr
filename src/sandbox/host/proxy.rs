@@ -28,9 +28,29 @@ use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
-use super::profile::{PROXY_DIR, ProxyEndpoint};
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{NetAction, NetMode, NetPolicy, NetRule};
+
+/// Where the host-side proxy's socket directory is mounted inside the sandbox.
+///
+/// Under `/dev`, which bwrap replaces with a tmpfs of its own: a mount point can be created there
+/// however read-only the rest of the root is, and a top-level path cannot be created at all when
+/// `/` is the host, bound read-only.
+pub(in crate::sandbox::host) const PROXY_DIR: &str = "/dev/purr-kit";
+
+/// Where the sandbox reaches the host's egress proxy.
+///
+/// The socket is a Unix domain socket under `host_dir`, mounted at `socket` read-only. `socat`
+/// listens on `127.0.0.1:port` inside the sandbox and forwards to it, and `shell` is the program
+/// that starts `socat` and then execs the session's own argv.
+#[derive(Clone)]
+pub(in crate::sandbox::host) struct ProxyEndpoint {
+    pub(in crate::sandbox::host) host_dir: PathBuf,
+    pub(in crate::sandbox::host) socket: String,
+    pub(in crate::sandbox::host) port: u16,
+    pub(in crate::sandbox::host) socat: PathBuf,
+    pub(in crate::sandbox::host) shell: PathBuf,
+}
 
 /// The most a request or response head may occupy.
 const HEADER_LIMIT: usize = 64 * 1024;
@@ -46,7 +66,7 @@ const SANDBOX_PORT: u16 = 18_080;
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
 /// One running proxy, and the socket it is reachable at.
-pub(super) struct Proxy {
+pub(in crate::sandbox::host) struct Proxy {
     host_dir: PathBuf,
     socket_host: PathBuf,
     stop: watch::Sender<bool>,
@@ -55,7 +75,7 @@ pub(super) struct Proxy {
 
 impl Proxy {
     /// Bind the socket and start answering.
-    pub(super) fn start(net: &NetPolicy) -> Result<Self> {
+    pub(in crate::sandbox::host) fn start(net: &NetPolicy) -> Result<Self> {
         let config = Arc::new(ProxyConfig::new(net)?);
         let (host_dir, socket_host) = socket_dir()?;
         let listener = match UnixListener::bind(&socket_host) {
@@ -93,7 +113,11 @@ impl Proxy {
     }
 
     /// Where the sandbox reaches this proxy, once its bridge tools are known.
-    pub(super) fn endpoint(&self, socat: PathBuf, shell: PathBuf) -> ProxyEndpoint {
+    pub(in crate::sandbox::host) fn endpoint(
+        &self,
+        socat: PathBuf,
+        shell: PathBuf,
+    ) -> ProxyEndpoint {
         ProxyEndpoint {
             host_dir: self.host_dir.clone(),
             socket: format!("{PROXY_DIR}/{SANDBOX_SOCKET}"),
@@ -105,7 +129,7 @@ impl Proxy {
 
     /// The host-side socket, for a test that speaks the proxy directly.
     #[cfg(test)]
-    pub(super) fn socket_host(&self) -> &std::path::Path {
+    pub(in crate::sandbox::host) fn socket_host(&self) -> &std::path::Path {
         &self.socket_host
     }
 
@@ -115,7 +139,7 @@ impl Proxy {
     /// after the boundary was released: the channel is what reaches it, the abort is what reaches a
     /// loop parked in `accept`. Calling this twice is harmless, which is what makes `close` and
     /// `Drop` both able to call it.
-    pub(super) fn stop(&self) {
+    pub(in crate::sandbox::host) fn stop(&self) {
         let _ = self.stop.send(true);
         self.task.abort();
         // The directory is the one the host made, and the socket is the only entry in it. Removing

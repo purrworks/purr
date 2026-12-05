@@ -40,3 +40,9 @@ pub mod local;
     all(feature = "sandbox-bwrap", target_os = "linux")
 ))]
 mod supervisor;
+// The egress proxy and the manager that keeps it alive belong to whichever host confines by
+// wrapping a command; `local` has neither, so they are gated on the hosts that do.
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
+mod managed;
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
+mod proxy;

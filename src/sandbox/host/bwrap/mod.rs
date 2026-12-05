@@ -49,19 +49,17 @@
 #[cfg(test)]
 mod tests;
 
-mod managed;
 mod profile;
-mod proxy;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use managed::Managed;
 use profile::{Profile, default_base, probe, probe_tools, validate_net};
-use proxy::Proxy;
 
+use super::managed::Managed;
+use super::proxy::Proxy;
 use super::supervisor::{Spawn, Supervisor};
 use crate::error::{Error, Result};
 use crate::sandbox::{Backend, BackendCapabilities, Confine, NetMode, SessionManager};

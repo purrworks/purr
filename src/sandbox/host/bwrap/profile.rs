@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::super::proxy::{PROXY_DIR, ProxyEndpoint};
 use super::super::supervisor::Spawn;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{
@@ -12,33 +13,12 @@ use crate::sandbox::{
 /// The paths a command needs before it can run in an otherwise empty root.
 pub(super) const DEFAULT_BASE: [&str; 6] = ["/usr", "/bin", "/lib", "/lib64", "/etc", "/nix/store"];
 
-/// Where the host-side proxy's socket directory is mounted inside the sandbox.
-///
-/// Under `/dev`, which bwrap replaces with a tmpfs of its own: a mount point can be created there
-/// however read-only the rest of the root is, and a top-level path cannot be created at all when
-/// `/` is the host, bound read-only.
-pub(super) const PROXY_DIR: &str = "/dev/purr-kit";
-
 /// How long the bridge waits for its own listener before the session is refused.
 ///
 /// Two hundred attempts fifty milliseconds apart: long enough for a cold `socat` to bind, short
 /// enough that a bridge which cannot start ends the session instead of hanging it.
 const PROBE_RETRIES: u32 = 200;
 const PROBE_INTERVAL: &str = "0.05";
-
-/// Where the sandbox reaches the host's egress proxy.
-///
-/// The socket is a Unix domain socket under `host_dir`, mounted at `socket` read-only. `socat`
-/// listens on `127.0.0.1:port` inside the sandbox and forwards to it, and `shell` is the program
-/// that starts `socat` and then execs the session's own argv.
-#[derive(Clone)]
-pub(super) struct ProxyEndpoint {
-    pub(super) host_dir: PathBuf,
-    pub(super) socket: String,
-    pub(super) port: u16,
-    pub(super) socat: PathBuf,
-    pub(super) shell: PathBuf,
-}
 
 /// The host's half of the supervisor: its claims, and the bwrap command line.
 #[derive(Clone)]
