@@ -271,3 +271,44 @@ async fn an_allow_list_relays_through_the_sandboxed_bridge() {
         .expect("the allow-listed origin was reached");
     assert!(head.starts_with("GET / HTTP/1.1"), "{head}");
 }
+
+#[tokio::test]
+async fn a_first_outbound_request_finds_the_bridge_listening() {
+    let Some(_) = skip("bwrap") else {
+        return;
+    };
+    let Some(socat) = skip("socat") else {
+        return;
+    };
+    let (port, received) = origin();
+    let confine = Confine {
+        net: NetPolicy {
+            mode: NetMode::AllowList,
+            allow_hosts: vec![format!("127.0.0.1:{port}")],
+            ..NetPolicy::default()
+        },
+        ..read_only()
+    };
+    let manager = open(&confine).await;
+
+    // One attempt, as the command's first action: a bridge that is still binding its listener
+    // answers ECONNREFUSED here, and no retry hides it.
+    let script = format!(
+        "printf 'GET http://127.0.0.1:{port}/ HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\nConnection: close\\r\\n\\r\\n' | {} - TCP:127.0.0.1:18080",
+        quote(&socat)
+    );
+    let (code, stdout, stderr) =
+        run(&manager, "first-request", &["sh", "-c", script.as_str()]).await;
+    manager.close().await.unwrap();
+
+    assert_eq!(
+        code,
+        Some(0),
+        "the bridge refused the session's first request: {stderr}"
+    );
+    assert!(stdout.contains("200 OK"), "the response was: {stdout}");
+    let head = received
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the allow-listed origin was reached");
+    assert!(head.starts_with("GET / HTTP/1.1"), "{head}");
+}

@@ -309,6 +309,14 @@ fn an_allow_list_builds_the_loopback_bridge() {
     assert!(script.contains("exec \"$@\""));
     assert!(script.contains("socat"));
     assert!(
+        script.contains("retry="),
+        "the bridge waits with socat's own retry: {script}"
+    );
+    assert!(
+        !script.contains("sleep"),
+        "a narrowed boundary has no `sleep` to wait with: {script}"
+    );
+    assert!(
         argv.windows(4).any(|window| {
             window[0] == "purr-kit-proxy"
                 && window[1] == resolved("sh")

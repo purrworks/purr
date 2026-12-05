@@ -19,6 +19,13 @@ pub(super) const DEFAULT_BASE: [&str; 6] = ["/usr", "/bin", "/lib", "/lib64", "/
 /// `/` is the host, bound read-only.
 pub(super) const PROXY_DIR: &str = "/dev/purr-kit";
 
+/// How long the bridge waits for its own listener before the session is refused.
+///
+/// Two hundred attempts fifty milliseconds apart: long enough for a cold `socat` to bind, short
+/// enough that a bridge which cannot start ends the session instead of hanging it.
+const PROBE_RETRIES: u32 = 200;
+const PROBE_INTERVAL: &str = "0.05";
+
 /// Where the sandbox reaches the host's egress proxy.
 ///
 /// The socket is a Unix domain socket under `host_dir`, mounted at `socket` read-only. `socat`
@@ -200,8 +207,12 @@ impl Spawn for Profile {
                 // A first request can reach the bridge before `socat` has bound the loopback port,
                 // so the command starts only once the listener accepts. The probe is an empty
                 // request: the proxy answers 400 and closes, which costs the origin nothing.
+                // `socat`'s own retry is the wait, so the boundary needs no `sleep` and a bridge
+                // that never binds ends the session with a message rather than spinning forever.
                 argv.push(format!(
-                    "{} TCP-LISTEN:{},bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:{} >/dev/null 2>&1 & while ! {} -u /dev/null TCP:127.0.0.1:{} 2>/dev/null; do sleep 0.05; done; exec \"$@\"",
+                    "{} TCP-LISTEN:{},bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:{} >/dev/null 2>&1 & \
+                     {} -u /dev/null TCP:127.0.0.1:{},retry={PROBE_RETRIES},interval={PROBE_INTERVAL} 2>/dev/null \
+                     || {{ echo 'purr-kit: the egress bridge did not start' >&2; exit 1; }}; exec \"$@\"",
                     shell_quote(&proxy.socat),
                     proxy.port,
                     shell_quote(Path::new(&proxy.socket)),
