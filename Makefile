@@ -13,7 +13,7 @@
 #   - cargo-deny is not pinned: it reads the resolved lockfile, so the answer it gives
 #     depends on the dependencies, not on its own version. `make setup` installs it.
 
-SHELL := /bin/bash
+SHELL := $(shell command -v bash 2>/dev/null || echo /bin/sh)
 
 PRETTIER := node_modules/.bin/prettier
 PRETTIER_GLOBS := "**/*.md" "**/*.json" "**/*.yml" "**/*.yaml"
