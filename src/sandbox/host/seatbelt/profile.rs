@@ -118,6 +118,11 @@ impl Profile {
             policy.push('\n');
         }
 
+        // A process reads the root directory itself on the way up, and a subpath grant for a read
+        // root is not a grant for the directory above it: without this line a confine built from
+        // the base paths lets nothing run, and every command dies of SIGABRT before its first line.
+        policy.push_str("(allow file-read* (literal \"/\"))\n");
+
         if files.read.is_empty() {
             policy.push_str("(allow file-read* (subpath \"/\"))\n");
         } else {
@@ -163,6 +168,8 @@ impl Profile {
             }
         }
 
+        // DIAGNOSTIC — removed before the final commit.
+        eprintln!("DIAG policy:\n{policy}");
         Ok(policy)
     }
 }

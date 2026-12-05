@@ -71,6 +71,17 @@ fn an_empty_read_list_reads_the_whole_host() {
 }
 
 #[test]
+fn the_root_directory_is_readable_even_when_the_read_list_is_narrowed() {
+    // A process reads `/` itself on the way to the paths it was granted, and a subpath rule is not
+    // a rule for the directory above it: without the literal the command dies before its first line.
+    let policy = profile(None).policy(&narrowed(), NetMode::DenyAll).unwrap();
+    assert!(
+        policy.contains("(allow file-read* (literal \"/\"))"),
+        "{policy}"
+    );
+}
+
+#[test]
 fn an_empty_write_list_writes_the_whole_host() {
     let files = Files::default();
     let policy = profile(None).policy(&files, NetMode::DenyAll).unwrap();
