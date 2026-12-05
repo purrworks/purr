@@ -72,7 +72,7 @@ impl Spawn for Plain {
         }
     }
 
-    fn argv(&self, spec: &SessionSpec) -> Result<Vec<String>> {
+    fn argv(&self, spec: &SessionSpec, _confine: &Confine) -> Result<Vec<String>> {
         // Nothing goes in front of the command line, because this host confines by starting the
         // process as it was asked for.
         Ok(spec.argv.clone())

@@ -8,9 +8,13 @@
 //! `mod` line — the same arrangement `inference/driver` uses, so a reader who opens this file sees the
 //! gate beside the host it belongs to rather than a level above it.
 //!
-//! One host ships: `local`, behind `sandbox-local`. It starts a real process and confines nothing. It
-//! is not a sandbox and does not pretend to be one — every boundary it cannot keep is reported as
-//! `false`, so `Sandbox::open` refuses a confinement rather than running without it.
+//! Two hosts ship: `local`, behind `sandbox-local`, and `bwrap`, behind `sandbox-bwrap`. `local`
+//! starts a real process and confines nothing. It is not a sandbox and does not pretend to be one —
+//! every boundary it cannot keep is reported as `false`, so `Sandbox::open` refuses a confinement
+//! rather than running without it. `bwrap` delegates the boundary to bubblewrap: read and write
+//! roots become mounts, `DenyAll` becomes a network namespace, and `AllowList` and `Proxy` become a
+//! host-side proxy reached through a loopback-to-Unix `socat` bridge inside the sandbox. The
+//! environment is the supervisor's allow-list.
 //!
 //! The feature is the cost of the runtime: a session is driven by tokio tasks on a runtime with its I/O
 //! and time drivers enabled — I/O for the pipes, and time for the deadline the tail rule waits on — and
@@ -22,7 +26,17 @@
 //! cursor, the exit and the manager's lifecycle — sits in `supervisor` beside it, so a second host
 //! supplies its claims and its wrapped argv rather than another copy of the process plumbing.
 
+// The host binds a Linux kernel: namespaces, mounts and `bwrap` itself. The feature compiles it only
+// there, so a build for another platform carries no host rather than one that refuses every session.
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
+pub mod bwrap;
 #[cfg(feature = "sandbox-local")]
 pub mod local;
-#[cfg(feature = "sandbox-local")]
+// `local` uses the supervisor everywhere; `bwrap` only where it compiles, so the two gates are the
+// union of the hosts that do. A build with `bwrap` off Linux therefore carries no process host at
+// all, which is what keeps `-D warnings` from calling the unused one dead code.
+#[cfg(any(
+    feature = "sandbox-local",
+    all(feature = "sandbox-bwrap", target_os = "linux")
+))]
 mod supervisor;

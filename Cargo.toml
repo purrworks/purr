@@ -42,6 +42,10 @@ default = []
 # A host is a feature for the same reason a driver is: it binds something outside the crate, and a
 # caller who does not want a process host should not compile one. What it binds is a runtime.
 sandbox-local = ["dep:tokio"]
+# A second host draws the boundary with bubblewrap instead of drawing none. It needs the same
+# runtime as `sandbox-local`, because a session is still tasks over two pipes; what it adds is a
+# command prefix that makes the OS enforce the confinement, and an external `bwrap` binary.
+sandbox-bwrap = ["dep:tokio"]
 skill-directory = ["dep:yaml_serde"]
 openai = [
     "dep:base64",
@@ -130,12 +134,15 @@ rustls = { version = "0.23", default-features = false, features = [
 # `time` is one module here: a stream that goes quiet is a timeout, and a driver that had to invent its
 # own clock would be a wheel the ecosystem already has. `process`, `io-util`, `rt`, `sync` and `macros`
 # are the host's: a pipe read is a task, the notification a parked read waits on is a channel, and the
-# two futures that can end the child are raced with `select!`. Cargo unifies features, so a build that
-# enables `openai` alone also compiles tokio's process machinery — the cost of one crate serving two
-# features, stated here rather than discovered from a `cargo tree` nobody reads.
+# two futures that can end the child are raced with `select!`. `net` is the bwrap host's egress proxy:
+# a Unix socket the sandbox reaches through `socat`, and the TCP stream it dials for the destination or
+# the upstream proxy. Cargo unifies features, so a build that enables `openai` alone also compiles
+# tokio's process machinery — the cost of one crate serving five features, stated here rather than
+# discovered from a `cargo tree` nobody reads.
 tokio = { version = "1", features = [
     "io-util",
     "macros",
+    "net",
     "process",
     "rt",
     "sync",
@@ -193,12 +200,16 @@ required-features = ["anthropic"]
 name = "telemetry"
 required-features = ["tracing"]
 
+[[test]]
+name = "bwrap_host"
+required-features = ["sandbox-bwrap"]
+
 [dev-dependencies]
 # The trait this crate's async seams are written with. Already a core dependency, repeated here
 # because an integration test is a separate crate: it sees this list and the public API, and a test
 # that hand-wrote `Pin<Box<dyn Future>>` would be testing the desugaring rather than the seam.
 async-trait = "0.1"
-tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
 # The other half of the protocol: the tests run a real MCP server in this process, both over a duplex
 # pair and over a loopback socket, so what they exercise is this crate's client against a server that
 # speaks the same wire. `server` is the router the tests answer from, `transport-async-rw` is the duplex
