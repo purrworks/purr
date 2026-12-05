@@ -101,10 +101,12 @@ impl Profile {
 
     /// The SBPL profile a session runs under.
     ///
-    /// One policy, two network postures: `DenyAll` emits no network rule and a deny-default profile
-    /// then permits no socket at all, while `AllowList` and `Proxy` each emit exactly one address —
-    /// the proxy's loopback port. The proxy applies `NetPolicy` there, so the two hosts share one
-    /// implementation of what a boundary permits rather than one per transport.
+    /// One policy, four network postures: `Default` grants networking wholesale with `(allow
+    /// network*)`, because a deny-default profile has to say explicitly that it leaves the network
+    /// alone. `DenyAll` emits no network rule and the deny then permits no socket at all, while
+    /// `AllowList` and `Proxy` each emit exactly one address — the proxy's loopback port. The proxy
+    /// applies `NetPolicy` there, so the two hosts share one implementation of what a boundary
+    /// permits rather than one per transport.
     pub(super) fn policy(&self, files: &Files, mode: NetMode) -> Result<String> {
         self.check_base(files)?;
 
@@ -138,19 +140,25 @@ impl Profile {
             }
         }
 
-        if matches!(mode, NetMode::AllowList | NetMode::Proxy) {
-            let egress = self.egress.ok_or_else(|| {
-                Error::unsupported(
-                    "this seatbelt host has no egress proxy, so it cannot enforce this network mode",
-                )
-                .at("net.mode")
-            })?;
-            // `localhost` is the name the profile's own resolution rules use for the loopback
-            // address; the port is bound by this process and by nothing else.
-            policy.push_str(&format!(
-                "(allow network-outbound (remote ip \"localhost:{}\"))\n",
-                egress.port
-            ));
+        match mode {
+            // Not a posture, the absence of one: the profile has to say the network is unrestricted,
+            // because a deny-default profile would otherwise leave it entirely closed.
+            NetMode::Default => policy.push_str("(allow network*)\n"),
+            NetMode::DenyAll => {}
+            NetMode::AllowList | NetMode::Proxy => {
+                let egress = self.egress.ok_or_else(|| {
+                    Error::unsupported(
+                        "this seatbelt host has no egress proxy, so it cannot enforce this network mode",
+                    )
+                    .at("net.mode")
+                })?;
+                // `localhost` is the name the profile's own resolution rules use for the loopback
+                // address; the port is bound by this process and by nothing else.
+                policy.push_str(&format!(
+                    "(allow network-outbound (remote ip \"localhost:{}\"))\n",
+                    egress.port
+                ));
+            }
         }
 
         Ok(policy)
@@ -220,10 +228,15 @@ fn literal(path: &str, field: &str) -> Result<String> {
 pub(super) fn validate_net(net: &NetPolicy) -> Result<()> {
     let listed = !net.allow_hosts.is_empty() || !net.rules.is_empty();
     match net.mode {
-        NetMode::Default => Err(Error::unsupported(
-            "a seatbelt profile starts from a deny, so a session always has a network posture; ask for DenyAll instead of Default",
-        )
-        .at("net")),
+        NetMode::Default => {
+            if listed || net.proxy.is_some() {
+                return Err(Error::unsupported(
+                    "a seatbelt session cannot enforce allow-list rules or a proxy without a network mode",
+                )
+                .at("net"));
+            }
+            Ok(())
+        }
         NetMode::DenyAll => {
             if listed || net.proxy.is_some() {
                 return Err(Error::invalid(

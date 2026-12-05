@@ -69,8 +69,10 @@ caller has to act on is named with the shape it changed.
   them; a narrowed read list has to cover the base runtime paths `/usr`, `/bin`, `/sbin`, `/System`,
   `/Library` and `/private/etc`, or `open` refuses it at `files.read`. A path enters the profile as an
   escaped SBPL string, and a control character in one is refused rather than quoted. `DenyAll` emits
-  no network rule; `Default` is refused, because a profile that starts from `(deny default)` cannot
-  leave networking alone. `AllowList` and `Proxy` emit exactly one `(remote ip "localhost:PORT")` and
+  no network rule. `Default` emits `(allow network*)`, because a profile that starts from `(deny
+default)` has to say explicitly that it leaves the network alone — the one posture this host
+  grants wholesale rather than narrows — and a `Default` that also names an allow list or a proxy is
+  refused at `net`. `AllowList` and `Proxy` emit exactly one `(remote ip "localhost:PORT")` and
   apply the policy in this crate's proxy, reached over the loopback transport: each boundary draws
   sixteen bytes from `/dev/urandom`, carries them as the proxy URL's userinfo, and the proxy answers
   `401` unless `Proxy-Authorization` names them. The policy is not written in SBPL because a second

@@ -160,8 +160,23 @@ fn a_quote_in_a_path_is_escaped_rather_than_ending_the_literal() {
 }
 
 #[test]
-fn the_default_network_posture_is_refused_before_a_process_exists() {
-    let error = validate_net(&NetPolicy::default()).unwrap_err();
+fn the_default_network_posture_grants_networking_wholesale() {
+    let policy = profile(None).policy(&narrowed(), NetMode::Default).unwrap();
+    assert!(policy.contains("(allow network*)"), "{policy}");
+    assert!(
+        !policy.contains("network-outbound"),
+        "Default is the absence of a posture, not a narrowing: {policy}"
+    );
+}
+
+#[test]
+fn a_default_network_that_names_an_allow_list_is_refused() {
+    let net = NetPolicy {
+        mode: NetMode::Default,
+        allow_hosts: vec!["example.com".to_owned()],
+        ..NetPolicy::default()
+    };
+    let error = validate_net(&net).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported, "{error:?}");
     assert_eq!(error.field.as_deref(), Some("net"));
 }
@@ -173,10 +188,10 @@ fn the_argv_applies_the_profile_inline_before_the_command() {
         argv: vec!["/bin/echo".to_owned(), "ok".to_owned()],
         ..SessionSpec::default()
     };
-    // `Default` is refused before a process exists, so a session's confine always names a posture.
+    // The default confine now runs with no network posture, and the profile says so wholesale.
     let confine = Confine {
         net: NetPolicy {
-            mode: NetMode::DenyAll,
+            mode: NetMode::Default,
             ..NetPolicy::default()
         },
         ..Confine::default()

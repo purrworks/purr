@@ -22,8 +22,12 @@
 //! runtime path is refused at `open` rather than at the first command. [`Files::read_only`]
 //! accepts the runtime reads without accepting a single write.
 //!
-//! The network posture has three enforceable modes. `DenyAll` emits no network rule, and a
-//! deny-default profile then permits no socket. `AllowList` and `Proxy` emit exactly one
+//! The network posture has three enforceable modes, plus `Default`, which is the absence of one.
+//! `DenyAll` emits no network rule, and a deny-default profile then permits no socket. `Default` is
+//! the one posture this host grants wholesale — the profile emits `(allow network*)` — because a
+//! deny-default profile has to say explicitly that it leaves the network alone; a `Default` that
+//! also names allow-list rules or a proxy is refused at `net`, since asking for an absence and a
+//! policy at once is not a posture. `AllowList` and `Proxy` emit exactly one
 //! `(allow network-outbound (remote ip "localhost:PORT"))` and reach a host-side proxy on that
 //! loopback port; the proxy applies `NetPolicy::rules` and `NetPolicy::allow_hosts` before dialing,
 //! and `Proxy` then relays through the `http://` upstream in `NetPolicy::proxy`. A `https://` or

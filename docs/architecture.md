@@ -533,8 +533,10 @@ of the session's own argv. An empty read list is the whole host read-only and an
 it writable, the same reading `bwrap` gives them; a narrowed read list has to cover the base runtime
 paths (`/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/private/etc`) or `open` refuses it, which is
 what a profile that cannot start a process would otherwise discover at the first command. `DenyAll`
-emits no network rule at all, and `Default` is refused: a profile that starts from `(deny default)`
-cannot express leaving networking alone. `AllowList` and `Proxy` emit exactly one — `(remote ip "localhost:PORT")`
+emits no network rule at all. `Default` emits `(allow network*)`, because a deny-default profile has
+to say explicitly that it leaves the network alone — this is the one posture the host grants
+wholesale rather than narrows, and a `Default` that also names an allow list or a proxy is refused
+at `net`. `AllowList` and `Proxy` emit exactly one — `(remote ip "localhost:PORT")`
 — and apply the policy in this crate's proxy, reached over a loopback port with a token drawn per
 boundary, rather than in SBPL: a second implementation of `NetPolicy` in the profile language would
 answer differently from the one `bwrap` runs, and macOS resolves names through `mDNSResponder`, so a
@@ -545,11 +547,11 @@ a file — and treats a read that succeeds, a policy the tool rejects and a miss
 `Unsupported`: a policy that fails to parse must not read as a boundary that runs. The host is compiled
 only for macOS, because `sandbox-exec` is the platform's.
 
-| Host       | Files                                                | Network                                                                    | Environment | Resources                                | Sessions |
-| ---------- | ---------------------------------------------------- | -------------------------------------------------------------------------- | ----------- | ---------------------------------------- | -------- |
-| `local`    | none                                                 | none                                                                       | allow-list  | output cap                               | signal   |
-| `bwrap`    | read-only and writable mounts; no pty, no deadline   | `DenyAll`, `AllowList`, `Proxy`; no `socks5` upstream, no TLS interception | allow-list  | output cap; memory, CPU and disk refused | signal   |
-| `seatbelt` | read-only and writable subpaths; no pty, no deadline | `DenyAll`, `AllowList`, `Proxy`; no `socks5` upstream, no TLS interception | allow-list  | output cap; memory, CPU and disk refused | signal   |
+| Host       | Files                                                | Network                                                                                           | Environment | Resources                                | Sessions |
+| ---------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ----------- | ---------------------------------------- | -------- |
+| `local`    | none                                                 | none                                                                                              | allow-list  | output cap                               | signal   |
+| `bwrap`    | read-only and writable mounts; no pty, no deadline   | `DenyAll`, `AllowList`, `Proxy`; no `socks5` upstream, no TLS interception                        | allow-list  | output cap; memory, CPU and disk refused | signal   |
+| `seatbelt` | read-only and writable subpaths; no pty, no deadline | `Default` (wholesale), `DenyAll`, `AllowList`, `Proxy`; no `socks5` upstream, no TLS interception | allow-list  | output cap; memory, CPU and disk refused | signal   |
 
 The output cap is the one ceiling `local` keeps, because a log is a thing the host owns rather than
 a thing the OS must enforce. The room is fixed when the session starts — the narrower of the
