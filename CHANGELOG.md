@@ -61,6 +61,31 @@ caller has to act on is named with the shape it changed.
   allocate a pty, impose a deadline, cap memory/CPU/disk or terminate TLS, and those are refused by
   `can_enforce` or the shared supervisor rather than silently dropped.
 
+- `sandbox::host::seatbelt`, behind the feature `sandbox-seatbelt`: the macOS host. `open` generates a
+  Seatbelt profile — `(deny default)`, one `(allow file-read* (subpath …))` per `Confine::files.read`
+  root and one `(allow file-write* (subpath …))` per write root — and runs `sandbox-exec -p <profile>
+-- <argv…>`, so the working directory is the supervisor's rather than a flag. An empty read list is
+  the whole host read-only and an empty write list makes it writable, the same reading `bwrap` gives
+  them; a narrowed read list has to cover the base runtime paths `/usr`, `/bin`, `/sbin`, `/System`,
+  `/Library` and `/private/etc`, or `open` refuses it at `files.read`. A path enters the profile as an
+  escaped SBPL string, and a control character in one is refused rather than quoted. `DenyAll` emits
+  no network rule; `Default` is refused, because a profile that starts from `(deny default)` cannot
+  leave networking alone. `AllowList` and `Proxy` emit exactly one `(remote ip "localhost:PORT")` and
+  apply the policy in this crate's proxy, reached over the loopback transport: each boundary draws
+  sixteen bytes from `/dev/urandom`, carries them as the proxy URL's userinfo, and the proxy answers
+  `401` unless `Proxy-Authorization` names them. The policy is not written in SBPL because a second
+  implementation would answer differently from the one `bwrap` runs, and because macOS resolves names
+  through `mDNSResponder`, where a filter on the sandbox's own resolver would be a rule about a socket
+  rather than a rule about a host.
+
+  `sandbox-exec` is deprecated in its 2017 manual page and has no replacement for an ordinary process,
+  so `open` probes it: a profile that allows one exec and nothing else, run against a command that
+  reads a file. Only a refused read hands out a boundary — a policy that fails to parse must not read
+  as a boundary that runs — and a missing binary, a rejected policy and a read that succeeded are all
+  `Unsupported` at `seatbelt`. The host is macOS-only: `sandbox-seatbelt` compiles it only for a macOS
+  target, so a build elsewhere carries no host rather than one that refuses every session. It does not
+  allocate a pty, impose a deadline, cap memory/CPU/disk or terminate TLS.
+
 - `tool`: a registry can now be told where tools come from. `Source` is the seam — `name()` and an
   async `list()` — and `Registry::add_source` adds one without connecting to it, `Registry::refresh`
   asks every source in the order they were added and reports an `added`/`changed`/`removed`/`failed`
