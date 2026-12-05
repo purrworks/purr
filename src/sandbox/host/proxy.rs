@@ -6,11 +6,10 @@
 //! [`NetPolicy::rules`] and [`NetPolicy::allow_hosts`] before dialing, and then either connects
 //! directly (`AllowList`) or relays through [`NetPolicy::proxy`] (`Proxy`).
 //!
-//! One policy implementation serves two transports. bwrap reaches it over a Unix socket, through a
-//! `socat` bridge from loopback, and the socket's directory is reachable only by this user. seatbelt
-//! reaches it over loopback directly, so a request there must carry the per-boundary token in
-//! `Proxy-Authorization`: without it, any other process running as this user could speak for the
-//! boundary.
+//! The policy is written once and each host supplies its own way in: `bwrap::proxy` binds a Unix
+//! socket a `socat` bridge inside the sandbox forwards to, and `seatbelt::loopback` binds loopback,
+//! where a request must carry the per-boundary token in `Proxy-Authorization` — without it, any
+//! other process running as this user could speak for the boundary.
 //!
 //! Nothing here is a general-purpose proxy: there is no `socks5`, no TLS interception and no
 //! upstream authentication. A policy that asks for one is refused where the boundary is built, never
@@ -29,215 +28,14 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-// The Unix transport is bwrap's alone, so what only it needs is imported under that host's gate.
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-use std::path::PathBuf;
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-use std::time::{SystemTime, UNIX_EPOCH};
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-use tokio::net::UnixListener;
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-use tokio::sync::watch;
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-use tokio::task::{JoinHandle, JoinSet};
-
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-use crate::error::ErrorKind;
 use crate::error::{Error, Result};
 use crate::sandbox::{NetAction, NetMode, NetPolicy, NetRule};
-
-/// Where the host-side proxy's socket directory is mounted inside the sandbox.
-///
-/// Under `/dev`, which bwrap replaces with a tmpfs of its own: a mount point can be created there
-/// however read-only the rest of the root is, and a top-level path cannot be created at all when
-/// `/` is the host, bound read-only.
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-pub(in crate::sandbox::host) const PROXY_DIR: &str = "/dev/purr-kit";
-
-/// Where the sandbox reaches the host's egress proxy.
-///
-/// The socket is a Unix domain socket under `host_dir`, mounted at `socket` read-only. `socat`
-/// listens on `127.0.0.1:port` inside the sandbox and forwards to it, and `shell` is the program
-/// that starts `socat` and then execs the session's own argv.
-#[derive(Clone)]
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-pub(in crate::sandbox::host) struct ProxyEndpoint {
-    pub(in crate::sandbox::host) host_dir: PathBuf,
-    pub(in crate::sandbox::host) socket: String,
-    pub(in crate::sandbox::host) port: u16,
-    pub(in crate::sandbox::host) socat: PathBuf,
-    pub(in crate::sandbox::host) shell: PathBuf,
-}
 
 /// The most a request or response head may occupy.
 const HEADER_LIMIT: usize = 64 * 1024;
 
 /// How long a dial may take before it is a failure rather than a parked task.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The socket file's name inside [`PROXY_DIR`], and the loopback port `socat` listens on.
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-const SANDBOX_SOCKET: &str = "egress.sock";
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-const SANDBOX_PORT: u16 = 18_080;
-
-/// Makes a temp directory name unique without a dependency.
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
-
-/// One running proxy, and the socket it is reachable at.
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-pub(in crate::sandbox::host) struct Proxy {
-    host_dir: PathBuf,
-    socket_host: PathBuf,
-    stop: watch::Sender<bool>,
-    task: JoinHandle<()>,
-}
-
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-impl Proxy {
-    /// Bind the socket and start answering.
-    pub(in crate::sandbox::host) fn start(net: &NetPolicy) -> Result<Self> {
-        let config = Arc::new(ProxyConfig::new(net)?);
-        let (host_dir, socket_host) = socket_dir()?;
-        let listener = match UnixListener::bind(&socket_host) {
-            Ok(listener) => listener,
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&host_dir);
-                return Err(Error::new(
-                    ErrorKind::Unavailable,
-                    format!("the bwrap egress proxy could not bind its socket: {error}"),
-                )
-                .at("net"));
-            }
-        };
-        // The directory is 0700, so no other user can reach the socket; the socket's own mode keeps
-        // it that way if the directory is ever replaced or its mode changed underneath us.
-        if let Err(error) =
-            std::fs::set_permissions(&socket_host, std::fs::Permissions::from_mode(0o600))
-        {
-            let _ = std::fs::remove_file(&socket_host);
-            let _ = std::fs::remove_dir_all(&host_dir);
-            return Err(Error::new(
-                ErrorKind::Unavailable,
-                format!("the bwrap egress proxy could not secure its socket: {error}"),
-            )
-            .at("net"));
-        }
-        let (stop, halted) = watch::channel(false);
-        let task = tokio::spawn(accept(listener, config, halted));
-        Ok(Self {
-            host_dir,
-            socket_host,
-            stop,
-            task,
-        })
-    }
-
-    /// Where the sandbox reaches this proxy, once its bridge tools are known.
-    pub(in crate::sandbox::host) fn endpoint(
-        &self,
-        socat: PathBuf,
-        shell: PathBuf,
-    ) -> ProxyEndpoint {
-        ProxyEndpoint {
-            host_dir: self.host_dir.clone(),
-            socket: format!("{PROXY_DIR}/{SANDBOX_SOCKET}"),
-            port: SANDBOX_PORT,
-            socat,
-            shell,
-        }
-    }
-
-    /// The host-side socket, for a test that speaks the proxy directly.
-    #[cfg(test)]
-    pub(in crate::sandbox::host) fn socket_host(&self) -> &std::path::Path {
-        &self.socket_host
-    }
-
-    /// Stop accepting, close every live tunnel, and remove the socket's directory.
-    ///
-    /// A tunnel is a task on this runtime too, and aborting the accept loop would leave it relaying
-    /// after the boundary was released: the channel is what reaches it, the abort is what reaches a
-    /// loop parked in `accept`. Calling this twice is harmless, which is what makes `close` and
-    /// `Drop` both able to call it.
-    pub(in crate::sandbox::host) fn stop(&self) {
-        let _ = self.stop.send(true);
-        self.task.abort();
-        // The directory is the one the host made, and the socket is the only entry in it. Removing
-        // the file first keeps a failed directory removal from leaving a stale socket behind.
-        let _ = std::fs::remove_file(&self.socket_host);
-        let _ = std::fs::remove_dir_all(&self.host_dir);
-    }
-}
-
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-/// The host side of the proxy, before the sandbox bridge is built.
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-fn socket_dir() -> Result<(PathBuf, PathBuf)> {
-    let base = std::env::temp_dir();
-    for _ in 0..64 {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
-        let name = format!(
-            "purr-kit-bwrap-{}-{stamp}-{}",
-            std::process::id(),
-            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
-        );
-        let dir = base.join(name);
-        // Created at 0700 rather than created and then narrowed: a directory that exists for even a
-        // moment at the umask's mode is one another local user can traverse to the socket this user
-        // is about to bind. The `chmod` after it is the guarantee, because a strict umask masks the
-        // mode handed to `mkdir` too.
-        let mut builder = std::fs::DirBuilder::new();
-        builder.mode(0o700);
-        match builder.create(&dir) {
-            Ok(()) => {
-                // The directory is the only thing between another local user and a socket that
-                // speaks for this boundary, so its mode is set rather than inherited from the
-                // umask. 0700 also means only this user can traverse it to reach the socket.
-                let mode = std::fs::Permissions::from_mode(0o700);
-                std::fs::set_permissions(&dir, mode).map_err(|error| {
-                    let _ = std::fs::remove_dir_all(&dir);
-                    Error::new(
-                        ErrorKind::Unavailable,
-                        format!(
-                            "the bwrap egress proxy could not secure its socket directory: {error}"
-                        ),
-                    )
-                    .at("net")
-                })?;
-                return Ok((dir.clone(), dir.join("egress.sock")));
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(Error::new(
-                    ErrorKind::Unavailable,
-                    format!(
-                        "the bwrap egress proxy could not create its socket directory: {error}"
-                    ),
-                )
-                .at("net"));
-            }
-        }
-    }
-    Err(Error::new(
-        ErrorKind::Unavailable,
-        "the bwrap egress proxy could not find an unused socket directory",
-    )
-    .at("net"))
-}
 
 /// What one connection may reach, and where an upstream proxy is.
 pub(in crate::sandbox::host) struct ProxyConfig {
@@ -451,44 +249,6 @@ fn parse_authority(authority: &str, default_port: u16) -> io::Result<(String, u1
     }
     let (host, port) = split_host_port(authority)?;
     Ok((host, port.unwrap_or(default_port)))
-}
-
-/// Accept connections until the boundary is closed.
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-async fn accept(
-    listener: UnixListener,
-    config: Arc<ProxyConfig>,
-    mut halted: watch::Receiver<bool>,
-) {
-    let mut connections = JoinSet::new();
-    loop {
-        let accepted = tokio::select! {
-            biased;
-            _ = halted.changed() => break,
-            accepted = listener.accept() => accepted,
-        };
-        let Ok((stream, _)) = accepted else {
-            break;
-        };
-        // Reap here rather than in the select: a `join_next` held across the spawn below would
-        // borrow the set the spawn needs.
-        while connections.try_join_next().is_some() {}
-        let config = Arc::clone(&config);
-        let mut halted = halted.clone();
-        // The same signal closes a tunnel that is already relaying, and the initial check covers a
-        // stop that landed between the clone and this task being polled. The set owns the task, so
-        // dropping it on the way out aborts whatever the signal did not reach yet.
-        connections.spawn(async move {
-            if *halted.borrow_and_update() {
-                return;
-            }
-            tokio::select! {
-                biased;
-                _ = halted.changed() => {}
-                _ = serve(stream, config, None) => {}
-            }
-        });
-    }
 }
 
 pub(in crate::sandbox::host) async fn serve(
@@ -923,7 +683,7 @@ async fn read_head(
     }
 }
 
-fn head_end(buffer: &[u8]) -> Option<usize> {
+pub(super) fn head_end(buffer: &[u8]) -> Option<usize> {
     buffer
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -1025,6 +785,8 @@ impl Request {
     }
 }
 
+// Transport-neutral, but gated as it arrived: the shared half's tests run in the bwrap suite, and a
+// seatbelt-only build carries none of them.
 #[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
 #[cfg(test)]
 mod tests {
@@ -1036,12 +798,11 @@ mod tests {
     use std::time::Duration;
 
     use tokio::io::AsyncReadExt;
-    use tokio::net::TcpListener;
-    use tokio::task::JoinHandle;
+    use tokio::net::UnixStream;
     use tokio::time::timeout;
 
     use super::*;
-    use tokio::net::UnixStream;
+    use crate::error::ErrorKind;
 
     fn policy(
         mode: NetMode,
@@ -1246,223 +1007,6 @@ mod tests {
         }
     }
 
-    async fn echo_server() -> (u16, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let task = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buffer = [0u8; 64];
-            loop {
-                let read = stream.read(&mut buffer).await.unwrap();
-                if read == 0 {
-                    break;
-                }
-                stream.write_all(&buffer[..read]).await.unwrap();
-            }
-        });
-        (port, task)
-    }
-
-    #[tokio::test]
-    async fn an_allow_list_tunnels_a_permitted_connect() {
-        let (port, server) = echo_server().await;
-        let proxy = Proxy::start(&policy(
-            NetMode::AllowList,
-            &[&format!("127.0.0.1:{port}")],
-            Vec::new(),
-            None,
-        ))
-        .unwrap();
-        let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
-        client
-            .write_all(
-                format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
-                    .as_bytes(),
-            )
-            .await
-            .unwrap();
-
-        let response = read_until(&mut client, b"\r\n\r\n").await;
-        assert!(
-            response.starts_with(b"HTTP/1.1 200"),
-            "{}",
-            String::from_utf8_lossy(&response)
-        );
-
-        client.write_all(b"ping").await.unwrap();
-        let mut echoed = [0u8; 4];
-        timeout(Duration::from_secs(5), client.read_exact(&mut echoed))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&echoed, b"ping");
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn an_allow_list_refuses_a_connect_it_did_not_name() {
-        let proxy = Proxy::start(&policy(
-            NetMode::AllowList,
-            &["example.com"],
-            Vec::new(),
-            None,
-        ))
-        .unwrap();
-        let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
-        client
-            .write_all(b"CONNECT 127.0.0.1:9 HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n")
-            .await
-            .unwrap();
-
-        let response = read_until(&mut client, b"\r\n\r\n").await;
-        assert!(
-            response.starts_with(b"HTTP/1.1 403"),
-            "{}",
-            String::from_utf8_lossy(&response)
-        );
-    }
-
-    #[tokio::test]
-    async fn a_proxy_relays_a_connect_through_its_upstream() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
-        let upstream = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let head = read_until(&mut stream, b"\r\n\r\n").await;
-            assert!(
-                head.starts_with(b"CONNECT 127.0.0.1:443"),
-                "{}",
-                String::from_utf8_lossy(&head)
-            );
-            stream
-                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                .await
-                .unwrap();
-            let mut buffer = [0u8; 64];
-            let read = stream.read(&mut buffer).await.unwrap();
-            stream.write_all(&buffer[..read]).await.unwrap();
-        });
-
-        let proxy = Proxy::start(&policy(
-            NetMode::Proxy,
-            &[],
-            Vec::new(),
-            Some(&format!("http://127.0.0.1:{upstream_port}")),
-        ))
-        .unwrap();
-        let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
-        client
-            .write_all(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n")
-            .await
-            .unwrap();
-        let response = read_until(&mut client, b"\r\n\r\n").await;
-        assert!(
-            response.starts_with(b"HTTP/1.1 200"),
-            "{}",
-            String::from_utf8_lossy(&response)
-        );
-
-        client.write_all(b"ping").await.unwrap();
-        let mut echoed = [0u8; 4];
-        timeout(Duration::from_secs(5), client.read_exact(&mut echoed))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&echoed, b"ping");
-        upstream.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn an_allow_list_rewrites_a_forward_request_for_its_origin() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let origin = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let head = read_until(&mut stream, b"\r\n\r\n").await;
-            assert!(
-                head.starts_with(b"GET /path HTTP/1.1"),
-                "{}",
-                String::from_utf8_lossy(&head)
-            );
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                .await
-                .unwrap();
-        });
-
-        let proxy = Proxy::start(&policy(
-            NetMode::AllowList,
-            &[&format!("127.0.0.1:{port}")],
-            Vec::new(),
-            None,
-        ))
-        .unwrap();
-        let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
-        client
-            .write_all(
-                format!(
-                    "GET http://127.0.0.1:{port}/path HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-
-        let response = read_until(&mut client, b"\r\n\r\n").await;
-        assert!(
-            response.starts_with(b"HTTP/1.1 200"),
-            "{}",
-            String::from_utf8_lossy(&response)
-        );
-        origin.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_forwarded_request_carries_the_host_it_was_dialled_for() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let origin = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let head = read_until(&mut stream, b"\r\n\r\n").await;
-            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
-            assert!(
-                head.contains(&format!("host: 127.0.0.1:{port}")),
-                "the dialled authority is the Host header: {head}"
-            );
-            assert!(
-                !head.contains("internal.test"),
-                "a client cannot name one host in the target and another in Host: {head}"
-            );
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .unwrap();
-        });
-
-        let proxy = Proxy::start(&policy(
-            NetMode::AllowList,
-            &[&format!("127.0.0.1:{port}")],
-            Vec::new(),
-            None,
-        ))
-        .unwrap();
-        let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
-        client
-            .write_all(
-                format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: internal.test\r\n\r\n")
-                    .as_bytes(),
-            )
-            .await
-            .unwrap();
-        let response = read_until(&mut client, b"\r\n\r\n").await;
-        assert!(
-            response.starts_with(b"HTTP/1.1 200"),
-            "{}",
-            String::from_utf8_lossy(&response)
-        );
-        origin.await.unwrap();
-    }
-
     #[test]
     fn an_authority_with_a_path_or_query_is_refused() {
         for authority in ["example.com/path", "example.com?x", "example.com#x"] {
@@ -1474,183 +1018,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_pipelined_behind_the_first_never_reaches_the_server() {
-        // An upstream proxy honours the target each request names, so relaying the bytes behind the
-        // first request would let a client reach a destination no rule in this boundary permitted.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_port = listener.local_addr().unwrap().port();
-        let (report, mut reported) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
-        let upstream = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            // The head read can carry the first bytes behind it, so what it kept past the head is
-            // part of what the proxy forwarded.
-            let received = read_until(&mut stream, b"\r\n\r\n").await;
-            let end = head_end(&received).unwrap();
-            let head = String::from_utf8_lossy(&received[..end]).to_ascii_lowercase();
-            assert!(head.starts_with("get http://allowed.test/a"), "{head}");
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                .await
-                .unwrap();
-            let mut after = received[end..].to_vec();
-            let mut chunk = [0u8; 256];
-            while let Ok(Ok(read)) =
-                timeout(Duration::from_millis(300), stream.read(&mut chunk)).await
-            {
-                if read == 0 {
-                    break;
-                }
-                after.extend_from_slice(&chunk[..read]);
-            }
-            let _ = report.send(after).await;
-        });
-
-        let proxy = Proxy::start(&policy(
-            NetMode::Proxy,
-            &[],
-            Vec::new(),
-            Some(&format!("http://127.0.0.1:{upstream_port}")),
-        ))
-        .unwrap();
-        let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
-        client
-            .write_all(
-                b"GET http://allowed.test/a HTTP/1.1\r\nHost: allowed.test\r\n\r\n\
-                  GET http://blocked.test/b HTTP/1.1\r\nHost: blocked.test\r\n\r\n",
-            )
-            .await
-            .unwrap();
-
-        let response = read_until(&mut client, b"ok").await;
-        assert!(
-            response.starts_with(b"HTTP/1.1 200"),
-            "{}",
-            String::from_utf8_lossy(&response)
-        );
-        let after = reported.recv().await.unwrap();
-        assert!(
-            after.is_empty(),
-            "the second request was relayed: {}",
-            String::from_utf8_lossy(&after)
-        );
-        upstream.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_body_is_bounded_by_the_length_the_request_declared() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (report, mut reported) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
-        let origin = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut received = Vec::new();
-            let mut chunk = [0u8; 64];
-            let end = loop {
-                if let Some(end) = head_end(&received) {
-                    break end;
-                }
-                let read = stream.read(&mut chunk).await.unwrap();
-                assert!(read > 0, "the proxy closed before it wrote the request");
-                received.extend_from_slice(&chunk[..read]);
-            };
-            let head = String::from_utf8_lossy(&received[..end]).to_ascii_lowercase();
-            assert!(head.contains("connection: close"), "{head}");
-            assert!(!head.contains("keep-alive"), "{head}");
-            assert_eq!(head.matches("content-length: 3").count(), 1, "{head}");
-            while received.len() < end + 3 {
-                let read = stream.read(&mut chunk).await.unwrap();
-                assert!(read > 0, "the proxy closed before it wrote the body");
-                received.extend_from_slice(&chunk[..read]);
-            }
-            let _ = report.send(received[end..end + 3].to_vec()).await;
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                .await
-                .unwrap();
-        });
-
-        let proxy = Proxy::start(&policy(
-            NetMode::AllowList,
-            &[&format!("127.0.0.1:{port}")],
-            Vec::new(),
-            None,
-        ))
-        .unwrap();
-        let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
-        client
-            .write_all(
-                format!(
-                    "POST http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
-                     Content-Length: 3\r\nConnection: keep-alive\r\n\r\nabc\
-                     GET http://blocked.test/ HTTP/1.1\r\nHost: blocked.test\r\n\r\n"
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-
-        let response = read_until(&mut client, b"ok").await;
-        assert!(
-            response.starts_with(b"HTTP/1.1 200"),
-            "{}",
-            String::from_utf8_lossy(&response)
-        );
-        assert_eq!(reported.recv().await.unwrap(), b"abc");
-        origin.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_chunked_request_is_refused_rather_than_relayed() {
-        let proxy = Proxy::start(&policy(
-            NetMode::AllowList,
-            &["127.0.0.1"],
-            Vec::new(),
-            None,
-        ))
-        .unwrap();
-        let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
-        client
-            .write_all(
-                b"POST http://127.0.0.1:9/ HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\
-                  Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
-            )
-            .await
-            .unwrap();
-
-        // 400 rather than 502: the request was refused for its framing, before anything was dialled.
-        let response = read_until(&mut client, b"\r\n\r\n").await;
-        let response = String::from_utf8_lossy(&response);
-        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
-        assert!(response.contains("Transfer-Encoding"), "{response}");
-    }
-
-    #[tokio::test]
-    async fn a_header_with_a_bare_carriage_return_is_refused() {
-        let proxy = Proxy::start(&policy(
-            NetMode::AllowList,
-            &["127.0.0.1"],
-            Vec::new(),
-            None,
-        ))
-        .unwrap();
-        let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
-        client
-            .write_all(
-                b"GET http://127.0.0.1:9/ HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\
-                  X-Split: left\rright\r\n\r\n",
-            )
-            .await
-            .unwrap();
-
-        // A lone `\r` survives `str::lines()`, and written back verbatim it would start a header
-        // line of the client's choosing inside the origin's request.
-        let response = read_until(&mut client, b"\r\n\r\n").await;
-        let response = String::from_utf8_lossy(&response);
-        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
-        assert!(response.contains("control character"), "{response}");
-    }
-
-    #[tokio::test]
     async fn a_head_that_ends_past_the_limit_is_refused() {
         let mut bytes = vec![b'a'; HEADER_LIMIT + 8];
         bytes.extend_from_slice(b"\r\n\r\n");
@@ -1659,76 +1026,5 @@ mod tests {
 
         let error = read_head(&mut input, &mut buffer).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn the_socket_directory_is_reachable_only_by_this_user() {
-        let (dir, socket) = socket_dir().unwrap();
-        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700, "another user must not reach the proxy socket");
-        assert_eq!(socket, dir.join("egress.sock"));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn the_proxy_socket_is_reachable_only_by_this_user() {
-        let proxy = Proxy::start(&policy(NetMode::AllowList, &[], Vec::new(), None)).unwrap();
-        let mode = std::fs::metadata(proxy.socket_host())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(
-            mode, 0o600,
-            "another user must not speak through the socket"
-        );
-    }
-
-    #[tokio::test]
-    async fn stopping_the_proxy_closes_a_live_tunnel() {
-        let (port, server) = echo_server().await;
-        let proxy = Proxy::start(&policy(
-            NetMode::AllowList,
-            &[&format!("127.0.0.1:{port}")],
-            Vec::new(),
-            None,
-        ))
-        .unwrap();
-        let mut client = UnixStream::connect(proxy.socket_host()).await.unwrap();
-        client
-            .write_all(
-                format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
-                    .as_bytes(),
-            )
-            .await
-            .unwrap();
-        let response = read_until(&mut client, b"\r\n\r\n").await;
-        assert!(
-            response.starts_with(b"HTTP/1.1 200"),
-            "{}",
-            String::from_utf8_lossy(&response)
-        );
-        client.write_all(b"ping").await.unwrap();
-        let mut echoed = [0u8; 4];
-        timeout(Duration::from_secs(5), client.read_exact(&mut echoed))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&echoed, b"ping");
-
-        proxy.stop();
-
-        // The tunnel was relaying and is now closed, so the next read is an end of stream rather
-        // than another byte forwarded after the boundary was released.
-        let mut byte = [0u8; 1];
-        match timeout(Duration::from_secs(5), client.read(&mut byte))
-            .await
-            .unwrap()
-        {
-            Ok(0) => {}
-            Ok(read) => panic!("a stopped proxy relayed {read} byte(s)"),
-            Err(error) => assert_eq!(error.kind(), io::ErrorKind::ConnectionReset),
-        }
-        server.abort();
     }
 }

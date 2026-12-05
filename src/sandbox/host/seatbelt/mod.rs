@@ -66,6 +66,7 @@
 #[cfg(test)]
 mod tests;
 
+mod loopback;
 mod profile;
 
 use std::path::PathBuf;
@@ -75,11 +76,11 @@ use async_trait::async_trait;
 
 use profile::{Egress, Profile, default_base, default_binary, probe, validate_net};
 
-use super::loopback::Loopback;
-use super::managed::Managed;
+use super::supervisor::managed::Managed;
 use super::supervisor::{Spawn, Supervisor};
 use crate::error::{Error, Result};
 use crate::sandbox::{Backend, BackendCapabilities, Confine, NetMode, SessionManager};
+use loopback::Loopback;
 
 /// A host that draws the boundary with macOS `sandbox-exec`.
 ///

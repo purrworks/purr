@@ -5,6 +5,9 @@
 //! instead. A loopback port is reachable by any process running as this user, so every request must
 //! carry a token drawn for the boundary: the one thing a sandboxed process has that another process
 //! does not is the URL it was handed.
+//!
+//! The policy, the request parsing and the relay are the host's, so they sit in `host::proxy`; what
+//! this module supplies is the port a seatbelt sandbox reaches them on.
 
 use std::sync::Arc;
 
@@ -12,12 +15,13 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
-use super::proxy::{ProxyConfig, serve};
+use super::super::proxy::{ProxyConfig, serve};
+use super::super::supervisor::managed::Guard;
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::NetPolicy;
 
 /// A proxy on loopback, and the one port its boundary's profile names.
-pub(in crate::sandbox::host) struct Loopback {
+pub(super) struct Loopback {
     port: u16,
     url: String,
     stop: watch::Sender<bool>,
@@ -29,7 +33,7 @@ impl Loopback {
     ///
     /// The port is chosen by the kernel so two boundaries can run at once, and it is reported so the
     /// profile can allow exactly that address.
-    pub(in crate::sandbox::host) async fn start(net: &NetPolicy) -> Result<Self> {
+    pub(super) async fn start(net: &NetPolicy) -> Result<Self> {
         let config = Arc::new(ProxyConfig::new(net)?);
         let token = token()?;
         let listener = match TcpListener::bind(("127.0.0.1", 0)).await {
@@ -64,12 +68,12 @@ impl Loopback {
     }
 
     /// The proxy URL the sandbox sets as `HTTP_PROXY`, with the token as userinfo.
-    pub(in crate::sandbox::host) fn url(&self) -> &str {
+    pub(super) fn url(&self) -> &str {
         &self.url
     }
 
     /// The one loopback port the seatbelt profile has to name.
-    pub(in crate::sandbox::host) fn port(&self) -> u16 {
+    pub(super) fn port(&self) -> u16 {
         self.port
     }
 
@@ -77,7 +81,7 @@ impl Loopback {
     ///
     /// The abort reaches a loop parked in `accept`; the channel reaches a task already serving, the
     /// same pair the Unix transport uses. Calling this twice is harmless.
-    pub(in crate::sandbox::host) fn stop(&self) {
+    fn stop(&self) {
         let _ = self.stop.send(true);
         self.task.abort();
     }
@@ -89,7 +93,7 @@ impl Drop for Loopback {
     }
 }
 
-impl super::managed::Guard for Loopback {
+impl Guard for Loopback {
     fn stop(&self) {
         Loopback::stop(self);
     }
@@ -165,7 +169,7 @@ mod tests {
     use tokio::net::TcpStream;
     use tokio::time::timeout;
 
-    use super::super::proxy::basic_credential;
+    use super::super::super::proxy::basic_credential;
     use super::*;
     use crate::sandbox::{NetMode, NetPolicy};
 

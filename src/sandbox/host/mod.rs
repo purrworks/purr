@@ -49,19 +49,10 @@ pub mod seatbelt;
     all(feature = "sandbox-seatbelt", target_os = "macos")
 ))]
 mod supervisor;
-// The egress proxy and the manager that keeps it alive belong to whichever host confines by
-// wrapping a command; `local` has neither, so they are gated on the hosts that do.
-#[cfg(any(
-    all(feature = "sandbox-bwrap", target_os = "linux"),
-    all(feature = "sandbox-seatbelt", target_os = "macos")
-))]
-mod managed;
+// The egress proxy belongs to whichever host confines by wrapping a command, and each of them
+// supplies its own way in; `local` has neither, so the shared half is gated on the hosts that do.
 #[cfg(any(
     all(feature = "sandbox-bwrap", target_os = "linux"),
     all(feature = "sandbox-seatbelt", target_os = "macos")
 ))]
 mod proxy;
-// The loopback transport exists only for the seatbelt host, whose profile names the one port it
-// binds; no other host reaches the proxy that way.
-#[cfg(all(feature = "sandbox-seatbelt", target_os = "macos"))]
-mod loopback;

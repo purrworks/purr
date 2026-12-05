@@ -4,8 +4,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-use super::proxy::Proxy;
 use crate::error::Result;
 use crate::sandbox::{Session, SessionInfo, SessionManager, SessionSpec};
 
@@ -18,13 +16,6 @@ use crate::sandbox::{Session, SessionInfo, SessionManager, SessionSpec};
 pub(in crate::sandbox::host) trait Guard: Send + Sync {
     /// Release it now. Calling this more than once is harmless.
     fn stop(&self);
-}
-
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
-impl Guard for Proxy {
-    fn stop(&self) {
-        Proxy::stop(self);
-    }
 }
 
 /// A manager with an egress transport whose lifetime is the boundary's.

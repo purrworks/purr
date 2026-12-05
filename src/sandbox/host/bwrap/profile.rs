@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use super::super::proxy::{PROXY_DIR, ProxyEndpoint};
 use super::super::supervisor::Spawn;
+use super::proxy::{PROXY_DIR, ProxyEndpoint};
 use crate::error::{Error, ErrorKind, Result};
 use crate::sandbox::{
     BackendCapabilities, Confine, Enforcement, Files, NetMode, NetPolicy, SessionFeatures,

@@ -7,8 +7,8 @@
 
 use std::path::PathBuf;
 
-use super::super::proxy::{PROXY_DIR, ProxyEndpoint};
 use super::profile::{Profile, namespace_args, resolved, shell_quote};
+use super::proxy::{PROXY_DIR, ProxyEndpoint};
 use super::*;
 use crate::error::ErrorKind;
 use crate::sandbox::{Files, NetMode, NetPolicy, SessionSpec};
