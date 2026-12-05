@@ -168,8 +168,6 @@ impl Profile {
             }
         }
 
-        // DIAGNOSTIC — removed before the final commit.
-        eprintln!("DIAG policy:\n{policy}");
         Ok(policy)
     }
 }
