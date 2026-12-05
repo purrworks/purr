@@ -67,6 +67,7 @@ lint:
 	cargo clippy --all-targets --all-features -- -D warnings
 	cargo clippy --all-targets --no-default-features --features sandbox-local -- -D warnings
 	cargo clippy --all-targets --no-default-features --features sandbox-bwrap -- -D warnings
+	cargo clippy --all-targets --no-default-features --features sandbox-seatbelt -- -D warnings
 	cargo clippy --all-targets --no-default-features --features mcp -- -D warnings
 	cargo clippy --all-targets --no-default-features --features tracing -- -D warnings
 
@@ -79,6 +80,7 @@ test:
 	cargo test --all-features
 	cargo test --no-default-features --features sandbox-local
 	cargo test --no-default-features --features sandbox-bwrap
+	cargo test --no-default-features --features sandbox-seatbelt
 	cargo test --no-default-features --features mcp
 	cargo test --no-default-features --features tracing
 
@@ -98,6 +100,7 @@ doc:
 	cargo doc --no-deps --all-features
 	cargo doc --no-deps --no-default-features --features sandbox-local
 	cargo doc --no-deps --no-default-features --features sandbox-bwrap
+	cargo doc --no-deps --no-default-features --features sandbox-seatbelt
 	cargo doc --no-deps --no-default-features --features mcp
 	cargo doc --no-deps --no-default-features --features tracing
 
