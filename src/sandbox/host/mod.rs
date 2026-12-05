@@ -8,13 +8,16 @@
 //! `mod` line — the same arrangement `inference/driver` uses, so a reader who opens this file sees the
 //! gate beside the host it belongs to rather than a level above it.
 //!
-//! Two hosts ship: `local`, behind `sandbox-local`, and `bwrap`, behind `sandbox-bwrap`. `local`
-//! starts a real process and confines nothing. It is not a sandbox and does not pretend to be one —
-//! every boundary it cannot keep is reported as `false`, so `Sandbox::open` refuses a confinement
-//! rather than running without it. `bwrap` delegates the boundary to bubblewrap: read and write
+//! Three hosts ship: `local`, behind `sandbox-local`; `bwrap`, behind `sandbox-bwrap`; and
+//! `seatbelt`, behind `sandbox-seatbelt`. `local` starts a real process and confines nothing. It is
+//! not a sandbox and does not pretend to be one — every boundary it cannot keep is reported as
+//! `false`, so `Sandbox::open` refuses a confinement rather than running without it. `bwrap`
+//! delegates the boundary to bubblewrap: read and write
 //! roots become mounts, `DenyAll` becomes a network namespace, and `AllowList` and `Proxy` become a
-//! host-side proxy reached through a loopback-to-Unix `socat` bridge inside the sandbox. The
-//! environment is the supervisor's allow-list.
+//! host-side proxy reached through a loopback-to-Unix `socat` bridge inside the sandbox. `seatbelt`
+//! hands a generated Seatbelt profile to macOS `sandbox-exec`: read and write roots become
+//! subpaths, `DenyAll` is the profile's own deny, and `AllowList` and `Proxy` reach the same proxy
+//! over a loopback port the profile allows. The environment is the supervisor's allow-list.
 //!
 //! The feature is the cost of the runtime: a session is driven by tokio tasks on a runtime with its I/O
 //! and time drivers enabled — I/O for the pipes, and time for the deadline the tail rule waits on — and
