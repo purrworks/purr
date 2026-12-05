@@ -1,10 +1,16 @@
 //! The host-side egress proxy behind `AllowList` and `Proxy`.
 //!
-//! bwrap can unshare a network namespace, but it has no proxy and no host allow-list. This module
-//! supplies that half: a Unix-socket listener on the host, reached from inside the sandbox through a
-//! `socat` bridge from loopback. The listener answers `CONNECT` and absolute-form HTTP, applies
+//! A sandbox cannot have a host allow-list of its own: bwrap can unshare a network namespace but has
+//! no proxy, and seatbelt's own network filters would put the resolver inside the sandbox. This
+//! module supplies that half on the host. It answers `CONNECT` and absolute-form HTTP, applies
 //! [`NetPolicy::rules`] and [`NetPolicy::allow_hosts`] before dialing, and then either connects
 //! directly (`AllowList`) or relays through [`NetPolicy::proxy`] (`Proxy`).
+//!
+//! One policy implementation serves two transports. bwrap reaches it over a Unix socket, through a
+//! `socat` bridge from loopback, and the socket's directory is reachable only by this user. seatbelt
+//! reaches it over loopback directly, so a request there must carry the per-boundary token in
+//! `Proxy-Authorization`: without it, any other process running as this user could speak for the
+//! boundary.
 //!
 //! Nothing here is a general-purpose proxy: there is no `socks5`, no TLS interception and no
 //! upstream authentication. A policy that asks for one is refused where the boundary is built, never
@@ -17,18 +23,31 @@
 
 use std::io;
 use std::net::IpAddr;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::net::TcpStream;
+
+// The Unix transport is bwrap's alone, so what only it needs is imported under that host's gate.
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
+use std::path::PathBuf;
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
+use tokio::net::UnixListener;
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
 use tokio::sync::watch;
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::error::{Error, ErrorKind, Result};
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
+use crate::error::ErrorKind;
+use crate::error::{Error, Result};
 use crate::sandbox::{NetAction, NetMode, NetPolicy, NetRule};
 
 /// Where the host-side proxy's socket directory is mounted inside the sandbox.
@@ -36,6 +55,7 @@ use crate::sandbox::{NetAction, NetMode, NetPolicy, NetRule};
 /// Under `/dev`, which bwrap replaces with a tmpfs of its own: a mount point can be created there
 /// however read-only the rest of the root is, and a top-level path cannot be created at all when
 /// `/` is the host, bound read-only.
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
 pub(in crate::sandbox::host) const PROXY_DIR: &str = "/dev/purr-kit";
 
 /// Where the sandbox reaches the host's egress proxy.
@@ -44,6 +64,7 @@ pub(in crate::sandbox::host) const PROXY_DIR: &str = "/dev/purr-kit";
 /// listens on `127.0.0.1:port` inside the sandbox and forwards to it, and `shell` is the program
 /// that starts `socat` and then execs the session's own argv.
 #[derive(Clone)]
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
 pub(in crate::sandbox::host) struct ProxyEndpoint {
     pub(in crate::sandbox::host) host_dir: PathBuf,
     pub(in crate::sandbox::host) socket: String,
@@ -59,13 +80,17 @@ const HEADER_LIMIT: usize = 64 * 1024;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The socket file's name inside [`PROXY_DIR`], and the loopback port `socat` listens on.
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
 const SANDBOX_SOCKET: &str = "egress.sock";
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
 const SANDBOX_PORT: u16 = 18_080;
 
 /// Makes a temp directory name unique without a dependency.
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
 /// One running proxy, and the socket it is reachable at.
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
 pub(in crate::sandbox::host) struct Proxy {
     host_dir: PathBuf,
     socket_host: PathBuf,
@@ -73,6 +98,7 @@ pub(in crate::sandbox::host) struct Proxy {
     task: JoinHandle<()>,
 }
 
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
 impl Proxy {
     /// Bind the socket and start answering.
     pub(in crate::sandbox::host) fn start(net: &NetPolicy) -> Result<Self> {
@@ -149,6 +175,7 @@ impl Proxy {
     }
 }
 
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
 impl Drop for Proxy {
     fn drop(&mut self) {
         self.stop();
@@ -156,6 +183,7 @@ impl Drop for Proxy {
 }
 
 /// The host side of the proxy, before the sandbox bridge is built.
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
 fn socket_dir() -> Result<(PathBuf, PathBuf)> {
     let base = std::env::temp_dir();
     for _ in 0..64 {
@@ -212,7 +240,7 @@ fn socket_dir() -> Result<(PathBuf, PathBuf)> {
 }
 
 /// What one connection may reach, and where an upstream proxy is.
-struct ProxyConfig {
+pub(in crate::sandbox::host) struct ProxyConfig {
     mode: NetMode,
     upstream: Option<Upstream>,
     rules: Vec<NetRule>,
@@ -220,7 +248,7 @@ struct ProxyConfig {
 }
 
 impl ProxyConfig {
-    fn new(net: &NetPolicy) -> Result<Self> {
+    pub(in crate::sandbox::host) fn new(net: &NetPolicy) -> Result<Self> {
         match net.mode {
             NetMode::AllowList | NetMode::Proxy => {}
             _ => {
@@ -426,6 +454,7 @@ fn parse_authority(authority: &str, default_port: u16) -> io::Result<(String, u1
 }
 
 /// Accept connections until the boundary is closed.
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
 async fn accept(
     listener: UnixListener,
     config: Arc<ProxyConfig>,
@@ -456,13 +485,17 @@ async fn accept(
             tokio::select! {
                 biased;
                 _ = halted.changed() => {}
-                _ = serve(stream, config) => {}
+                _ = serve(stream, config, None) => {}
             }
         });
     }
 }
 
-async fn serve(mut client: UnixStream, config: Arc<ProxyConfig>) -> io::Result<()> {
+pub(in crate::sandbox::host) async fn serve(
+    mut client: impl AsyncRead + AsyncWrite + Unpin,
+    config: Arc<ProxyConfig>,
+    token: Option<Arc<str>>,
+) -> io::Result<()> {
     let mut buffer = Vec::with_capacity(1024);
     let Some(end) = read_head(&mut client, &mut buffer).await? else {
         return Ok(());
@@ -472,6 +505,19 @@ async fn serve(mut client: UnixStream, config: Arc<ProxyConfig>) -> io::Result<(
         Ok(request) => request,
         Err(error) => return reply(&mut client, 400, &error.to_string()).await,
     };
+    // A transport that carries a token answers only a request that proves it knows it, and the
+    // check comes before the policy: an unauthorized request must learn nothing about what the
+    // boundary would have permitted.
+    if let Some(token) = &token
+        && !carries_token(&request, token)
+    {
+        return reply(
+            &mut client,
+            401,
+            "the request did not carry this boundary's token",
+        )
+        .await;
+    }
     if request.method.eq_ignore_ascii_case("CONNECT") {
         tunnel(client, &request, body, &config).await
     } else {
@@ -479,8 +525,49 @@ async fn serve(mut client: UnixStream, config: Arc<ProxyConfig>) -> io::Result<(
     }
 }
 
+/// Whether the request proves it was given the transport's token.
+///
+/// A client handed `http://<token>@127.0.0.1:<port>` sends `Basic` credentials of `<token>:` with the
+/// empty password, so that is the one spelling checked.
+fn carries_token(request: &Request, token: &str) -> bool {
+    let Some(value) = request.header("proxy-authorization") else {
+        return false;
+    };
+    let Some((scheme, credentials)) = value.split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("basic") && credentials.trim() == basic_credential(token)
+}
+
+/// The `Basic` credential a userinfo of `<token>@` expands to, base64-encoded by hand.
+pub(in crate::sandbox::host) fn basic_credential(token: &str) -> String {
+    base64(format!("{token}:").as_bytes())
+}
+
+/// Standard base64, for the one value this module has to encode.
+///
+/// A dependency for an alphabet this short would be a dependency in every build for every host.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let second = chunk.get(1).map_or(0, |byte| u32::from(*byte));
+        let third = chunk.get(2).map_or(0, |byte| u32::from(*byte));
+        let packed = (u32::from(chunk[0]) << 16) | (second << 8) | third;
+        for index in 0..4 {
+            if index <= chunk.len() {
+                let shift = 18 - index * 6;
+                text.push(char::from(ALPHABET[((packed >> shift) & 0x3f) as usize]));
+            } else {
+                text.push('=');
+            }
+        }
+    }
+    text
+}
+
 async fn tunnel(
-    mut client: UnixStream,
+    mut client: impl AsyncRead + AsyncWrite + Unpin,
     request: &Request,
     body: Vec<u8>,
     config: &ProxyConfig,
@@ -539,7 +626,7 @@ async fn tunnel(
             if !rest.is_empty() {
                 client.write_all(&rest).await?;
             }
-            relay(client, server).await
+            relay(&mut client, server).await
         }
         None => {
             let mut server = match dial(&host, port).await {
@@ -554,13 +641,13 @@ async fn tunnel(
             if !body.is_empty() {
                 server.write_all(&body).await?;
             }
-            relay(client, server).await
+            relay(&mut client, server).await
         }
     }
 }
 
 async fn forward(
-    mut client: UnixStream,
+    mut client: impl AsyncRead + AsyncWrite + Unpin,
     request: &Request,
     body: Vec<u8>,
     config: &ProxyConfig,
@@ -765,8 +852,11 @@ async fn write_request(
     stream.write_all(text.as_bytes()).await
 }
 
-async fn relay(mut client: UnixStream, mut server: TcpStream) -> io::Result<()> {
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+async fn relay(
+    client: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    mut server: TcpStream,
+) -> io::Result<()> {
+    let _ = tokio::io::copy_bidirectional(client, &mut server).await;
     Ok(())
 }
 
@@ -781,16 +871,27 @@ async fn dial(host: &str, port: u16) -> io::Result<TcpStream> {
     }
 }
 
-async fn reply(client: &mut UnixStream, status: u16, message: &str) -> io::Result<()> {
+async fn reply(
+    client: &mut (impl AsyncWrite + Unpin),
+    status: u16,
+    message: &str,
+) -> io::Result<()> {
     let reason = match status {
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         502 => "Bad Gateway",
         _ => "Error",
     };
+    let challenge = match status {
+        // RFC 9110 has a proxy challenge use `407` and `Proxy-Authenticate`; the token is asked for
+        // with `401` so a client that only knows about origin credentials still answers it.
+        401 => "Proxy-Authenticate: Basic realm=\"purr-kit\"\r\n",
+        _ => "",
+    };
     let body = message.as_bytes();
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\n{challenge}Content-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     client.write_all(head.as_bytes()).await?;
@@ -924,6 +1025,7 @@ impl Request {
     }
 }
 
+#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
 #[cfg(test)]
 mod tests {
     #![expect(
@@ -939,6 +1041,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+    use tokio::net::UnixStream;
 
     fn policy(
         mode: NetMode,
@@ -1062,6 +1165,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(request.header("host"), Some("first"));
+    }
+
+    #[test]
+    fn a_basic_credential_is_the_token_and_an_empty_password() {
+        // The vector is RFC 4648's, so the encoder is pinned by something other than itself.
+        assert_eq!(basic_credential("abc"), "YWJjOg==");
+        assert_eq!(basic_credential("ab"), "YWI6");
+    }
+
+    async fn serve_with_token(
+        token: &str,
+    ) -> (
+        tokio::net::UnixStream,
+        tokio::task::JoinHandle<io::Result<()>>,
+    ) {
+        let config = Arc::new(
+            ProxyConfig::new(&policy(
+                NetMode::AllowList,
+                &["example.com"],
+                Vec::new(),
+                None,
+            ))
+            .unwrap(),
+        );
+        let (server, client) = UnixStream::pair().unwrap();
+        let token: Arc<str> = Arc::from(token);
+        let task = tokio::spawn(serve(server, config, Some(token)));
+        (client, task)
+    }
+
+    #[tokio::test]
+    async fn a_transport_with_a_token_refuses_a_request_without_one() {
+        let (mut client, task) = serve_with_token("0123456789abcdef0123456789abcdef").await;
+        client
+            .write_all(b"GET http://other.test/ HTTP/1.1\r\nHost: other.test\r\n\r\n")
+            .await
+            .unwrap();
+        let response = read_until(&mut client, b"\r\n\r\n").await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 401 "),
+            "an unauthorized request must be refused before the policy answers: {}",
+            String::from_utf8_lossy(&response)
+        );
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_transport_with_a_token_passes_a_request_that_carries_it_to_the_policy() {
+        let (mut client, task) = serve_with_token("0123456789abcdef0123456789abcdef").await;
+        let credential = basic_credential("0123456789abcdef0123456789abcdef");
+        let head = format!(
+            "GET http://other.test/ HTTP/1.1\r\nHost: other.test\r\nProxy-Authorization: Basic {credential}\r\n\r\n"
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        let response = read_until(&mut client, b"\r\n\r\n").await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 403 "),
+            "with the token the policy decides, and it denies this host: {}",
+            String::from_utf8_lossy(&response)
+        );
+        task.await.unwrap().unwrap();
     }
 
     async fn read_until(stream: &mut (impl AsyncRead + Unpin), marker: &[u8]) -> Vec<u8> {

@@ -32,17 +32,29 @@
 pub mod bwrap;
 #[cfg(feature = "sandbox-local")]
 pub mod local;
-// `local` uses the supervisor everywhere; `bwrap` only where it compiles, so the two gates are the
-// union of the hosts that do. A build with `bwrap` off Linux therefore carries no process host at
-// all, which is what keeps `-D warnings` from calling the unused one dead code.
+// `local` uses the supervisor everywhere; `bwrap` and `seatbelt` only where each compiles, so the
+// gate is the union of the hosts that do. A build with one of them off its platform therefore
+// carries no process host at all, which is what keeps `-D warnings` from calling the unused one
+// dead code.
 #[cfg(any(
     feature = "sandbox-local",
-    all(feature = "sandbox-bwrap", target_os = "linux")
+    all(feature = "sandbox-bwrap", target_os = "linux"),
+    all(feature = "sandbox-seatbelt", target_os = "macos")
 ))]
 mod supervisor;
 // The egress proxy and the manager that keeps it alive belong to whichever host confines by
 // wrapping a command; `local` has neither, so they are gated on the hosts that do.
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
+#[cfg(any(
+    all(feature = "sandbox-bwrap", target_os = "linux"),
+    all(feature = "sandbox-seatbelt", target_os = "macos")
+))]
 mod managed;
-#[cfg(all(feature = "sandbox-bwrap", target_os = "linux"))]
+#[cfg(any(
+    all(feature = "sandbox-bwrap", target_os = "linux"),
+    all(feature = "sandbox-seatbelt", target_os = "macos")
+))]
 mod proxy;
+// The loopback transport exists only for the seatbelt host, whose profile names the one port it
+// binds; no other host reaches the proxy that way.
+#[cfg(all(feature = "sandbox-seatbelt", target_os = "macos"))]
+mod loopback;
